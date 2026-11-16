@@ -1,0 +1,78 @@
+"""The ``refresh_token`` grant: rotate, with reuse detection and a grace window.
+
+Every refresh re-reads the member and re-runs the admission hooks, so a
+removed member or a changed rule ends the session at its next refresh, and
+permission changes apply within one access-token lifetime (design G5).
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from ..admission import Reject, run_hooks
+from ..errors import invalid_client, invalid_grant, invalid_scope
+from ..membership import PublicClient
+from . import TokenRequest
+
+if TYPE_CHECKING:
+    from ..issuer import Issuer
+
+__all__ = ["RefreshTokenGrant"]
+
+_REFUSED = "the refresh token is invalid, expired or revoked: sign in again"
+
+
+class RefreshTokenGrant:
+    grant_type = "refresh_token"
+
+    async def handle(self, request: TokenRequest, issuer: Issuer) -> dict[str, Any]:
+        directory = issuer.directory
+        client_id = request.require("client_id")
+        client = directory.client(client_id)
+        audit: dict[str, Any] = {"grant": "refresh_token", "client_id": client_id}
+        if not isinstance(client, PublicClient):
+            raise invalid_client("unknown client, or not a public client").with_audit(**audit)
+
+        settings = issuer.config.tokens
+        result = await issuer.db(
+            issuer.sessions.rotate_refresh, request.require("refresh_token"), client_id, now=issuer.now(),
+            idle_seconds=settings.refresh_idle_seconds, grace_seconds=settings.refresh_grace_seconds,
+        )
+        session = result.session
+        if session is not None:
+            audit.update(sid=session.sid, sub=session.member_id)
+        if result.status == "reused":
+            issuer.record("refresh_reuse_detected", outcome="refused", reason="a retired refresh token was used again; session revoked",
+                          **audit)
+            issuer.record("session_revoked", outcome="ok", reason="refresh token reuse", by="issuer",
+                          sid=audit.get("sid"), sub=audit.get("sub"), client_id=client_id)
+            raise invalid_grant(_REFUSED).with_audit(recorded=True)
+        if result.status not in ("rotated", "sibling"):
+            raise invalid_grant(_REFUSED, audit_reason=f"refresh token {result.status.replace('_', ' ')}").with_audit(**audit)
+        assert session is not None and result.refresh_token is not None
+
+        member = directory.member(session.member_id)
+        if member is None:
+            await issuer.end_session(session.sid, "member removed", **audit)
+            raise invalid_grant("this user is no longer a member").with_audit(recorded=True)
+        outcome = await run_hooks(issuer.hooks, session.upstream_claims, member, "refresh")
+        if isinstance(outcome, Reject):
+            issuer.record("admission_rejected", outcome="refused", reason=outcome.reason, **audit)
+            await issuer.end_session(session.sid, f"admission: {outcome.reason}", **audit)
+            raise invalid_grant(f"sign in again: {outcome.reason}").with_audit(recorded=True)
+
+        target = issuer.target(request, client.audiences, audit, default=session.audience)
+        original = set(session.scope.split())
+        requested = request.get("scope")
+        if requested is not None and not set(requested.split()) <= original:
+            # RFC 6749 §6: never more than the session was granted.
+            raise invalid_scope("a refresh can't add scopes the session wasn't granted").with_audit(**audit)
+        scope = issuer.grant_scope(requested or session.scope, client.scopes, audit, strict=False)
+
+        token, claims = issuer.mint(
+            sub=member.id, aud=target, client_id=client_id, sid=session.sid,
+            perms=directory.permissions_for(member.groups), scope=scope, org=member.org,
+        )
+        issuer.record("token_issued", outcome="ok", jti=claims.jti, aud=target, scope=scope,
+                      reason="grace window sibling" if result.status == "sibling" else None, **audit)
+        return issuer.token_response(token, claims, refresh_token=result.refresh_token)

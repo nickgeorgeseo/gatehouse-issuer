@@ -1,0 +1,338 @@
+# gatehouse-issuer
+
+**A token issuer for [mcp-gatehouse](https://github.com/nickgeorgeseo/mcp-gatehouse),
+and for any service that validates JWTs.** It mints short-lived, narrowly
+scoped access tokens. Your services and MCP servers only validate them,
+offline, from a public JWKS: none of them holds a key that could mint one.
+
+```
+pip install "gatehouse-issuer[server]"      # the issuer
+pip install gatehouse-issuer                # a validator, for any Python service
+pip install "gatehouse-issuer[gatehouse]"   # the mcp-gatehouse adapter
+```
+
+mcp-gatehouse decides on the record, inside your MCP server: is this order
+the caller's, may it be cancelled. It reads who the caller is from the
+token, and it expects that token to be as narrow as the task ("Allowed
+isn't the same as wanted"). It doesn't mint tokens. This is where they
+come from:
+
+- **A user signs in** with your identity provider (Firebase, Auth0,
+  Google, Keycloak, any OpenID Connect provider) and the issuer exchanges
+  the ID token for a 5-minute access token plus a rotating refresh token.
+  Admission hooks run at sign-in and at every refresh ("signed the current
+  agreement").
+- **An agent acts for the user** by exchanging the user's token for one of
+  its own (RFC 8693): audience the MCP server, `act` naming the agent,
+  permissions cut down to the agent's ceiling, and optionally pinned to one
+  record with `authorization_details` (RFC 9396). The agent never forwards
+  the user's token.
+- **Services call services** with `client_credentials` and a key of their own.
+
+Only standards on the wire: a JWT (RFC 9068), a JWKS, OAuth metadata (RFC
+8414), token exchange (RFC 8693), resource indicators (RFC 8707),
+`private_key_jwt` (RFC 7523), revocation (RFC 7009). Any JWT library can
+validate the tokens.
+
+## Five-minute quickstart
+
+Dev mode, with a fake identity provider, so nothing to sign up for.
+
+**1. A config.** Save as `issuer.yaml`:
+
+```yaml
+issuer: http://localhost:8000
+upstream:
+  dev: true                    # the fake IdP; only runs with --dev
+audiences:
+  - http://localhost:9000/mcp  # your MCP server
+clients:
+  web:
+    type: public
+    audiences: [http://localhost:9000/mcp]
+groups:
+  buyers: [buyer]
+permission_sets:
+  buyer: ["order.own.read", "-order.own.read.cost", "order.own.cancel"]
+members:
+  - id: alice
+    sub_from_upstream: alice@dev
+    groups: [buyers]
+```
+
+**2. Run the issuer.**
+
+```bash
+gatehouse-issuer serve --config issuer.yaml --dev
+```
+
+It generates a signing key, opens a SQLite store under `.gatehouse-issuer/`,
+and writes one audit line per token to stdout.
+
+**3. Sign alice in.** The fake IdP prints an ID token; the issuer exchanges it:
+
+```bash
+ID_TOKEN=$(gatehouse-issuer dev id-token alice@dev --config issuer.yaml --dev)
+```
+
+```bash
+curl -s localhost:8000/token \
+  -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  -d subject_token_type=urn:ietf:params:oauth:token-type:id_token \
+  -d client_id=web -d resource=http://localhost:9000/mcp \
+  --data-urlencode "subject_token=$ID_TOKEN"
+```
+
+```json
+{"access_token": "eyJ0eXAiOiJhdCtqd3Qi…", "token_type": "Bearer", "expires_in": 300,
+ "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "refresh_token": "gir_…"}
+```
+
+**4. Validate it**, anywhere, with the issuer's URL and nothing secret:
+
+```python
+from gatehouse_issuer import TokenValidator
+
+validator = TokenValidator("http://localhost:8000", "http://localhost:9000/mcp", dev=True)
+token = validator.verify(access_token)
+token.subject, token.client_id, token.perms.allows("order.own.cancel")   # ('alice', 'web', True)
+```
+
+`dev=True` because a dev issuer marks every token `"dev": true`, and
+validators refuse those unless they're in dev mode too.
+
+**5. Put it in front of an MCP server** with mcp-gatehouse:
+
+```python
+from typing import Annotated
+from mcp.server.mcpserver import MCPServer
+from mcp_gatehouse import AccessTier, AuditLog, ConditionalWrite, Gatehouse, Load, Policy, terminal_approver
+from gatehouse_issuer.gatehouse import IssuerTokenVerifier, permits, redact
+
+verifier = IssuerTokenVerifier("http://localhost:8000", "http://localhost:9000/mcp", dev=True)
+mcp = MCPServer("orders", token_verifier=verifier, auth=verifier.auth_settings())
+gatehouse = Gatehouse(mcp, policy=Policy(approver=terminal_approver),
+                      audit=AuditLog(path="audit.jsonl"), consistency=ConditionalWrite())
+
+@gatehouse.tool(tier=AccessTier.READ, authorize=permits("order", "read", owner="owner"))
+def lookup_order(order_id: str, order: Annotated[Order, Load(load_order)]) -> dict:
+    return redact(order, None, "order", "read", owner="owner")   # drops `cost`
+
+@gatehouse.tool(tier=AccessTier.DESTRUCTIVE, authorize=permits("order", "cancel", owner="owner"))
+def cancel_order(order_id: str, order: Annotated[Order, Load(load_order)]) -> str: ...
+
+mcp.run(transport="streamable-http", port=9000)
+```
+
+Every mcp-gatehouse audit line now names the user and the client from the
+token, and every refusal says why: `policy: has order.own.cancel; order
+4420 belongs to someone else`.
+
+## The whole thing, end to end
+
+[`examples/order_desk_http`](examples/order_desk_http) runs mcp-gatehouse's
+demo order desk over streamable HTTP on issuer tokens, with an agent backend
+working for alice:
+
+```bash
+python -m examples.order_desk_http.run --approve yes
+```
+
+```
+alice's own token, sent straight to the order desk: HTTP 401 (it was minted for the agent)
+
+The order desk's audit log (mcp-gatehouse), one line per call:
+  list_orders   ok      for 'alice' via 'support-bot'
+  lookup_order  ok      for 'alice' via 'support-bot'
+  add_note      ok      for 'alice' via 'support-bot'
+  lookup_order  denied  for 'alice' via 'support-bot'  policy: has order.own.read; order 4420 belongs to someone else
+  cancel_order  denied  for 'alice' via 'support-bot'  policy: has order.own.cancel; order 4420 belongs to someone else
+  cancel_order  denied  for 'alice' via 'support-bot'  policy: token is pinned to order 4418; this is order 4417
+  lookup_order  denied  for 'alice' via 'support-bot'  policy: no grant for order.own.read
+  cancel_order  ok      for 'alice' via 'support-bot'
+
+The issuer's audit log:
+  token_issued    sub='alice' client='web'
+  token_exchanged sub='alice' client='support-bot' act='agent:support-bot' for client 'web'
+  token_exchanged sub='alice' client='support-bot' act='agent:support-bot' for client 'web' pinned=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
+```
+
+The gatehouse line says "alice via support-bot"; the issuer's line for the
+same token (joined by `jti` and `sid`) adds that support-bot was acting for
+alice's session in the `web` front end.
+
+## Agents
+
+An agent backend receives the user's token, issued for the agent's own
+audience, and exchanges it for one per task:
+
+```python
+from gatehouse_issuer.client import TokenClient, load_private_key
+
+issuer = TokenClient("https://auth.example.com", client_id="support-bot",
+                     private_key=load_private_key("support-bot.pem"))
+token = issuer.exchange_for_agent(
+    user_token,
+    resource="https://mcp.example.com",
+    authorization_details=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}],
+)
+```
+
+The agent's token:
+
+- is for the MCP server only (`aud`), and names the agent in `client_id`
+  and `act: {"sub": "agent:support-bot"}`;
+- holds the user's permissions ∩ the agent's `ceiling` ∩ what the
+  `authorization_details` name: here `order.*.cancel`, and `permits()`
+  refuses any order but 4418;
+- shares the user's session, so revoking the user revokes the agent's
+  next exchange, and expires with the user's token or after 5 minutes,
+  whichever is sooner. There's no refresh token.
+
+The agent proves who it is with `private_key_jwt`: a short JWT it signs with
+its own key, sent as the `actor_token`. The issuer holds only the public
+key. `gatehouse-issuer client-key support-bot --out support-bot.pem` makes
+a pair and prints the JWK for the config.
+
+In a policy, `permits(..., agents=False)` refuses agent tokens outright, for
+the actions a user must take themselves.
+
+## Permissions
+
+`[-]resource.scope.action[.field]`, for example `order.own.read`,
+`-order.own.read.cost`, `invoice.org.*`.
+
+- Scopes nest: `any` ⊇ `org` ⊇ `own`. A record is `own` if the token's
+  `sub` owns it, `org` if it's in the token's `org`, else `any`. The token
+  can't know who owns a record; `permits()` asks the record your loader
+  returned.
+- A trailing `*` reaches below (`order.*` is everything on orders); a `*` in
+  the middle matches one segment. No field means every field.
+- A denial (`-…`) always wins, whatever its specificity, at its scope and
+  every narrower one.
+- A call needs a grant covering every field; field denials take fields out
+  of what `fields_allowed` and `redact` return.
+- One pattern that doesn't parse rejects the whole token.
+
+The spec is [`spec/permissions.md`](spec/permissions.md), and
+[`spec/vectors.json`](spec/vectors.json) is the test suite a port to any
+other language has to pass (133 cases).
+
+## Going to production
+
+**Upstream.** Firebase:
+
+```yaml
+upstream:
+  firebase: my-firebase-project
+  session_claims: [signup_complete, agreement_version]   # what admission hooks may read
+```
+
+Any OIDC provider: `oidc: https://login.example.com` with `client_id: …`
+(the audience it puts in ID tokens). Discovery and JWKS are fetched and
+cached; only asymmetric algorithms are accepted.
+
+**Admission hooks** are Python callables, listed by import path
+(`admission: ["myapp.hooks:agreement_v3"]`) or passed to `build_issuer`:
+
+```python
+from gatehouse_issuer.server import Admit, Reject
+
+def agreement_v3(upstream_claims, member, stage):     # stage: "login" or "refresh"
+    if upstream_claims.get("agreement_version", 0) >= 3:
+        return Admit()
+    return Reject("buyer agreement v3 not signed")
+```
+
+At refresh the claims are the ones stored at sign-in, so a stricter rule
+ends old sessions at their next refresh, and the user signs in again with
+fresh claims. A hook that raises, times out or returns anything but `Admit`
+rejects.
+
+**Keys.** Outside dev mode the issuer won't start without a key file:
+
+```bash
+gatehouse-issuer keys init --config issuer.yaml
+```
+
+Rotate on a schedule with `keys rotate` (the new key is published one JWKS
+cache period before it signs) and `keys prune` (drops keys whose tokens have
+all expired). The emergency runbook is in [SECURITY.md](SECURITY.md#keys).
+
+**Docker.**
+
+```bash
+docker build -t gatehouse-issuer .
+docker run --rm -v $PWD/issuer.yaml:/etc/gatehouse-issuer/issuer.yaml:ro \
+  -v gatehouse-issuer-data:/var/lib/gatehouse-issuer gatehouse-issuer keys init
+docker run -p 8000:8000 -v $PWD/issuer.yaml:/etc/gatehouse-issuer/issuer.yaml:ro \
+  -v gatehouse-issuer-data:/var/lib/gatehouse-issuer gatehouse-issuer
+```
+
+The image runs as an unprivileged user, keeps keys and the session store in
+the volume (mode 0600), and has a health check on `/healthz`.
+
+**Sessions.** `gatehouse-issuer sessions list`, `sessions revoke SID`,
+`sessions revoke-member ID`. Revocation stops refreshes and agent exchanges
+at once; access tokens already out expire within 5 minutes. The full table
+is in [SECURITY.md](SECURITY.md#revocation-latency).
+
+**Membership** lives in the YAML (config as code), and the issuer re-reads
+it when the file changes. A broken edit keeps the last good directory and
+says so.
+
+## Configuration
+
+Everything has a secure default; this is the full list.
+
+| Key | Default | |
+|---|---|---|
+| `issuer` | required | the public URL; https (http only to localhost, or with `--dev`) |
+| `upstream` | required | `firebase: <project>`, `oidc: <url>` + `client_id`, or `dev: true` |
+| `upstream.session_claims` | `[]` | upstream claims stored with the session, for admission hooks |
+| `admission` | `[]` | hooks, as `module:function` |
+| `audiences` | required | every service and MCP server tokens may be for |
+| `clients` | | `type: public` (sign-in, refresh) or `type: service` (`client_credentials`, with `jwk`/`jwks`/`jwks_url`, `groups`, `org`) |
+| `agents` | | `audience`, `resources`, `ceiling`, `scopes`, and the agent's public key |
+| `groups`, `permission_sets`, `members` | | who may do what; members have `id`, `sub_from_upstream`, `groups`, `org`, `metadata` |
+| `tokens.access_seconds` | 300 | access-token lifetime |
+| `tokens.agent_seconds` | 300 | agent-token lifetime (never past the user's token) |
+| `tokens.refresh_idle_seconds` | 3600 | a session ends this long after its last refresh |
+| `tokens.session_max_seconds` | 2592000 | and after 30 days whatever happens |
+| `tokens.refresh_grace_seconds` | 5 | concurrent refreshes inside this window share a rotation |
+| `tokens.leeway_seconds` | 30 | clock skew |
+| `tokens.max_bytes` | 8192 | the size budget; a bigger token is refused at issuance |
+| `keys.file` | `<data_dir>/keys.json` | |
+| `keys.jwks_cache_seconds` | 300 | JWKS `Cache-Control`, and the rotation lead time |
+| `store.sqlite` | `<data_dir>/issuer.db` | |
+| `data_dir` | `.gatehouse-issuer` beside the config, or `$GATEHOUSE_ISSUER_DATA_DIR` | |
+| `audit.jsonl` | `-` (stdout) | |
+| `rate_limits.per_ip`, `.per_client` | 60 and 120 a minute | token buckets, per process |
+| `trusted_proxies` | `[]` | whose `X-Forwarded-For` counts |
+
+## Endpoints
+
+| | |
+|---|---|
+| `GET /.well-known/oauth-authorization-server` | metadata (RFC 8414); also at `/.well-known/openid-configuration` |
+| `GET /.well-known/jwks.json` | public keys |
+| `POST /token` | token exchange (sign-in, agents), `refresh_token`, `client_credentials` |
+| `POST /revoke` | RFC 7009: a refresh or access token ends its session |
+| `GET /healthz` | signing key, store and directory |
+
+## Not in phase 1
+
+Direct sign-in from MCP clients (`/authorize` with PKCE, client
+registration), an admin API, cookie mode for browsers, KMS key backends,
+Postgres. The seams are there: grants register by `grant_type`, client
+authentication is a protocol, keys, membership, sessions and upstreams are
+each a protocol with one implementation, and nothing is a module-level
+singleton.
+
+## Who built this
+
+[Nick George](https://nickgeorgeai.com), who also builds mcp-gatehouse.
+
+## License
+
+[MIT](LICENSE)

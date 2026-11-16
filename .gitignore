@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+# Local issuer state: never commit keys or session databases.
+*.db
+*.db-wal
+*.db-shm
+keys.json
+.gatehouse-issuer/

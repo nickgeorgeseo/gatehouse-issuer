@@ -1,0 +1,345 @@
+"""The issuer: one instance per deployment, holding its config, keys,
+stores and sinks. Nothing here is a module-level singleton, so one process
+can run several issuers side by side (design goal 7).
+"""
+
+from __future__ import annotations
+
+import secrets
+import sys
+import time
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+import anyio
+import jwt
+from jwt import exceptions as jwt_errors
+
+from ..claims import ACCESS_TOKEN_TYP, AccessTokenClaims, AuthorizationDetail
+from ..jwks import KeySource, UnknownKey
+from ..keys import KeyRing, NoSigningKey, sign_jwt
+from ..permissions import PermissionSet
+from ..validator import TokenValidator
+from .admission import Hook
+from .audit import AuditSink, event
+from .client_auth import ASSERTION_TYPE, AssertionRejected, ClientAuthenticator, PrivateKeyJwtAuthenticator
+from .config import ConfigSource, IssuerConfig
+from .errors import OAuthError, invalid_client, invalid_request, invalid_scope, invalid_target, unauthorized_client
+from .grants import ACCESS_TOKEN_TYPE, GrantHandler, TokenRequest, default_grants
+from .membership import Directory, PublicClient
+from .sessions import SessionStore
+from .upstream import Upstream
+
+__all__ = ["Issuer"]
+
+
+class _RingKeys:
+    """The issuer's own published keys, as a validator's key source."""
+
+    def __init__(self, ring: KeyRing, clock: Callable[[], float]) -> None:
+        self._ring = ring
+        self._clock = clock
+
+    def get(self, kid: str | None) -> Any:
+        from jwt import PyJWK
+
+        for record in self._ring.published(int(self._clock())):
+            if record.kid == kid:
+                return PyJWK(record.jwks_entry(), algorithm=record.alg)
+        raise UnknownKey("no published key has that kid")
+
+    async def aget(self, kid: str | None) -> Any:
+        return self.get(kid)
+
+
+class Issuer:
+    def __init__(
+        self,
+        config: IssuerConfig,
+        *,
+        keys: KeyRing,
+        sessions: SessionStore,
+        upstream: Upstream,
+        audit: AuditSink,
+        hooks: Sequence[Hook] | None = None,
+        directory: ConfigSource | None = None,
+        authenticator: ClientAuthenticator | None = None,
+        grants: Iterable[GrantHandler] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.config = config
+        self.keys = keys
+        self.sessions = sessions
+        self.upstream = upstream
+        self.audit = audit
+        self.hooks = list(config.admission if hooks is None else hooks)
+        self.dev = config.dev
+        self._clock = clock
+        self._directory = directory or ConfigSource(
+            config, on_error=lambda reason: self.record("config_reload_failed", outcome="refused", reason=reason)
+        )
+        self.authenticator = authenticator or PrivateKeyJwtAuthenticator(
+            issuer=config.issuer, token_endpoint=config.token_endpoint, sessions=sessions,
+            leeway=config.tokens.leeway_seconds, clock=clock,
+        )
+        self._own_keys: KeySource = _RingKeys(keys, clock)
+        self.grants: dict[str, GrantHandler] = {}
+        for grant in default_grants() if grants is None else grants:
+            self.register_grant(grant)
+
+    # --- plumbing used by the grants ----------------------------------------------------------
+
+    def register_grant(self, grant: GrantHandler) -> None:
+        self.grants[grant.grant_type] = grant
+
+    @property
+    def directory(self) -> Directory:
+        return self._directory.directory()
+
+    def now(self) -> int:
+        return int(self._clock())
+
+    async def db(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run a session-store call off the event loop."""
+        return await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
+
+    def record(self, name: str, **fields: Any) -> None:
+        if self.dev:
+            fields["dev"] = True
+        self.audit.write(event(name, **fields))
+
+    def own_validator(self, audience: str) -> TokenValidator:
+        return TokenValidator(
+            self.config.issuer, audience, keys=self._own_keys, leeway=self.config.tokens.leeway_seconds,
+            dev=self.dev, clock=self._clock,
+        )
+
+    def target(
+        self, request: TokenRequest, allowed: Iterable[str], audit: Mapping[str, Any], *, default: str | None = None
+    ) -> str:
+        """The one audience a token is for: ``resource`` (RFC 8707) or
+        ``audience`` (RFC 8693), required unless there's a ``default``."""
+        resources = list(request.resources)
+        audience = request.get("audience")
+        if audience is not None:
+            resources.append(audience)
+        if len(set(resources)) > 1 or len(resources) > 2:
+            raise invalid_target("ask for exactly one resource per token").with_audit(**audit)
+        if not resources:
+            if default is None:
+                raise invalid_target("resource is required: the URL of the service the token is for").with_audit(**audit)
+            resources = [default]
+        target = resources[0]
+        if target not in self.directory.audiences or target not in set(allowed):
+            raise invalid_target("this client may not get tokens for that resource").with_audit(**audit)
+        return target
+
+    def grant_scope(
+        self, requested: str | None, allowed: Iterable[str], audit: Mapping[str, Any], *, strict: bool = True
+    ) -> str:
+        """What was asked for, cut down to what's allowed. With ``strict``,
+        asking for a scope the client may never have is an error, so a
+        typo doesn't silently produce a narrower token than expected."""
+        if not requested:
+            return ""
+        asked = requested.split()
+        allowed_set = set(allowed)
+        if strict:
+            unknown = [s for s in asked if s not in allowed_set]
+            if unknown:
+                raise invalid_scope(f"scope not allowed for this client: {unknown[0][:64]}").with_audit(**audit)
+        return " ".join(sorted(dict.fromkeys(s for s in asked if s in allowed_set)))
+
+    def mint(
+        self,
+        *,
+        sub: str,
+        aud: str,
+        client_id: str,
+        sid: str,
+        perms: PermissionSet,
+        scope: str,
+        org: str | None,
+        act: Mapping[str, str] | None = None,
+        details: Sequence[AuthorizationDetail] | None = None,
+        exp: int | None = None,
+    ) -> tuple[str, AccessTokenClaims]:
+        now = self.now()
+        claims = AccessTokenClaims(
+            iss=self.config.issuer, sub=sub, aud=aud, iat=now, exp=exp or now + self.config.tokens.access_seconds,
+            jti=secrets.token_urlsafe(16), client_id=client_id, sid=sid, perms=perms.simplified().to_claim(),
+            scope=scope or None, org=org, act=act, authorization_details=tuple(details) if details else None,
+            dev=self.dev,
+        )
+        try:
+            token = sign_jwt({"typ": ACCESS_TOKEN_TYP}, claims.to_payload(), ring=self.keys, now=now)
+        except NoSigningKey as exc:
+            raise OAuthError("temporarily_unavailable", "the issuer has no signing key", status=503,
+                             audit_reason=str(exc)) from None
+        budget = self.config.tokens.max_bytes
+        if len(token) > budget:
+            raise OAuthError(
+                "server_error",
+                f"the token would be {len(token)} bytes, over the {budget}-byte budget; "
+                "the member's permission sets need trimming",
+                status=500,
+            ).with_audit(sub=sub, client_id=client_id)
+        return token, claims
+
+    def token_response(
+        self, token: str, claims: AccessTokenClaims, *, refresh_token: str | None = None, exchange: bool = False
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"access_token": token, "token_type": "Bearer", "expires_in": claims.exp - claims.iat}
+        if exchange:
+            body["issued_token_type"] = ACCESS_TOKEN_TYPE
+        if claims.scope:
+            body["scope"] = claims.scope
+        if refresh_token is not None:
+            body["refresh_token"] = refresh_token
+        return body
+
+    async def end_session(self, session_id: str, reason: str, *, by: str = "issuer", sub: str | None = None,
+                          client_id: str | None = None, **_: Any) -> bool:
+        """Revoke a session and write the audit line. Extra audit fields a
+        grant carries around (``grant``, ``sid``) are accepted and ignored."""
+        sid = session_id
+        ended = await self.db(self.sessions.revoke_session, sid, reason, now=self.now())
+        if ended:
+            self.record("session_revoked", outcome="ok", reason=reason, by=by, sid=sid, sub=sub, client_id=client_id)
+        return ended
+
+    # --- the endpoints ---------------------------------------------------------------------------
+
+    async def token(self, request: TokenRequest) -> dict[str, Any]:
+        grant_type = request.get("grant_type")
+        try:
+            if grant_type is None:
+                raise invalid_request("grant_type is required")
+            handler = self.grants.get(grant_type)
+            if handler is None:
+                raise OAuthError("unsupported_grant_type", f"supported: {', '.join(self.grants)}")
+            return await handler.handle(request, self)
+        except OAuthError as exc:
+            if not exc.recorded:
+                fields = {"grant": _grant_name(grant_type), **exc.audit_fields}
+                self.record("token_refused", outcome="refused", reason=f"{exc.error}: {exc.audit_reason}", **fields)
+            raise
+
+    async def revoke(self, request: TokenRequest) -> None:
+        """RFC 7009. Revoking a refresh token or an access token ends its
+        whole session. A token the issuer doesn't recognise gets a 200,
+        as the RFC says, so the endpoint can't be used to probe tokens."""
+        try:
+            await self._revoke(request)
+        except OAuthError as exc:
+            self.record("revoke_refused", outcome="refused", reason=f"{exc.error}: {exc.audit_reason}",
+                        client_id=exc.audit_fields.get("client_id"))
+            raise
+
+    async def _revoke(self, request: TokenRequest) -> None:
+        client_id = await self._revocation_client(request)
+        token = request.require("token")
+        found = await self.db(self.sessions.session_for_refresh, token)
+        if found is not None:
+            session, owner = found
+            if owner != client_id:
+                raise unauthorized_client("this token was issued to another client").with_audit(client_id=client_id)
+            await self.end_session(session.sid, "revoked by client", by="client", sub=session.member_id,
+                                   client_id=client_id)
+            return
+        claims = self._own_access_token(token)
+        if claims is None:
+            return
+        if claims.get("client_id") != client_id:
+            raise unauthorized_client("this token was issued to another client").with_audit(client_id=client_id)
+        session = await self.db(self.sessions.session, claims["sid"])
+        if session is not None:
+            await self.end_session(session.sid, "revoked by client", by="client", sub=claims.get("sub"),
+                                   client_id=client_id)
+
+    async def _revocation_client(self, request: TokenRequest) -> str:
+        assertion = request.get("client_assertion")
+        directory = self.directory
+        if assertion is None:
+            client_id = request.require("client_id")
+            if not isinstance(directory.client(client_id), PublicClient):
+                raise invalid_client("unknown client; confidential clients authenticate with private_key_jwt")
+            return client_id
+        if request.get("client_assertion_type") != ASSERTION_TYPE:
+            raise invalid_client(f"client_assertion_type must be {ASSERTION_TYPE}")
+        try:
+            client_id = self.authenticator.claimed_client(assertion)
+            known = directory.client(client_id) or directory.agent(client_id)
+            if known is None or isinstance(known, PublicClient):
+                raise AssertionRejected("unknown client")
+            await self.authenticator.verify(assertion, client_id=client_id, keys=known.keys)
+        except AssertionRejected as exc:
+            raise invalid_client(exc.reason) from None
+        return client_id
+
+    def _own_access_token(self, token: str) -> dict[str, Any] | None:
+        """A token this issuer signed, expired or not, for any audience; else None."""
+        try:
+            header = jwt.get_unverified_header(token)
+            if header.get("alg") != "ES256" or str(header.get("typ", "")).lower() not in ("at+jwt", "application/at+jwt"):
+                return None
+            key = self._own_keys.get(header.get("kid"))
+            claims = jwt.decode(
+                token, key, algorithms=["ES256"], issuer=self.config.issuer,
+                options={"verify_aud": False, "verify_exp": False, "require": ["sid", "client_id"]},
+            )
+        except (jwt_errors.PyJWTError, UnknownKey, ValueError, TypeError):
+            return None
+        return claims if isinstance(claims.get("sid"), str) else None
+
+    def metadata(self) -> dict[str, Any]:
+        """RFC 8414 authorization server metadata, served at both
+        well-known paths. Phase 2 adds ``authorization_endpoint`` and
+        ``code`` to ``response_types_supported``."""
+        base = self.config.issuer
+        return {
+            "issuer": base,
+            "token_endpoint": self.config.token_endpoint,
+            "jwks_uri": base + "/.well-known/jwks.json",
+            "revocation_endpoint": base + "/revoke",
+            "response_types_supported": [],
+            "grant_types_supported": sorted(self.grants),
+            "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+            "token_endpoint_auth_signing_alg_values_supported": ["ES256", "RS256"],
+            "revocation_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+            "revocation_endpoint_auth_signing_alg_values_supported": ["ES256", "RS256"],
+            "authorization_details_types_supported": sorted(
+                {p.resource for s in self.directory.permission_sets.values() for p in s if p.resource != "*"}
+            ),
+        }
+
+    def jwks(self) -> dict[str, Any]:
+        return self.keys.jwks(self.now())
+
+    def health(self) -> tuple[bool, dict[str, str]]:
+        checks: dict[str, str] = {}
+        try:
+            self.keys.signer(self.now())
+            checks["signing_key"] = "ok"
+        except NoSigningKey as exc:
+            checks["signing_key"] = str(exc)
+        try:
+            self.sessions.ping()
+            checks["store"] = "ok"
+        except Exception as exc:  # noqa: BLE001 - a health check reports, never raises
+            checks["store"] = type(exc).__name__
+        try:
+            _ = self.directory  # a reload attempt, if the file changed
+            checks["directory"] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            checks["directory"] = type(exc).__name__
+        return all(v == "ok" for v in checks.values()), checks
+
+
+def _grant_name(grant_type: str | None) -> str | None:
+    if grant_type is None:
+        return None
+    return {"urn:ietf:params:oauth:grant-type:token-exchange": "token_exchange"}.get(grant_type, grant_type[:64])
+
+
+def warn(message: str) -> None:
+    sys.stderr.write(f"gatehouse-issuer: {message}\n")

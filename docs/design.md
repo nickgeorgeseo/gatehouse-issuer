@@ -1,0 +1,415 @@
+# Open-source token issuer for mcp-gatehouse: design review
+
+**Status:** Design draft, 2026-11-16. Open questions decided the same day (see [Decisions](#decisions)). Nothing is built yet.
+**Name:** `gatehouse-issuer` (MIT, Python). Check that the name is free on PyPI and GitHub before the first commit.
+**Based on:** `my_auth`, a private system built around Feb/Mar 2026, written down here from memory.
+
+This document has four parts:
+
+1. [The original system](#1-the-original-system-as-remembered), as remembered. It's kept so the reasoning can be traced.
+2. [Gaps and problems](#2-gaps-and-problems-in-the-original) in that design, each with a recommendation.
+3. [The proposed open-source design](#3-proposed-open-source-design), built so other people can adopt it easily.
+4. [Decisions](#decisions) on the open questions, with the alternatives that were rejected.
+
+---
+
+## 1. The original system (as remembered)
+
+### Core principle
+
+The MCP server never issues tokens. One dedicated service issues them, and every other service, the MCP server included, only validates them.
+
+### Architecture
+
+- `my_auth` is a private library used across all services.
+- Each endpoint is deployed as its own Google Cloud Run service.
+- A single **issuer service** mints tokens. All other services only validate.
+- Every protected service is wrapped in a parameterless decorator that runs `my_auth` validation.
+- Each endpoint declares a `permissions` object, and `my_auth` checks it against the caller's token:
+
+  ```json
+  { "resource": [], "admin": [], "actions": [] }
+  ```
+
+```mermaid
+flowchart TD
+    FE[Frontend<br/>Checks custom claims] -->|Login| FB[Firebase Auth<br/>Issues ID token]
+    FE --> PS[Protected service<br/>Decorator checks JWT]
+    PS -->|Missing or expired| IS[Issuer service<br/>Mints and refreshes]
+    IS -->|New tokens| PS
+    IS -->|Lookup by user| MS[(Membership<br/>Groups, permission sets)]
+    PS -->|my_auth token| MCP[Agent / MCP server<br/>Validates every call]
+    SM[(Secret Manager<br/>Shared signing secret)] -.-> PS
+    SM -.-> IS
+    SM -.-> MCP
+```
+
+### Tokens
+
+| Token | Format | Lifetime | Notes |
+|---|---|---|---|
+| Access token | JWT (HS256) | 5 minutes | Carries the user's fully resolved permission list. Validated on every request. |
+| Refresh token | (not recorded) | 1 hour | Rotated: each refresh issues a new refresh token. |
+
+- **Signing:** One shared secret in Google Secret Manager. The issuer uses it to sign, and every other service uses it to verify.
+- **Key rotation:** Rotating the secret in Secret Manager propagates to all services.
+- **Storage:** Tokens are kept in an httpOnly cookie, which frontend JavaScript can't read or modify.
+- **Revocation:** Tokens can be revoked before they expire. The mechanism wasn't recorded.
+
+### Auth flow
+
+1. The user logs in with Firebase Auth and receives a Firebase ID token.
+2. The frontend checks the token's custom claims to confirm the user has:
+   - completed the signup flow
+   - signed the current version of the buyer agreement
+3. On the first call to a protected service, the issuer service:
+   - rejects the request if the custom claims aren't valid (no `my_auth` token is issued),
+   - looks up the user's membership using the Firebase identity,
+   - resolves their effective permissions,
+   - mints the access and refresh tokens, with the resolved permissions embedded in the access token.
+4. On each request, the backend validates the access token when it reaches the endpoint. If the token has expired, the backend calls the refresh service itself, so the frontend never handles refresh.
+5. If the refresh token has expired (after an hour without activity), the user re-authenticates with Firebase silently and a new token pair is issued.
+
+### Agent chat sessions
+
+- Opening a chat session with the agent is a call to a protected service.
+- The `my_auth` token is validated on **every message and every tool call**, not only when the session starts.
+- When the agent calls tools, the MCP server receives the user's `my_auth` token. It validates the token but never issues one.
+
+### Permission model
+
+Format: `resource.scope.action.field`
+
+- **Scopes:** `own`, `org`, `any`
+- **Wildcards** grant broadly: `order.own.read.*`
+- **Explicit denials**, prefixed with `-`, carve out exceptions: `-order.own.read.cost`
+- **Denial always wins**, whatever its specificity. `-order.own.read.*` blocks `order.own.read.status` even when `order.own.read.status` is granted explicitly.
+
+| Entity | Contains |
+|---|---|
+| Permission set | Individual permissions (`resource.scope.action.field`) |
+| Group | One or more permission sets |
+| Membership | `user_id`, groups, company, other metadata |
+
+Effective permissions are the union of every permission set across the user's groups, with any denial overriding any grant. The resolved list is embedded in the access token when it's minted.
+
+---
+
+## 2. Gaps and problems in the original
+
+Ordered by how much they matter for an open-source release. Each one ends with a recommendation, and section 3 adopts all of them.
+
+### Security
+
+**G1. A shared HS256 secret lets every validator mint tokens.**
+Every service that verifies holds the signing secret, the MCP server included. So "only the issuer mints" is a convention, not something the cryptography enforces. An MCP server is the service most exposed to prompt injection and untrusted tool output, so it's the worst place to hold a key that can mint a token for any user with any permissions. An open-source project can't ask strangers to trust that convention.
+→ **Recommendation:** Sign asymmetrically (ES256 by default, with RS256 available). Only the issuer holds the private key. Validators fetch public keys from `/.well-known/jwks.json`, so they have nothing to configure and nothing secret to hold.
+
+**G2. Key rotation breaks tokens that are in flight.**
+If rotating replaces the one secret, every token signed with the old secret fails at once, and services that cache the secret disagree until their caches refresh.
+→ **Recommendation:** Give every key a `kid`, and publish the current key and the next one in the JWKS. Rotate on a schedule: add the new key, wait one JWKS cache period, start signing with it, then drop the old key once the longest-lived access token signed with it has expired. Document a separate runbook for an emergency rotation after a key compromise.
+
+**G3. There's no audience, so a token is valid at every service.**
+A token sent to one service, logged by it, or stolen from it can be replayed against any other service, the MCP server included. The MCP authorization spec requires MCP servers to accept only tokens issued for them (RFC 8707 resource indicators) and forbids passing a token through to a downstream service. Forwarding "the user's `my_auth` token" to the MCP server is exactly that passthrough.
+→ **Recommendation:** Every token carries `aud`, and every validator checks it. The agent never forwards the user's token. It exchanges it for a separate token whose audience is the MCP server ([G9](#g9)).
+
+**G4. Revocation is undefined.**
+Access tokens last 5 minutes and are validated offline, so they can't be revoked one at a time without a lookup. That's acceptable if it's a stated decision. What's missing is everything around it: revoking a refresh token, detecting a stolen one, and deciding what "log out everywhere" means.
+→ **Recommendation:**
+- Refresh tokens are opaque random strings, stored hashed, and grouped into a **session** (`sid`).
+- Rotating a refresh token retires the old one. If a retired token is presented again outside a short grace window, that's treated as theft, and the whole session is revoked (refresh token reuse detection, from the OAuth 2.1 security BCP).
+- Revoking a session or a user kills all their refresh tokens. Their access tokens die within 5 minutes.
+- Optional strict mode for high-risk validators: a small revoked-`sid` list that validators poll or receive by push. This is off by default.
+
+**G5. Permission changes don't take effect immediately.**
+Permissions are baked into the access token, so a change applies at the next refresh, up to 5 minutes later. That's a reasonable default, but it has to be written down.
+→ **Recommendation:** Document "permission changes apply within one access-token lifetime." When a change must apply now (offboarding, a security incident), revoke the user's sessions ([G4](#g4)). mcp-gatehouse helps on its own here: it loads the record on every call, so ownership and record state are always current, even when the permission list in the token is up to 5 minutes old.
+
+**G6. Cookies have unstated requirements.**
+- **CSRF:** A cookie is sent automatically, so every state-changing endpoint needs `SameSite=Lax` or `Strict` plus a CSRF defence (a double-submit token or an Origin check).
+- **Domains:** Each Cloud Run service has its own `*.run.app` hostname, and browsers won't send a cookie to a different hostname. The original setup presumably sat behind a custom domain or load balancer, but that wasn't recorded.
+- **Size:** Browsers cap a cookie at about 4 KB. A fully resolved, field-level permission list can exceed that ([G11](#g11)).
+- **MCP clients aren't browsers.** Claude Code, Cursor and other MCP clients send `Authorization: Bearer`. They don't send cookies.
+→ **Recommendation:** Make the bearer header the primary transport. Cookies become an optional mode for browser front ends, with `__Host-` prefixed cookies, CSRF protection built in, and a refresh cookie scoped to the issuer's refresh path so it isn't sent to every service.
+
+**G7. Admission checks run in the frontend.**
+The frontend checks custom claims for signup completion and the buyer agreement. That check is only UX: the issuer has to enforce it too, and the original design says it does. What's unclear is what happens to an existing session when the agreement version changes.
+→ **Recommendation:** Run admission checks in the issuer, at login **and at every refresh**. Make them pluggable hooks ([section 3.4](#34-pluggable-pieces)), so "signed agreement v3" is one deployer's rule and not hard-coded.
+
+### Flow and design
+
+**G8. The refresh flow is ambiguous, and it races.**
+"The backend calls the refresh service itself" means every protected service needs the refresh token, the issuer's address and logic to set cookies. When a page fires several requests at an expired token, each service refreshes in parallel, and with rotation all but one of them present a retired refresh token. That trips reuse detection ([G4](#g4)) or produces a set of competing new tokens. Step 3, where the issuer is invoked "on the first call to a protected service," is also unclear about who calls it and with what.
+→ **Recommendation:** Clients talk to the issuer directly, and services only validate:
+- To log in, the client exchanges its upstream ID token at the issuer's `/token` endpoint (RFC 8693 token exchange).
+- When an access token expires, the service returns 401, and the client SDK refreshes once and retries. A grace window of a few seconds lets concurrent requests share one rotation.
+- If the goal is that frontend code never handles refresh, a small client SDK (or an optional backend-for-frontend) hides it. Services stay pure validators.
+
+**G9. The agent acts with the user's full power.**
+The agent carries the user's own token, so a prompt-injected agent can do anything the user can do, for as long as the session lasts. mcp-gatehouse's documentation describes this threat ("allowed isn't the same as wanted") and expects narrow, short-lived tokens issued per task. This issuer is where those tokens come from.
+→ **Recommendation:** Add a token-exchange grant for agents. The agent backend presents the user's access token as `subject_token` and its own credential as `actor_token`, and asks for `resource=<MCP server URL>` and, optionally, a subset of permissions. The issuer returns a token that:
+- has the MCP server as its audience,
+- carries an `act` claim naming the agent (RFC 8693), so policies and audit logs can tell "the agent acting for alice" from "alice",
+- holds permissions equal to the *intersection* of the user's permissions and the agent's configured ceiling,
+- can optionally carry `authorization_details` (RFC 9396) naming one record, so a token minted for "cancel order 4417" can't cancel order 4418,
+- lives no longer than the user's token, and by default 5 minutes.
+
+**G10. MCP clients can't connect directly.**
+The original design supports only its own frontend and agent. To let a user add the MCP server to Claude Code, Cursor or VS Code, the issuer has to act as an OAuth 2.1 authorization server, as the MCP authorization spec requires: authorization code with PKCE, authorization server metadata (RFC 8414), and client registration (Client ID Metadata Documents, or dynamic client registration). The MCP server also has to publish protected resource metadata (RFC 9728) that points to the issuer.
+→ **Recommendation:** Do this in phase 2. Design the claims and endpoints now so phase 2 adds grants without changing the token format.
+
+**G11. Embedding fully resolved permissions doesn't scale.**
+If "resolved" means wildcards are expanded into every field, the token grows with your schema. Even without expansion, a user in many groups can carry hundreds of strings.
+→ **Recommendation:** Resolve without expanding. The token carries the merged grant and deny patterns, wildcards intact and duplicates removed, and validators evaluate them with the shared matcher ([3.3](#33-permission-language-spec)). Add a size budget (for example 8 KB per token), and fail at issuance with a clear error rather than issuing a token that some proxy will truncate. If a deployment exceeds the budget, the fallback is to carry permission-set IDs plus a version and have validators resolve them from a cached copy. That fallback is phase 2 at the earliest.
+
+**G12. The permission language's semantics are underspecified.** Questions that a cross-language implementation must answer identically:
+- Do scopes nest? Does `order.any.read` imply `org` and `own`? (Decided: yes, `any` ⊇ `org` ⊇ `own`. See [3.3](#33-token-format-claims-spec) for how denials interact with nesting.)
+- Does `*` match only one segment, or the rest of the string? Is `order.*` valid? Is `*.own.read.*`?
+- Does a permission with no field, such as `order.own.read`, mean every field, or the action itself without field access?
+- What do "own" and "org" mean? The token can't know who owns a record. Only the server that loads the record can decide that, which is exactly what mcp-gatehouse's `Load` and policy do ([3.5](#35-mcp-gatehouse-integration)).
+- Which org? Membership has a single "company." Can a user belong to several orgs and switch between them? (Recommended: one active org per token, carried as an `org` claim. Switching org means a new token.)
+- Who enforces field-level permissions on output? A validator can say whether a call is allowed. Stripping `cost` from a response is a separate step that something has to run.
+- Is `-` allowed in the middle of a pattern? Are segments case-sensitive? Which characters are allowed?
+→ **Recommendation:** Write a short formal spec plus a shared **JSON file of test vectors** (pattern set, request, expected result), so every implementation, in any language, proves it agrees.
+
+**G13. The endpoint `permissions` object is unexplained.**
+`{ resource, admin, actions }` overlaps with the permission strings, and its semantics weren't recorded.
+→ **Recommendation:** Drop it. Each endpoint or tool declares the permission it needs in the same language, for example `require("order", "cancel")`, and the scope is resolved against the record ([3.5](#35-mcp-gatehouse-integration)). Admin is a permission like any other (`member.org.manage`), not a separate axis.
+
+**G14. Session lifetime is unclear.**
+Firebase refresh tokens are long-lived and refresh silently, so step 5 means a session effectively never ends while the browser has Firebase state. "One hour of inactivity" then only means "go back to Firebase silently."
+→ **Recommendation:** Make the policy explicit and configurable: an idle timeout (refresh-token lifetime), an absolute session maximum (for example 30 days), and re-login behaviour that depends on the upstream identity provider.
+
+### Adoption
+
+**G15. Everything is tied to one vendor:** Firebase for identity, Firestore-style membership storage, GCP Secret Manager and Cloud Run.
+→ **Recommendation:** Every one of these becomes a pluggable piece with a sensible default ([3.4](#34-pluggable-pieces)).
+
+**G16. A private library is the only way to validate.**
+Other people's services might be written in Go, TypeScript or Rust.
+→ **Recommendation:** Use only standards on the wire (a JWT, a JWKS, OAuth metadata), so any JWT library can validate a token. Ship a Python validator first, with first-class mcp-gatehouse support. Other languages need only a port of the permission matcher, and the test vectors ([G12](#g12)) make that safe.
+
+**G17. Things that were never mentioned:** clock-skew leeway, `jti` for audit correlation, an audit log of issuance and revocation, rate limiting on `/token`, the issuer as a single point of failure (validation keeps working offline from a cached JWKS, but nobody can log in or refresh while the issuer is down), machine-to-machine callers (client credentials grant), and how to administer groups and permission sets.
+→ **Recommendation:** Each of these is covered in section 3.
+
+---
+
+## 3. Proposed open-source design
+
+### 3.1 Goals
+
+1. **Five minutes to a working token.** One container, one config file, SQLite by default. `docker run`, point it at an OIDC provider, and get a token mcp-gatehouse accepts.
+2. **Standards only on the wire.** Any JWT library validates its tokens. There's no proprietary protocol.
+3. **Validators hold no secrets.** They need only the issuer's URL.
+4. **mcp-gatehouse support out of the box.** A `TokenVerifier` and policy helpers that are one import away.
+5. **Least privilege for agents** through token exchange, `act`, an agent permission ceiling, and optionally `authorization_details`.
+6. **Fail closed**, like mcp-gatehouse: unknown claims, missing audiences, an unknown `kid` or a malformed permission all deny.
+7. **Ready for hosting, without building it.** It ships self-host only, but nothing in it assumes one deployment per process: no global singletons, and keys, config and stores are scoped to an issuer instance. That keeps a hosted, multi-tenant version possible later without a rewrite.
+
+**Non-goals:** It isn't an identity provider (no passwords or MFA; it delegates login upstream), not a policy engine for business rules (mcp-gatehouse policies decide on records), and not a user directory.
+
+### 3.2 Components
+
+```mermaid
+flowchart LR
+    U[User] -->|Login| IDP[Upstream OIDC IdP<br/>Firebase, Auth0, Google, Keycloak...]
+    U --> APP[Frontend / client SDK]
+    APP -->|Exchange ID token| ISS[Issuer<br/>token, JWKS, revoke, admin]
+    ISS -->|Admission hooks| H[Deployer rules<br/>signup done, agreement signed]
+    ISS --> ST[(Store<br/>members, groups, sets, sessions)]
+    ISS --> KS[Key backend<br/>local file, GCP KMS, AWS KMS, Vault]
+    APP -->|Bearer access token| SVC[Your services<br/>validate via JWKS]
+    APP --> AG[Agent backend]
+    AG -->|Token exchange<br/>subject_token + actor_token| ISS
+    AG -->|MCP-audience token| MCP[MCP server<br/>mcp-gatehouse + verifier]
+    SVC -.->|Fetch and cache JWKS| ISS
+    MCP -.->|Fetch and cache JWKS| ISS
+```
+
+| Component | Ships as | Notes |
+|---|---|---|
+| Issuer server | Container image plus a Python package | Stateless apart from the store. Scales horizontally. |
+| Validator library | `pip install gatehouse-issuer` | JWKS caching, claim checks, the permission matcher |
+| mcp-gatehouse adapter | `pip install gatehouse-issuer[gatehouse]` | `TokenVerifier`, `permits()` policy, a `Scope` helper |
+| Admin CLI | `gatehouse-issuer admin ...` | Manage members, groups and sets, and revoke sessions. Config as code in phase 1. |
+| Permission spec plus test vectors | `spec/permissions.md` and `spec/vectors.json` | The contract any port has to pass |
+| Client helper (optional) | A small JavaScript snippet or package | Refresh once on 401 and retry. Handles cookie mode. |
+
+### 3.3 Token format (claims spec)
+
+Access token: a JWT signed ES256, with header `typ: at+jwt` (RFC 9068) and a `kid`.
+
+| Claim | Meaning | Required |
+|---|---|---|
+| `iss` | Issuer URL | yes |
+| `sub` | User ID, stable and unique per issuer (not an email address) | yes |
+| `aud` | The service or MCP server the token is for (its resource URL) | yes |
+| `exp`, `iat`, `nbf` | Lifetime, 5 minutes by default | yes |
+| `jti` | Unique token ID, for the audit trail | yes |
+| `client_id` | The application the token was issued to | yes |
+| `sid` | Session ID, used for revocation | yes |
+| `scope` | Coarse OAuth scopes, space-separated (for gateways and mcp-gatehouse's `scopes=`) | optional |
+| `org` | The active organisation or tenant | when multi-tenant |
+| `perms` | Merged grant and deny patterns, unexpanded | yes (can be empty) |
+| `perms_v` | Version of the permission language, starting at `1` | yes |
+| `act` | `{ "sub": "agent:support-bot" }` when an agent acts for the user (RFC 8693) | exchange grant only |
+| `authorization_details` | RFC 9396 objects that pin a token to specific records or actions | optional |
+
+**Mapping to mcp-gatehouse**, whose `Caller` and `AuthorizationRequest` read these through the SDK's `AccessToken`: `client_id` → `client_id`, `sub` → `subject`, `scope` → `scopes`, `aud` → `resource`, and the full claim set (with `iss`, `act`, `perms`, `org`, `authorization_details`) → `claims`. With these, the audit log names the user, the client and the agent with no extra work.
+
+**Permission language spec** (decided, 2026-11-16, designed fresh rather than copied from `my_auth`):
+
+- Grammar: `[-]resource.scope.action[.field]`, segments `[a-z0-9_]+` or `*`, case-sensitive.
+- `*` in the middle of a pattern matches exactly one segment. A `*` as the last segment matches that segment and everything below it, so `order.*` means everything on orders and `order.own.*` means every action and field on your own orders.
+- Leaving out `field` grants the action on every field: `order.own.read` is the same as `order.own.read.*`. Field-level rules are opt-in, through denials such as `-order.own.read.cost`.
+- Scopes nest: `any` ⊇ `org` ⊇ `own`.
+- **The request's scope** is the narrowest scope the record falls into for this caller: `own` if the caller owns it, else `org` if it's in the caller's active org, else `any`.
+- A grant matches when its scope covers the request's scope. So does a denial. That means `-order.own.cancel` blocks cancelling your own orders even if you hold `order.any.cancel`, and `-order.any.cancel` blocks cancelling every order. Denial always wins, as in the original design.
+- Evaluation: a request is allowed if at least one grant matches **and no denial matches**. Specificity is ignored.
+- A pattern that doesn't parse is a validation error for the whole token (fail closed), not a skipped line.
+
+### 3.4 Pluggable pieces
+
+Each one is a small Python protocol with a default implementation and one or two alternatives, so nobody has to fork the project:
+
+| Piece | Default | Alternatives |
+|---|---|---|
+| Upstream identity | Any OIDC provider (discovery URL, client ID) | Firebase preset, Google, Auth0, Keycloak, a dev-mode fake for tests |
+| Admission hooks | None | Python callables: `(upstream_claims, member) -> Admit \| Reject(reason)`. Run at login and at every refresh. |
+| Membership store | SQLite | Postgres, Firestore. Read-only YAML for config as code. |
+| Session store | Same as the membership store | Redis for high volume |
+| Signing keys | A local key file, auto-generated in dev mode | GCP KMS, AWS KMS, Vault Transit. Secret Manager holds a private key, not a shared secret. |
+| Audit sink | JSONL on stdout | OpenTelemetry, a callable. Same spirit as mcp-gatehouse's audit log. |
+
+Example config for a first run:
+
+```yaml
+issuer: https://auth.example.com
+upstream:
+  oidc: https://securetoken.google.com/my-firebase-project
+  client_id: my-firebase-project
+audiences:
+  - https://api.example.com
+  - https://mcp.example.com
+agents:
+  support-bot:
+    ceiling: ["order.own.read.*", "order.own.cancel"]
+groups:
+  buyers: [buyer-basic]
+permission_sets:
+  buyer-basic: ["order.own.read.*", "-order.own.read.cost", "order.own.cancel"]
+members:
+  - sub_from_upstream: "firebase-uid-123"
+    groups: [buyers]
+    org: acme
+```
+
+### 3.5 mcp-gatehouse integration
+
+This is where the design pays off. The token says what kind of thing the user may do. mcp-gatehouse loads the record and decides whether this particular record falls inside that permission. Together they cover the scope check that the original design couldn't make from the token alone.
+
+```python
+from mcp_gatehouse import Gatehouse, AccessTier, Load
+from gatehouse_issuer.gatehouse import IssuerTokenVerifier, permits, visible_scope
+
+verifier = IssuerTokenVerifier(issuer="https://auth.example.com",
+                               audience="https://mcp.example.com")
+
+# "own" resolves to record.owner == caller.subject, and "org" to record.org == the org claim.
+can_cancel = permits("order", "cancel", owner=lambda o: o.owner, org=lambda o: o.org_id)
+
+@gatehouse.tool(tier=AccessTier.DESTRUCTIVE, authorize=can_cancel)
+def cancel_order(order_id: str, order: Annotated[Order, Load(load_order)]) -> str: ...
+```
+
+- `IssuerTokenVerifier` implements the MCP SDK's `TokenVerifier`. It checks the signature against the JWKS, plus `iss`, `aud`, `exp` and `nbf` with leeway, and `typ`. It fills `AccessToken.subject`, `resource` and `claims`, so mcp-gatehouse's `Caller` and audit log are complete.
+- `permits(resource, action, ...)` returns a mcp-gatehouse policy. It reads `request.claims["perms"]`, finds the scopes the caller holds for that action, and checks them against the loaded record. Its `Deny` reasons are specific ("has order.own.cancel; order 4418 belongs to someone else"), so the audit log explains each refusal.
+- `visible_scope("order", "read")` returns a mcp-gatehouse `Scope` function for list tools: `own` → filter by subject, `org` → filter by org, `any` → no filter. Pair it with `authorize_items=permits(...)`.
+- `fields_allowed("order", "read", record)` returns the fields the caller may see, and `redact(record, request, "order", "read")` strips the rest, so a tool can drop `cost` before it returns. mcp-gatehouse doesn't filter fields, so this is the tool's job, made a one-liner. It's opt-in per tool, so a tool that forgets leaks the field. Say so in the docs. If the helper proves useful, propose a generic output hook to mcp-gatehouse later so the gate can enforce it.
+- If `authorization_details` is present, `permits()` also requires that it names the loaded record.
+- `act` passes through to `request.claims`, so a policy can refuse destructive actions to agents while allowing them to the user directly.
+
+### 3.6 Endpoints
+
+Phase 1:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /.well-known/openid-configuration` and `/.well-known/oauth-authorization-server` | Metadata (RFC 8414) |
+| `GET /.well-known/jwks.json` | Public keys |
+| `POST /token`, grant `urn:ietf:params:oauth:grant-type:token-exchange` | Upstream ID token → token pair. User token plus agent credential → MCP-audience token. |
+| `POST /token`, grant `refresh_token` | Rotate with reuse detection |
+| `POST /token`, grant `client_credentials` | Service-to-service callers |
+| `POST /revoke` (RFC 7009) | Revoke a refresh token or a session |
+| `GET /healthz` | Liveness and readiness |
+
+Phase 2: `/authorize` (authorization code + PKCE, delegating login upstream), client registration, introspection (RFC 7662) for strict mode, an admin API and a minimal admin UI.
+
+### 3.7 Phases
+
+1. **Phase 1, the core:** keys and JWKS, the claims spec, the permission spec and test vectors, the token-exchange and refresh grants, sessions and revocation, the SQLite and YAML stores, the OIDC upstream with a Firebase preset, admission hooks, the Python validator and mcp-gatehouse adapter, an end-to-end example running the mcp-gatehouse demo order desk on issuer tokens, a Docker image and docs.
+2. **Phase 2, direct MCP clients:** the authorization code + PKCE flow, client registration, protected resource metadata helpers for mcp-gatehouse servers, Postgres, KMS backends, cookie mode with CSRF, the admin API.
+3. **Phase 3:** a JavaScript or TypeScript validator port, strict-mode revocation push, the admin UI, and the fallback for permission sets that are too big for a token.
+
+### 3.8 Security defaults (all on, out of the box)
+
+- ES256, with `alg` pinned on the validator side (no `none`, no algorithm confusion).
+- `aud` is required, and a validator configured with no audience refuses to start.
+- Access tokens last 5 minutes. Refresh tokens last 1 hour idle and 30 days absolute, rotated with reuse detection.
+- Dev mode (auto-generated keys, the fake upstream) refuses to start unless `--dev` is set, and marks every token it issues with `"dev": true`. Validators reject that claim unless they're also in dev mode.
+- Every issuance, refresh, exchange, revocation and rejected admission is written to the audit sink with `jti`, `sid`, `sub`, `client_id` and `act`. Tokens are never logged.
+- `/token` is rate-limited per client and per IP.
+
+---
+
+## Decisions
+
+Decided on 2026-11-16. Each row gives the choice, the main alternative that was rejected, and the cost being accepted.
+
+| # | Question | Decision | Rejected alternatives | Cost accepted |
+|---|---|---|---|---|
+| Q1 | Name and brand | **`gatehouse-issuer`**, a sibling of mcp-gatehouse that also works without it | A standalone name (no discovery). Shipping inside mcp-gatehouse (breaks its two-dependency promise, and its docs say it doesn't issue tokens). | Non-MCP users may assume it's MCP-only. The two projects' reputations are linked. |
+| Q2 | Stack | **Python, Starlette or FastAPI** | Go or TypeScript, which would mean two implementations of the permission matcher from day one | A larger image and slower per request, neither of which matters at token-issuing volumes |
+| Q3 | License | **MIT**, matching mcp-gatehouse | Apache-2.0 (an explicit patent grant). AGPL (blocks adoption of an auth component). | No patent grant. Anyone can host it commercially. |
+| Q4 | v1 scope | **Token exchange only.** Direct MCP-client login (authorization code + PKCE) comes in phase 2. | Including `/authorize` in v1, which roughly doubles phase 1 | No "add it to Claude Code and sign in" demo at launch |
+| Q5a | Scope nesting | **Nest:** `any` ⊇ `org` ⊇ `own`. Denials nest the same way, so denial always wins. | Independent scopes (verbose, and surprising for admins) | The nesting rule needs clear docs and test vectors |
+| Q5b | Wildcard reach | **A trailing `*` reaches below.** A `*` in the middle matches one segment. | `*` always matching exactly one segment (`order.*` would silently match nothing) | Two rules for `*` to document and test |
+| Q5c | Omitted field | **All fields:** `order.own.read` is the same as `order.own.read.*` | Action only, with fields granted separately (verbose) | A sensitive field added later is exposed unless someone adds a denial |
+| Q6 | Multi-org users | **One active org per token** (`org` claim). Switching org means a new token. | Every org in one token (cross-tenant bugs, large tokens) | Cross-org views need one token per org |
+| Q7 | Field filtering | **A helper in gatehouse-issuer** (`fields_allowed`, `redact`). Propose a generic output hook to mcp-gatehouse later if it proves useful. | Making it an mcp-gatehouse feature now, or doing both at once | It's opt-in per tool, so a tool that forgets leaks the field |
+| Q8 | Cookies | **Bearer only in v1.** Cookie mode with CSRF defence in phase 2. | Cookies in v1, or never supporting them | In v1, browser apps hold tokens in JS memory or run their own backend-for-frontend |
+| Q9 | Original `my_auth` code | **Not used.** The permission spec is designed fresh, so there are no IP questions. | Reading the old code first | Edge cases the old system had already solved are lost |
+| Q10 | Admin | **YAML config as code, plus a CLI** for runtime tasks such as revoking sessions. Admin API in phase 2. | An admin API in v1 | Membership changes need a reload. Doesn't suit self-signup apps yet. |
+| Q11 | Hosting | **Self-host only, but ready for hosting:** no global singletons, and keys, config and stores scoped per issuer instance | Self-host forever (a refactor later). Hosted first (slows launch, big liability). | A little extra care in v1 |
+
+## Phase 1 build decisions
+
+Decided on 2026-11-16, before phase 1 was built. These settle points the sections above left open, and they're as binding as the table above.
+
+| # | Question | Decision |
+|---|---|---|
+| B1 | Call-level checks (no field) | A call needs a grant that covers every field (`order.own.read` or `order.own.read.*`). A field-only grant such as `order.own.read.status` counts only where the request names a field (`fields_allowed`, a per-field write check). Only a denial that covers every field blocks a call; `-order.own.read.cost` removes that field and nothing else. A tool that forgets `redact()` can then leak only fields someone denied on purpose (the Q7 cost), never fields nobody granted. |
+| B2 | `sub` | An issuer-assigned member `id` from the YAML, mapped from `sub_from_upstream`. Switching upstream IdP doesn't change anyone's `sub`. |
+| B3 | Signed in upstream, no member entry | Refused with `access_denied`, and audited. |
+| B4 | Membership store in phase 1 | YAML only, reloaded when the file changes. SQLite holds sessions, refresh tokens and spent assertion `jti`s. The `MembershipStore` protocol is the extension point for SQLite, Postgres and Firestore membership in phase 2. |
+| B5 | Admission hooks at refresh | Hooks get the upstream claims stored at login, limited to the ones `upstream.session_claims` lists (plus the upstream `iss` and `sub`), the member re-read on every refresh, and the stage (`login` or `refresh`). A rejection at refresh revokes the session. |
+| B6 | How agents and service clients authenticate | `private_key_jwt` (RFC 7523): a short JWT the client signs with its own key; the issuer holds only public keys. It's the `actor_token` (type `urn:ietf:params:oauth:token-type:jwt`) in the agent exchange and the `client_assertion` for `client_credentials`. Each is single-use by `jti`. No shared secrets. |
+| B7 | Which user tokens an agent may exchange | Only a token whose `aud` is that agent's registered `audience`, for a `resource` on the agent's allow-list, carrying no `act` (no delegation chains in v1). |
+| B8 | Refresh grace window | A second use of a just-rotated refresh token inside the window (default 5 s) gets a sibling refresh token in the same session. A retired token presented after the window revokes the whole session. Nothing is stored in recoverable form. |
+| B9 | `client_credentials` tokens | `sub` is the `client_id` (RFC 9068), each token gets a fresh `sid`, `perms` come from the groups named on the client, `org` from the client's entry. No refresh token. |
+| B10 | Naming the agent in mcp-gatehouse's audit log | The exchanged token's `client_id` is the agent's (RFC 8693 §4.3), so gatehouse lines read "alice via support-bot". The issuer's audit line for the exchange ties the user, the frontend client, the agent and the new `jti` together. (mcp-gatehouse's audit `caller` can't carry `act`; adding it would be a change in that project.) |
+| B11 | The demo order desk over HTTP | The example imports the demo's `Order`, `OrderDesk` and `describe` and registers the same four tools over streamable HTTP with `IssuerTokenVerifier` and `permits()`. mcp-gatehouse is unchanged. The agent never answers an approval form. |
+| B12 | Narrowing and pinning an agent token | The agent sends RFC 9396 `authorization_details` with the exchange, such as `[{"type": "order", "identifier": "4417", "actions": ["cancel"]}]`. Each entry narrows `perms` to those actions on that resource (`order.*.cancel`), on top of user ∩ ceiling, and is copied into the token. `permits()` then needs an entry matching the resource, the action and, when given, the record's id. A pinned token is denied anything no entry names. Other RFC 9396 fields (`locations`, `datatypes`, `privileges`) are refused. |
+
+Defaults taken from the sections above and the RFCs they cite, unless a later decision changes them:
+
+- Patterns normalise to four segments. `*` alone means everything; `order.*` is valid; `order.own` (no action, no trailing `*`), five or more segments and partial wildcards such as `ord*` are malformed. The scope segment is `own`, `org`, `any` or `*` (which means `any`). One malformed entry, or a `perms_v` other than 1, rejects the whole token.
+- A denial covers its own scope and the narrower ones, so `order.any.cancel` with `-order.own.cancel` still allows cancelling a colleague's order (request scope `org`).
+- With no `org` claim, the org scope never applies.
+- The login exchange must name a `resource` from the client's allowed list; there's no default. A refresh may name another allowed one (RFC 8707). `scope` is what was requested, cut down to what the client may have.
+- An exchanged token keeps the subject token's `sid`, and expires at the earlier of the subject token's `exp` and the agent lifetime (5 minutes). The session must still be live.
+- `/revoke` with a refresh token or an access token revokes its whole session. Unknown tokens get 200 (RFC 7009).
+- Keys move through next, signing, retiring and removed on timestamps, so replicas agree without coordinating. A new key is published at least one JWKS cache period (5 minutes) before it signs; a retired key stays published until the longest access-token lifetime plus leeway has passed. ES256 only in phase 1.
+- Validators allow 30 s of leeway, refetch the JWKS on an unknown `kid` at most every 30 s, and keep using cached keys for up to 24 h while the issuer is unreachable.
+- Rate limits are counted per process, by `client_id` and by peer IP. `X-Forwarded-For` is read only from configured trusted proxies.
+- `--dev` adds a local fake OIDC upstream; `gatehouse-issuer dev id-token <upstream-sub>` prints an ID token that goes through the normal exchange.

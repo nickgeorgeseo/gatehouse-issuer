@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling>=1.32,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gatehouse-issuer"
+version = "0.1.0"
+description = "A token issuer for mcp-gatehouse and any JWT validator: short-lived, narrowly scoped ES256 access tokens, validated offline through a public JWKS."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Nick George", email = "nick@nickgeorgeai.com" }]
+keywords = ["mcp", "oauth", "jwt", "jwks", "token-exchange", "authorization", "ai-agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+    "Topic :: Security",
+]
+# The validator and the permission matcher. Everything else is an extra.
+dependencies = ["pyjwt[crypto]>=2.10.1"]
+
+[project.optional-dependencies]
+server = ["starlette>=0.40", "uvicorn>=0.31", "pyyaml>=6", "anyio>=4.1"]
+gatehouse = ["mcp-gatehouse>=0.6,<0.7"]
+dev = [
+    "pytest>=8",
+    "anyio>=4",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+gatehouse-issuer = "gatehouse_issuer.server.cli:main"
+
+[project.urls]
+Repository = "https://github.com/nickgeorgeseo/gatehouse-issuer"
+Issues = "https://github.com/nickgeorgeseo/gatehouse-issuer/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gatehouse_issuer"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"spec/vectors.json" = "gatehouse_issuer/spec/vectors.json"
+"spec/permissions.md" = "gatehouse_issuer/spec/permissions.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]

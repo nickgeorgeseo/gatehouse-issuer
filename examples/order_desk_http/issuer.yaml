@@ -1,0 +1,48 @@
+# The issuer for the order-desk example. run.py copies this, fills in the
+# agent's public key, and starts the issuer with --dev on it.
+#
+# Dev mode: the issuer's keys are generated, the upstream is a fake identity
+# provider, and every token is marked "dev": true. The MCP server's
+# verifier runs in dev mode too, or it would refuse them.
+
+issuer: http://127.0.0.1:8000
+upstream:
+  dev: true                       # `gatehouse-issuer dev id-token alice@dev` signs alice in
+data_dir: .gatehouse-issuer
+audit:
+  jsonl: issuer-audit.jsonl
+
+audiences:
+  - http://127.0.0.1:8100         # the agent backend: alice's front end gets tokens for it
+  - http://127.0.0.1:8001/mcp     # the order desk MCP server: only agent tokens go there
+
+clients:
+  web:                            # alice's front end
+    type: public
+    audiences: [http://127.0.0.1:8100]
+
+agents:
+  support-bot:
+    audience: http://127.0.0.1:8100       # it may exchange tokens sent to it...
+    resources: [http://127.0.0.1:8001/mcp] # ...for tokens to the order desk
+    # The most an agent token may ever hold, whatever the user can do.
+    ceiling: ["order.own.read", "order.own.note", "order.own.cancel"]
+    jwk: {}                       # run.py puts the agent's public key here
+
+groups:
+  buyers: [buyer]
+
+permission_sets:
+  buyer:
+    - order.own.read
+    - -order.own.read.version     # an internal field: never shown
+    - order.own.note
+    - order.own.cancel
+
+members:
+  - id: alice
+    sub_from_upstream: alice@dev
+    groups: [buyers]
+  - id: dana
+    sub_from_upstream: dana@dev
+    groups: [buyers]

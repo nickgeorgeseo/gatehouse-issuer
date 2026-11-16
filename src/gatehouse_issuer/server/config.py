@@ -1,0 +1,367 @@
+"""The issuer's YAML config.
+
+```yaml
+issuer: https://auth.example.com
+upstream:
+  firebase: my-firebase-project      # or  oidc: <issuer URL> + client_id: ...,  or  dev: true
+  session_claims: [agreement_version]
+audiences: [https://agent.example.com, https://mcp.example.com]
+clients:   {web: {type: public, audiences: [https://agent.example.com]}}
+agents:    {support-bot: {audience: ..., resources: [...], ceiling: [...], jwk: {...}}}
+groups:    {buyers: [buyer-basic]}
+permission_sets: {buyer-basic: ["order.own.read", "-order.own.read.cost", "order.own.cancel"]}
+members:   [{id: alice, sub_from_upstream: firebase-uid-123, groups: [buyers], org: acme}]
+```
+
+Everything else has a secure default. Relative paths are relative to the
+config file. The directory sections (``audiences``, ``clients``,
+``agents``, ``groups``, ``permission_sets``, ``members``) reload when the
+file changes; the rest needs a restart.
+"""
+
+from __future__ import annotations
+
+import importlib
+import ipaddress
+import os
+import sys
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+import yaml
+
+from ..jwks import _is_loopback
+from .membership import ConfigError, Directory, _id, _mapping, _only, _strings, parse_directory
+from .ratelimit import Limit
+
+__all__ = [
+    "ConfigError",
+    "ConfigSource",
+    "IssuerConfig",
+    "RateLimits",
+    "TokenSettings",
+    "UpstreamSettings",
+    "load_config",
+    "parse_config",
+]
+
+DIRECTORY_KEYS = ("audiences", "clients", "agents", "groups", "permission_sets", "members")
+TOP_KEYS = (
+    "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",
+    "rate_limits", "trusted_proxies", *DIRECTORY_KEYS,
+)
+
+
+@dataclass(frozen=True)
+class TokenSettings:
+    access_seconds: int = 300
+    agent_seconds: int = 300
+    refresh_idle_seconds: int = 3600
+    session_max_seconds: int = 30 * 86400
+    refresh_grace_seconds: int = 5
+    leeway_seconds: int = 30
+    max_bytes: int = 8192
+
+    def check(self) -> None:
+        if not 60 <= self.access_seconds <= 3600:
+            raise ConfigError("tokens.access_seconds must be between 60 and 3600")
+        if not 30 <= self.agent_seconds <= self.access_seconds:
+            raise ConfigError("tokens.agent_seconds must be between 30 and access_seconds")
+        if not 60 <= self.refresh_idle_seconds <= self.session_max_seconds:
+            raise ConfigError("tokens.refresh_idle_seconds must be at least 60 and at most session_max_seconds")
+        if not 0 <= self.refresh_grace_seconds <= 60:
+            raise ConfigError("tokens.refresh_grace_seconds must be between 0 and 60")
+        if not 0 <= self.leeway_seconds <= 300:
+            raise ConfigError("tokens.leeway_seconds must be between 0 and 300")
+        if not 1024 <= self.max_bytes <= 16 * 1024:
+            raise ConfigError("tokens.max_bytes must be between 1024 and 16384")
+
+
+@dataclass(frozen=True)
+class UpstreamSettings:
+    kind: str  # "oidc", "firebase" or "dev"
+    issuer: str | None = None
+    client_id: str | None = None
+    algorithms: tuple[str, ...] = ("RS256", "ES256", "PS256")
+    session_claims: tuple[str, ...] = ()
+    key_file: Path | None = None
+
+
+@dataclass(frozen=True)
+class RateLimits:
+    per_ip: Limit = Limit(per_minute=60, burst=30)
+    per_client: Limit = Limit(per_minute=120, burst=60)
+
+
+@dataclass(frozen=True)
+class IssuerConfig:
+    issuer: str
+    data_dir: Path
+    keys_file: Path
+    jwks_cache_seconds: int
+    sqlite_path: Path
+    tokens: TokenSettings
+    upstream: UpstreamSettings
+    admission: tuple[Callable[..., Any], ...]
+    admission_names: tuple[str, ...]
+    audit_jsonl: str
+    rate_limits: RateLimits
+    trusted_proxies: tuple[Any, ...]
+    directory: Directory
+    dev: bool
+    source: Path | None = None
+
+    @property
+    def token_endpoint(self) -> str:
+        return self.issuer.rstrip("/") + "/token"
+
+    @property
+    def retain_seconds(self) -> int:
+        """How long a superseded signing key stays published."""
+        return max(self.tokens.access_seconds, self.tokens.agent_seconds) + self.tokens.leeway_seconds
+
+
+def _int(section: Mapping[str, Any], key: str, default: int, where: str) -> int:
+    value = section.get(key, default)
+    if type(value) is not int:
+        raise ConfigError(f"{where}.{key} must be a whole number")
+    return value
+
+
+def _check_issuer(value: Any, dev: bool) -> str:
+    if not isinstance(value, str) or not value:
+        raise ConfigError("issuer: the issuer's public URL is required, e.g. https://auth.example.com")
+    parts = urllib.parse.urlsplit(value)
+    if parts.query or parts.fragment or value.endswith("/"):
+        raise ConfigError("issuer: no query, fragment or trailing slash")
+    if parts.scheme == "https" and parts.hostname:
+        return value
+    if parts.scheme == "http" and parts.hostname and (dev or _is_loopback(parts.hostname)):
+        return value
+    raise ConfigError("issuer must be https (http only to localhost, or with --dev)")
+
+
+def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettings:
+    section = _mapping(raw, "upstream")
+    _only(section, {"oidc", "client_id", "firebase", "dev", "algorithms", "session_claims"}, "upstream")
+    kinds = [k for k in ("oidc", "firebase", "dev") if k in section]
+    if len(kinds) != 1:
+        raise ConfigError("upstream: give exactly one of oidc, firebase or dev")
+    session_claims = tuple(_strings(section.get("session_claims"), "upstream.session_claims"))
+    kind = kinds[0]
+    if kind == "dev":
+        if section["dev"] is not True and not isinstance(section["dev"], dict):
+            raise ConfigError("upstream.dev must be true")
+        if not dev:
+            raise ConfigError("upstream.dev is the fake identity provider: it only runs with --dev")
+        return UpstreamSettings("dev", session_claims=session_claims, key_file=data_dir / "dev-upstream-keys.json")
+    if kind == "firebase":
+        project = section["firebase"]
+        if not isinstance(project, str) or not project:
+            raise ConfigError("upstream.firebase must be the Firebase project ID")
+        return UpstreamSettings(
+            "firebase", issuer=f"https://securetoken.google.com/{project}", client_id=project,
+            algorithms=("RS256",), session_claims=session_claims,
+        )
+    issuer = section["oidc"]
+    if not isinstance(issuer, str) or not issuer.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+        raise ConfigError("upstream.oidc must be the identity provider's https issuer URL")
+    client_id = section.get("client_id")
+    if not isinstance(client_id, str) or not client_id:
+        raise ConfigError("upstream.client_id is required: the audience the provider puts in its ID tokens")
+    algorithms = tuple(_strings(section.get("algorithms"), "upstream.algorithms")) or ("RS256", "ES256", "PS256")
+    for alg in algorithms:
+        if alg not in ("RS256", "ES256", "PS256"):
+            raise ConfigError(f"upstream.algorithms: {alg!r} isn't allowed (RS256, ES256 or PS256 only)")
+    return UpstreamSettings("oidc", issuer=issuer.rstrip("/"), client_id=client_id, algorithms=algorithms,
+                            session_claims=session_claims)
+
+
+def _hooks(raw: Any) -> tuple[tuple[Callable[..., Any], ...], tuple[str, ...]]:
+    names = _strings(raw, "admission")
+    hooks = []
+    for name in names:
+        module_name, _, attr = name.partition(":")
+        if not module_name or not attr:
+            raise ConfigError(f"admission: {name!r} must be module:function")
+        try:
+            hook = getattr(importlib.import_module(module_name), attr)
+        except (ImportError, AttributeError) as exc:
+            raise ConfigError(f"admission: can't load {name!r} ({type(exc).__name__})") from None
+        if not callable(hook):
+            raise ConfigError(f"admission: {name!r} isn't callable")
+        hooks.append(hook)
+    return tuple(hooks), tuple(names)
+
+
+def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | None = None) -> IssuerConfig:
+    raw = _mapping(raw, "the config")
+    _only(raw, TOP_KEYS, "the config")
+    issuer = _check_issuer(raw.get("issuer"), dev)
+
+    def path(value: Any, default: Path) -> Path:
+        if value is None:
+            return default
+        if not isinstance(value, str) or not value:
+            raise ConfigError("paths must be strings")
+        p = Path(value).expanduser()
+        return p if p.is_absolute() else base_dir / p
+
+    # The container sets GATEHOUSE_ISSUER_DATA_DIR, so a read-only mounted
+    # config still has somewhere writable for keys and the session store.
+    default_data = os.environ.get("GATEHOUSE_ISSUER_DATA_DIR")
+    data_dir = path(raw.get("data_dir"), Path(default_data) if default_data else base_dir / ".gatehouse-issuer")
+
+    keys = _mapping(raw.get("keys"), "keys")
+    _only(keys, {"file", "jwks_cache_seconds"}, "keys")
+    jwks_cache = _int(keys, "jwks_cache_seconds", 300, "keys")
+    if not 60 <= jwks_cache <= 3600:
+        raise ConfigError("keys.jwks_cache_seconds must be between 60 and 3600")
+
+    store = _mapping(raw.get("store"), "store")
+    _only(store, {"sqlite"}, "store")
+
+    t = _mapping(raw.get("tokens"), "tokens")
+    _only(t, TokenSettings.__dataclass_fields__, "tokens")
+    tokens = TokenSettings(**{k: _int(t, k, getattr(TokenSettings, k), "tokens") for k in TokenSettings.__dataclass_fields__})
+    tokens.check()
+
+    audit = _mapping(raw.get("audit"), "audit")
+    _only(audit, {"jsonl"}, "audit")
+    audit_jsonl = audit.get("jsonl", "-")
+    if not isinstance(audit_jsonl, str) or not audit_jsonl:
+        raise ConfigError("audit.jsonl must be a path, or - for stdout")
+    if audit_jsonl != "-":
+        audit_jsonl = str(path(audit_jsonl, base_dir))
+
+    limits = _mapping(raw.get("rate_limits"), "rate_limits")
+    _only(limits, {"per_ip", "per_client"}, "rate_limits")
+    parsed_limits = {}
+    for key in ("per_ip", "per_client"):
+        if key in limits:
+            entry = _mapping(limits[key], f"rate_limits.{key}")
+            _only(entry, {"per_minute", "burst"}, f"rate_limits.{key}")
+            try:
+                parsed_limits[key] = Limit(float(entry.get("per_minute", 0)), int(entry.get("burst", 0)))
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(f"rate_limits.{key}: {exc}") from None
+    rate_limits = RateLimits(**parsed_limits)
+
+    proxies = []
+    for value in _strings(raw.get("trusted_proxies"), "trusted_proxies"):
+        try:
+            proxies.append(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            raise ConfigError(f"trusted_proxies: {value!r} is not an address or network") from None
+
+    hooks, hook_names = _hooks(raw.get("admission"))
+
+    return IssuerConfig(
+        issuer=issuer,
+        data_dir=data_dir,
+        keys_file=path(keys.get("file"), data_dir / "keys.json"),
+        jwks_cache_seconds=jwks_cache,
+        sqlite_path=path(store.get("sqlite"), data_dir / "issuer.db"),
+        tokens=tokens,
+        upstream=_upstream(raw.get("upstream"), base_dir, data_dir, dev),
+        admission=hooks,
+        admission_names=hook_names,
+        audit_jsonl=audit_jsonl,
+        rate_limits=rate_limits,
+        trusted_proxies=tuple(proxies),
+        directory=parse_directory(raw, issuer=issuer),
+        dev=dev,
+        source=source,
+    )
+
+
+def _read_yaml(path: Path) -> Any:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return yaml.safe_load(fh)
+    except OSError as exc:
+        raise ConfigError(f"can't read {path} ({type(exc).__name__})") from None
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}" if mark is not None else ""
+        raise ConfigError(f"{path} isn't valid YAML{where}") from None
+
+
+def load_config(path: str | os.PathLike[str], *, dev: bool = False) -> IssuerConfig:
+    source = Path(path).expanduser().resolve()
+    return parse_config(_read_yaml(source), base_dir=source.parent, dev=dev, source=source)
+
+
+class ConfigSource:
+    """The live directory. Re-reads the file when it changes (checked at
+    most every ``check_interval`` seconds). A file that no longer parses
+    keeps the last good directory in force, and ``on_error`` hears why."""
+
+    def __init__(
+        self,
+        config: IssuerConfig,
+        *,
+        check_interval: float = 2.0,
+        on_reload: Callable[[Directory], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> None:
+        self.config = config
+        self._directory = config.directory
+        self._check_interval = check_interval
+        self._on_reload = on_reload
+        self._on_error = on_error
+        self._lock = threading.Lock()
+        self._last_check = time.monotonic()
+        self._stamp = self._stat()
+
+    def _stat(self) -> tuple[int, int] | None:
+        if self.config.source is None:
+            return None
+        try:
+            st = self.config.source.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def directory(self) -> Directory:
+        if self.config.source is None:
+            return self._directory
+        now = time.monotonic()
+        if now - self._last_check < self._check_interval:
+            return self._directory
+        with self._lock:
+            self._last_check = now
+            stamp = self._stat()
+            if stamp is None or stamp == self._stamp:
+                return self._directory
+            self._stamp = stamp
+            try:
+                fresh = load_config(self.config.source, dev=self.config.dev)
+            except ConfigError as exc:
+                message = f"config reload failed, keeping the last good directory: {exc}"
+                sys.stderr.write(f"gatehouse-issuer: {message}\n")
+                if self._on_error:
+                    self._on_error(str(exc))
+                return self._directory
+            changed = [k for k in TOP_KEYS if k not in DIRECTORY_KEYS and getattr(fresh, _attr(k), None) != getattr(self.config, _attr(k), None)]
+            if changed:
+                sys.stderr.write(
+                    "gatehouse-issuer: reloaded the directory; restart to apply changes to "
+                    + ", ".join(changed) + "\n"
+                )
+            self._directory = fresh.directory
+            if self._on_reload:
+                self._on_reload(fresh.directory)
+            return self._directory
+
+
+def _attr(key: str) -> str:
+    return {"keys": "keys_file", "store": "sqlite_path", "audit": "audit_jsonl", "admission": "admission_names"}.get(key, key)
+
+
+# Re-exported for callers that validate IDs the same way the config does.
+validate_id = _id

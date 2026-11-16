@@ -1,0 +1,1288 @@
+{
+  "version": 1,
+  "description": "Test vectors for the gatehouse-issuer permission language, version 1 (spec/permissions.md). An implementation passes when every case returns its expect value. 'error' means the pattern set or the request is malformed; any error counts, whatever its message.",
+  "cases": [
+    {
+      "id": "exact-field",
+      "perms": [
+        "order.own.read.status"
+      ],
+      "request": "order.own.read.status",
+      "expect": "allow",
+      "note": "A grant matches the same field request."
+    },
+    {
+      "id": "exact-action",
+      "perms": [
+        "order.own.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "allow",
+      "note": "A grant with no field covers every field, so it decides the action request."
+    },
+    {
+      "id": "other-action",
+      "perms": [
+        "order.own.read"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "A grant for one action says nothing about another."
+    },
+    {
+      "id": "other-resource",
+      "perms": [
+        "order.own.read"
+      ],
+      "request": "invoice.own.read",
+      "expect": "deny",
+      "note": "A grant for one resource says nothing about another."
+    },
+    {
+      "id": "empty-set-action",
+      "perms": [],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "An empty set allows nothing."
+    },
+    {
+      "id": "empty-set-field",
+      "perms": [],
+      "request": "order.own.read.status",
+      "expect": "deny",
+      "note": "An empty set allows nothing."
+    },
+    {
+      "id": "denial-only",
+      "perms": [
+        "-order.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "A denial alone grants nothing."
+    },
+    {
+      "id": "duplicates",
+      "perms": [
+        "order.own.read",
+        "order.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "allow",
+      "note": "Duplicates have no effect."
+    },
+    {
+      "id": "denial-listed-first",
+      "perms": [
+        "-order.own.read",
+        "order.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "Order doesn't matter: the denial wins wherever it is listed."
+    },
+    {
+      "id": "omitted-field-covers-any-field",
+      "perms": [
+        "order.own.read"
+      ],
+      "request": "order.own.read.cost",
+      "expect": "allow",
+      "note": "order.own.read is order.own.read.*."
+    },
+    {
+      "id": "omitted-field-action",
+      "perms": [
+        "order.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "allow",
+      "note": "order.own.read covers every field, so it opens the read call."
+    },
+    {
+      "id": "star-field-action",
+      "perms": [
+        "order.own.read.*"
+      ],
+      "request": "order.own.read",
+      "expect": "allow",
+      "note": "order.own.read.* is the same as order.own.read."
+    },
+    {
+      "id": "field-grant-does-not-open-action",
+      "perms": [
+        "order.own.read.status"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "A call needs a grant that covers every field; a field-only grant doesn't open it."
+    },
+    {
+      "id": "field-grant-other-field",
+      "perms": [
+        "order.own.read.status"
+      ],
+      "request": "order.own.read.cost",
+      "expect": "deny",
+      "note": "A field grant covers only its own field."
+    },
+    {
+      "id": "two-field-grants",
+      "perms": [
+        "order.own.read.status",
+        "order.own.read.id"
+      ],
+      "request": "order.own.read.id",
+      "expect": "allow",
+      "note": "Each field grant answers its own field request."
+    },
+    {
+      "id": "two-field-grants-no-action",
+      "perms": [
+        "order.own.read.status",
+        "order.own.read.id"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "Field grants never add up to the action."
+    },
+    {
+      "id": "field-denial-keeps-action",
+      "perms": [
+        "order.own.read",
+        "-order.own.read.cost"
+      ],
+      "request": "order.own.read",
+      "expect": "allow",
+      "note": "A field denial doesn't block the call; it only takes the field out."
+    },
+    {
+      "id": "field-denial-blocks-field",
+      "perms": [
+        "order.own.read",
+        "-order.own.read.cost"
+      ],
+      "request": "order.own.read.cost",
+      "expect": "deny",
+      "note": "The denied field is denied."
+    },
+    {
+      "id": "field-denial-other-field",
+      "perms": [
+        "order.own.read",
+        "-order.own.read.cost"
+      ],
+      "request": "order.own.read.status",
+      "expect": "allow",
+      "note": "Fields other than the denied one stay visible."
+    },
+    {
+      "id": "all-field-denial-blocks-action",
+      "perms": [
+        "order.own.read",
+        "-order.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "A denial covering every field blocks the call."
+    },
+    {
+      "id": "star-field-denial-blocks-action",
+      "perms": [
+        "order.own.read",
+        "-order.own.read.*"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "-order.own.read.* covers every field, so it blocks the call."
+    },
+    {
+      "id": "action-star-denial-blocks-action",
+      "perms": [
+        "order.own.read",
+        "-order.own.*"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "-order.own.* covers every action and every field."
+    },
+    {
+      "id": "denial-beats-specific-field-grant",
+      "perms": [
+        "order.own.read.status",
+        "-order.own.read.*"
+      ],
+      "request": "order.own.read.status",
+      "expect": "deny",
+      "note": "Denial wins whatever its specificity: the broad denial beats the exact grant."
+    },
+    {
+      "id": "mid-star-action-field-grant",
+      "perms": [
+        "order.own.*.status"
+      ],
+      "request": "order.own.read.status",
+      "expect": "allow",
+      "note": "A * in the action position matches read."
+    },
+    {
+      "id": "mid-star-action-field-grant-no-action",
+      "perms": [
+        "order.own.*.status"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "order.own.*.status is a field-only grant, so it opens no call."
+    },
+    {
+      "id": "mid-star-action-other-field",
+      "perms": [
+        "order.own.*.status"
+      ],
+      "request": "order.own.update.notes",
+      "expect": "deny",
+      "note": "Only the status field is granted."
+    },
+    {
+      "id": "mid-star-action-field-denial",
+      "perms": [
+        "order.own.*",
+        "-order.own.*.cost"
+      ],
+      "request": "order.own.update",
+      "expect": "allow",
+      "note": "A field denial on every action still doesn't block a call."
+    },
+    {
+      "id": "mid-star-action-field-denial-field",
+      "perms": [
+        "order.own.*",
+        "-order.own.*.cost"
+      ],
+      "request": "order.own.update.cost",
+      "expect": "deny",
+      "note": "...but it denies that field for every action."
+    },
+    {
+      "id": "trailing-star-resource",
+      "perms": [
+        "order.*"
+      ],
+      "request": "order.any.cancel",
+      "expect": "allow",
+      "note": "order.* reaches every scope, action and field."
+    },
+    {
+      "id": "trailing-star-resource-field",
+      "perms": [
+        "order.*"
+      ],
+      "request": "order.org.read.cost",
+      "expect": "allow",
+      "note": "order.* reaches fields too."
+    },
+    {
+      "id": "trailing-star-resource-other",
+      "perms": [
+        "order.*"
+      ],
+      "request": "invoice.own.read",
+      "expect": "deny",
+      "note": "order.* is only about orders."
+    },
+    {
+      "id": "trailing-star-scope",
+      "perms": [
+        "order.own.*"
+      ],
+      "request": "order.own.cancel",
+      "expect": "allow",
+      "note": "order.own.* reaches every action on your own orders."
+    },
+    {
+      "id": "trailing-star-scope-not-wider",
+      "perms": [
+        "order.own.*"
+      ],
+      "request": "order.org.cancel",
+      "expect": "deny",
+      "note": "order.own.* stays at the own scope."
+    },
+    {
+      "id": "bare-star",
+      "perms": [
+        "*"
+      ],
+      "request": "invoice.any.delete",
+      "expect": "allow",
+      "note": "* alone is everything."
+    },
+    {
+      "id": "bare-star-field",
+      "perms": [
+        "*"
+      ],
+      "request": "invoice.any.read.total",
+      "expect": "allow",
+      "note": "* alone reaches fields."
+    },
+    {
+      "id": "two-stars",
+      "perms": [
+        "*.*"
+      ],
+      "request": "order.own.cancel",
+      "expect": "allow",
+      "note": "*.* ends in *, so it reaches below: the same as *."
+    },
+    {
+      "id": "three-stars",
+      "perms": [
+        "*.*.*"
+      ],
+      "request": "order.any.read",
+      "expect": "allow",
+      "note": "*.*.* has an omitted field, so it covers every field."
+    },
+    {
+      "id": "mid-star-resource",
+      "perms": [
+        "*.own.read"
+      ],
+      "request": "invoice.own.read",
+      "expect": "allow",
+      "note": "A * in the resource position matches any one resource."
+    },
+    {
+      "id": "mid-star-resource-scope-limit",
+      "perms": [
+        "*.own.read"
+      ],
+      "request": "invoice.any.read",
+      "expect": "deny",
+      "note": "The scope still limits a resource wildcard."
+    },
+    {
+      "id": "mid-star-scope-is-any",
+      "perms": [
+        "order.*.read"
+      ],
+      "request": "order.any.read",
+      "expect": "allow",
+      "note": "A * in the scope position is any."
+    },
+    {
+      "id": "mid-star-scope-covers-own",
+      "perms": [
+        "order.*.read"
+      ],
+      "request": "order.own.read",
+      "expect": "allow",
+      "note": "A * scope covers own, as any does."
+    },
+    {
+      "id": "mid-star-scope-other-action",
+      "perms": [
+        "order.*.read"
+      ],
+      "request": "order.any.cancel",
+      "expect": "deny",
+      "note": "Only the action position matched is read."
+    },
+    {
+      "id": "star-and-star-denial",
+      "perms": [
+        "*",
+        "-*"
+      ],
+      "request": "order.own.read.status",
+      "expect": "deny",
+      "note": "-* denies everything."
+    },
+    {
+      "id": "star-and-star-denial-action",
+      "perms": [
+        "*",
+        "-*"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "-* denies every call."
+    },
+    {
+      "id": "resource-star-denial",
+      "perms": [
+        "order.any.read",
+        "-*.any.read"
+      ],
+      "request": "order.own.read",
+      "expect": "deny",
+      "note": "-*.any.read denies reading anything at any scope, own included."
+    },
+    {
+      "id": "wildcard-denial-other-resource",
+      "perms": [
+        "*",
+        "-invoice.*"
+      ],
+      "request": "order.any.read",
+      "expect": "allow",
+      "note": "A denial on invoices leaves orders alone."
+    },
+    {
+      "id": "wildcard-denial-same-resource",
+      "perms": [
+        "*",
+        "-invoice.*"
+      ],
+      "request": "invoice.own.read.total",
+      "expect": "deny",
+      "note": "A denial on invoices reaches every invoice field."
+    },
+    {
+      "id": "star-is-not-a-name",
+      "perms": [
+        "order.own.read.*"
+      ],
+      "request": "order.own.read.star",
+      "expect": "allow",
+      "note": "Sanity: * matches a field literally named star like any other."
+    },
+    {
+      "id": "any-grant-covers-own",
+      "perms": [
+        "order.any.read"
+      ],
+      "request": "order.own.read",
+      "expect": "allow",
+      "note": "any ⊇ own."
+    },
+    {
+      "id": "any-grant-covers-org",
+      "perms": [
+        "order.any.read"
+      ],
+      "request": "order.org.read",
+      "expect": "allow",
+      "note": "any ⊇ org."
+    },
+    {
+      "id": "org-grant-covers-own",
+      "perms": [
+        "order.org.read"
+      ],
+      "request": "order.own.read",
+      "expect": "allow",
+      "note": "org ⊇ own."
+    },
+    {
+      "id": "org-grant-not-any",
+      "perms": [
+        "order.org.read"
+      ],
+      "request": "order.any.read",
+      "expect": "deny",
+      "note": "org doesn't reach records outside the org."
+    },
+    {
+      "id": "own-grant-not-org",
+      "perms": [
+        "order.own.read"
+      ],
+      "request": "order.org.read",
+      "expect": "deny",
+      "note": "own doesn't reach a colleague's record."
+    },
+    {
+      "id": "own-grant-not-any",
+      "perms": [
+        "order.own.read"
+      ],
+      "request": "order.any.read",
+      "expect": "deny",
+      "note": "own doesn't reach a stranger's record."
+    },
+    {
+      "id": "nest-action-deny-own-grant-own-at-own",
+      "perms": [
+        "order.own.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "Both match a request at own; the denial wins."
+    },
+    {
+      "id": "nest-action-deny-own-grant-own-at-org",
+      "perms": [
+        "order.own.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.org.cancel",
+      "expect": "deny",
+      "note": "The own grant doesn't reach a request at org."
+    },
+    {
+      "id": "nest-action-deny-own-grant-own-at-any",
+      "perms": [
+        "order.own.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.any.cancel",
+      "expect": "deny",
+      "note": "The own grant doesn't reach a request at any."
+    },
+    {
+      "id": "nest-action-deny-own-grant-org-at-own",
+      "perms": [
+        "order.org.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "Both match a request at own; the denial wins."
+    },
+    {
+      "id": "nest-action-deny-own-grant-org-at-org",
+      "perms": [
+        "order.org.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.org.cancel",
+      "expect": "allow",
+      "note": "The own denial doesn't reach a request at org, and the org grant does."
+    },
+    {
+      "id": "nest-action-deny-own-grant-org-at-any",
+      "perms": [
+        "order.org.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.any.cancel",
+      "expect": "deny",
+      "note": "The org grant doesn't reach a request at any."
+    },
+    {
+      "id": "nest-action-deny-own-grant-any-at-own",
+      "perms": [
+        "order.any.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "Both match a request at own; the denial wins."
+    },
+    {
+      "id": "nest-action-deny-own-grant-any-at-org",
+      "perms": [
+        "order.any.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.org.cancel",
+      "expect": "allow",
+      "note": "The own denial doesn't reach a request at org, and the any grant does."
+    },
+    {
+      "id": "nest-action-deny-own-grant-any-at-any",
+      "perms": [
+        "order.any.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.any.cancel",
+      "expect": "allow",
+      "note": "The own denial doesn't reach a request at any, and the any grant does."
+    },
+    {
+      "id": "nest-action-deny-org-grant-org-at-own",
+      "perms": [
+        "order.org.cancel",
+        "-order.org.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "Both match a request at own; the denial wins."
+    },
+    {
+      "id": "nest-action-deny-org-grant-org-at-org",
+      "perms": [
+        "order.org.cancel",
+        "-order.org.cancel"
+      ],
+      "request": "order.org.cancel",
+      "expect": "deny",
+      "note": "Both match a request at org; the denial wins."
+    },
+    {
+      "id": "nest-action-deny-org-grant-org-at-any",
+      "perms": [
+        "order.org.cancel",
+        "-order.org.cancel"
+      ],
+      "request": "order.any.cancel",
+      "expect": "deny",
+      "note": "The org grant doesn't reach a request at any."
+    },
+    {
+      "id": "nest-action-deny-org-grant-any-at-own",
+      "perms": [
+        "order.any.cancel",
+        "-order.org.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "Both match a request at own; the denial wins."
+    },
+    {
+      "id": "nest-action-deny-org-grant-any-at-org",
+      "perms": [
+        "order.any.cancel",
+        "-order.org.cancel"
+      ],
+      "request": "order.org.cancel",
+      "expect": "deny",
+      "note": "Both match a request at org; the denial wins."
+    },
+    {
+      "id": "nest-action-deny-org-grant-any-at-any",
+      "perms": [
+        "order.any.cancel",
+        "-order.org.cancel"
+      ],
+      "request": "order.any.cancel",
+      "expect": "allow",
+      "note": "The org denial doesn't reach a request at any, and the any grant does."
+    },
+    {
+      "id": "nest-action-deny-any-grant-any-at-own",
+      "perms": [
+        "order.any.cancel",
+        "-order.any.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "Both match a request at own; the denial wins."
+    },
+    {
+      "id": "nest-action-deny-any-grant-any-at-org",
+      "perms": [
+        "order.any.cancel",
+        "-order.any.cancel"
+      ],
+      "request": "order.org.cancel",
+      "expect": "deny",
+      "note": "Both match a request at org; the denial wins."
+    },
+    {
+      "id": "nest-action-deny-any-grant-any-at-any",
+      "perms": [
+        "order.any.cancel",
+        "-order.any.cancel"
+      ],
+      "request": "order.any.cancel",
+      "expect": "deny",
+      "note": "Both match a request at any; the denial wins."
+    },
+    {
+      "id": "nest-field-deny-own-at-own",
+      "perms": [
+        "order.any.read",
+        "-order.own.read.cost"
+      ],
+      "request": "order.own.read.cost",
+      "expect": "deny",
+      "note": "The own field denial reaches a request at own, and wins over order.any.read."
+    },
+    {
+      "id": "nest-field-deny-own-at-org",
+      "perms": [
+        "order.any.read",
+        "-order.own.read.cost"
+      ],
+      "request": "order.org.read.cost",
+      "expect": "allow",
+      "note": "The own field denial doesn't reach a request at org."
+    },
+    {
+      "id": "nest-field-deny-own-at-any",
+      "perms": [
+        "order.any.read",
+        "-order.own.read.cost"
+      ],
+      "request": "order.any.read.cost",
+      "expect": "allow",
+      "note": "The own field denial doesn't reach a request at any."
+    },
+    {
+      "id": "nest-field-deny-org-at-own",
+      "perms": [
+        "order.any.read",
+        "-order.org.read.cost"
+      ],
+      "request": "order.own.read.cost",
+      "expect": "deny",
+      "note": "The org field denial reaches a request at own, and wins over order.any.read."
+    },
+    {
+      "id": "nest-field-deny-org-at-org",
+      "perms": [
+        "order.any.read",
+        "-order.org.read.cost"
+      ],
+      "request": "order.org.read.cost",
+      "expect": "deny",
+      "note": "The org field denial reaches a request at org, and wins over order.any.read."
+    },
+    {
+      "id": "nest-field-deny-org-at-any",
+      "perms": [
+        "order.any.read",
+        "-order.org.read.cost"
+      ],
+      "request": "order.any.read.cost",
+      "expect": "allow",
+      "note": "The org field denial doesn't reach a request at any."
+    },
+    {
+      "id": "nest-field-deny-any-at-own",
+      "perms": [
+        "order.any.read",
+        "-order.any.read.cost"
+      ],
+      "request": "order.own.read.cost",
+      "expect": "deny",
+      "note": "The any field denial reaches a request at own, and wins over order.any.read."
+    },
+    {
+      "id": "nest-field-deny-any-at-org",
+      "perms": [
+        "order.any.read",
+        "-order.any.read.cost"
+      ],
+      "request": "order.org.read.cost",
+      "expect": "deny",
+      "note": "The any field denial reaches a request at org, and wins over order.any.read."
+    },
+    {
+      "id": "nest-field-deny-any-at-any",
+      "perms": [
+        "order.any.read",
+        "-order.any.read.cost"
+      ],
+      "request": "order.any.read.cost",
+      "expect": "deny",
+      "note": "The any field denial reaches a request at any, and wins over order.any.read."
+    },
+    {
+      "id": "nest-star-scope-denial-own",
+      "perms": [
+        "order.any.cancel",
+        "-order.*.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "A * scope in a denial is any, so it reaches own."
+    },
+    {
+      "id": "nest-star-scope-denial-any",
+      "perms": [
+        "order.any.cancel",
+        "-order.*.cancel"
+      ],
+      "request": "order.any.cancel",
+      "expect": "deny",
+      "note": "A * scope in a denial reaches any."
+    },
+    {
+      "id": "nest-wide-denial-narrow-grant",
+      "perms": [
+        "order.own.cancel",
+        "-order.any.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "A wider denial reaches the narrower grant's request."
+    },
+    {
+      "id": "nest-all-scopes-granted-own-denied",
+      "perms": [
+        "order.own.cancel",
+        "order.org.cancel",
+        "order.any.cancel",
+        "-order.own.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "Holding every scope doesn't beat the denial."
+    },
+    {
+      "id": "broad-denial-exact-grant",
+      "perms": [
+        "order.own.read.status",
+        "-order.*"
+      ],
+      "request": "order.own.read.status",
+      "expect": "deny",
+      "note": "The broadest denial beats the most exact grant."
+    },
+    {
+      "id": "any-resource-denial-of-action",
+      "perms": [
+        "order.own.cancel",
+        "-*.*.cancel"
+      ],
+      "request": "order.own.cancel",
+      "expect": "deny",
+      "note": "-*.*.cancel denies cancelling anything."
+    },
+    {
+      "id": "malformed-empty-string",
+      "perms": [
+        "order.own.read",
+        ""
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "An empty pattern. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-bare-minus",
+      "perms": [
+        "order.own.read",
+        "-"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "A minus with nothing after it. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-double-minus",
+      "perms": [
+        "order.own.read",
+        "--order.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "- only as the first character, once. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-one-segment-no-star",
+      "perms": [
+        "order.own.read",
+        "order"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "One or two segments must end in *. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-two-segments-no-star",
+      "perms": [
+        "order.own.read",
+        "order.own"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "order.own stops before the action without a *. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-five-segments",
+      "perms": [
+        "order.own.read",
+        "order.own.read.cost.extra"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "At most four segments. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-five-star-segments",
+      "perms": [
+        "order.own.read",
+        "order.*.*.*.*"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "At most four segments, stars included. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-empty-middle-segment",
+      "perms": [
+        "order.own.read",
+        "order..read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "No empty segments. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-leading-dot",
+      "perms": [
+        "order.own.read",
+        ".order.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "No empty segments. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-trailing-dot",
+      "perms": [
+        "order.own.read",
+        "order.own.read."
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "No empty segments. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-partial-wildcard-resource",
+      "perms": [
+        "order.own.read",
+        "ord*.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "* only as a whole segment. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-partial-wildcard-field",
+      "perms": [
+        "order.own.read",
+        "order.own.read.c*st"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "* only as a whole segment. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-double-star",
+      "perms": [
+        "order.own.read",
+        "order.own.**"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "** is not a segment. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-unknown-scope",
+      "perms": [
+        "order.own.read",
+        "order.mine.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "The scope is own, org, any or *. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-upper-case-scope",
+      "perms": [
+        "order.own.read",
+        "order.OWN.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "Upper case is malformed. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-upper-case-resource",
+      "perms": [
+        "order.own.read",
+        "Order.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "Upper case is malformed. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-upper-case-field",
+      "perms": [
+        "order.own.read",
+        "order.own.read.Status"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "Upper case is malformed. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-leading-space",
+      "perms": [
+        "order.own.read",
+        " order.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "No whitespace, and no trimming. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-trailing-space",
+      "perms": [
+        "order.own.read",
+        "order.own.read "
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "No whitespace, and no trimming. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-trailing-newline",
+      "perms": [
+        "order.own.read",
+        "order.own.read\n"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "No whitespace, and no trimming. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-inner-space",
+      "perms": [
+        "order.own.read",
+        "order. own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "No whitespace. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-hyphen-inside",
+      "perms": [
+        "order.own.read",
+        "order.own.re-ad"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "- only as the first character. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-hyphen-after-dot",
+      "perms": [
+        "order.own.read",
+        "order.-own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "- only as the first character. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-non-ascii",
+      "perms": [
+        "order.own.read",
+        "ordér.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "Only a-z, 0-9 and _. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-fancy-asterisk",
+      "perms": [
+        "order.own.read",
+        "order.own.∗"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "Only the ASCII *. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-fullwidth-letters",
+      "perms": [
+        "order.own.read",
+        "ｏrder.own.read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "Only ASCII letters. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-colon",
+      "perms": [
+        "order.own.read",
+        "order:own:read"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "Segments are separated by dots. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-malformed-denial",
+      "perms": [
+        "order.own.read",
+        "-order.mine.cancel"
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "A malformed denial rejects the set too: it is never skipped. One malformed entry rejects the whole set."
+    },
+    {
+      "id": "malformed-among-many",
+      "perms": [
+        "order.own.read",
+        "order.own.cancel",
+        "invoice.any.read",
+        "order.own",
+        "-order.own.read.cost"
+      ],
+      "request": "order.own.cancel",
+      "expect": "error",
+      "note": "One bad entry among good ones still rejects the set."
+    },
+    {
+      "id": "malformed-not-a-string-number",
+      "perms": [
+        "order.own.read",
+        42
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "Every entry must be a string."
+    },
+    {
+      "id": "malformed-not-a-string-null",
+      "perms": [
+        "order.own.read",
+        null
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "Every entry must be a string."
+    },
+    {
+      "id": "malformed-not-a-string-list",
+      "perms": [
+        "order.own.read",
+        [
+          "order.own.cancel"
+        ]
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "No nested arrays."
+    },
+    {
+      "id": "malformed-not-a-string-object",
+      "perms": [
+        "order.own.read",
+        {
+          "p": "x"
+        }
+      ],
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "No objects."
+    },
+    {
+      "id": "malformed-perms-is-string",
+      "perms": "order.own.read",
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "perms must be an array, not a string."
+    },
+    {
+      "id": "malformed-perms-is-null",
+      "perms": null,
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "perms must be an array."
+    },
+    {
+      "id": "malformed-perms-is-object",
+      "perms": {
+        "order.own.read": true
+      },
+      "request": "order.own.read",
+      "expect": "error",
+      "note": "perms must be an array."
+    },
+    {
+      "id": "bad-request-two-segments",
+      "perms": [
+        "*"
+      ],
+      "request": "order.own",
+      "expect": "error",
+      "note": "A request has three or four segments. A malformed request is an error, never an allow."
+    },
+    {
+      "id": "bad-request-five-segments",
+      "perms": [
+        "*"
+      ],
+      "request": "order.own.read.cost.x",
+      "expect": "error",
+      "note": "A request has three or four segments. A malformed request is an error, never an allow."
+    },
+    {
+      "id": "bad-request-wildcard-scope",
+      "perms": [
+        "*"
+      ],
+      "request": "order.*.read",
+      "expect": "error",
+      "note": "A request names a scope; it has no wildcards. A malformed request is an error, never an allow."
+    },
+    {
+      "id": "bad-request-wildcard-field",
+      "perms": [
+        "*"
+      ],
+      "request": "order.own.read.*",
+      "expect": "error",
+      "note": "A request has no wildcards. A malformed request is an error, never an allow."
+    },
+    {
+      "id": "bad-request-bare-star",
+      "perms": [
+        "*"
+      ],
+      "request": "*",
+      "expect": "error",
+      "note": "A request has no wildcards. A malformed request is an error, never an allow."
+    },
+    {
+      "id": "bad-request-unknown-scope",
+      "perms": [
+        "*"
+      ],
+      "request": "order.mine.read",
+      "expect": "error",
+      "note": "The request scope is own, org or any. A malformed request is an error, never an allow."
+    },
+    {
+      "id": "bad-request-negated",
+      "perms": [
+        "*"
+      ],
+      "request": "-order.own.read",
+      "expect": "error",
+      "note": "A request is never a denial. A malformed request is an error, never an allow."
+    },
+    {
+      "id": "bad-request-upper-case",
+      "perms": [
+        "*"
+      ],
+      "request": "Order.own.read",
+      "expect": "error",
+      "note": "Upper case is malformed. A malformed request is an error, never an allow."
+    },
+    {
+      "id": "bad-request-trailing-dot",
+      "perms": [
+        "*"
+      ],
+      "request": "order.own.read.",
+      "expect": "error",
+      "note": "No empty segments. A malformed request is an error, never an allow."
+    },
+    {
+      "id": "bad-request-empty",
+      "perms": [
+        "*"
+      ],
+      "request": "",
+      "expect": "error",
+      "note": "An empty request. A malformed request is an error, never an allow."
+    }
+  ]
+}

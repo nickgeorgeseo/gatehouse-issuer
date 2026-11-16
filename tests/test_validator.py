@@ -1,0 +1,330 @@
+"""Step 3: the token format and the validator. Every check fails closed."""
+
+import hashlib
+import hmac
+import json
+import time
+
+import anyio
+import pytest
+
+from gatehouse_issuer import ConfigurationError, InvalidToken, TokenValidator
+from gatehouse_issuer.claims import AccessTokenClaims, AuthorizationDetail, parse_authorization_details
+from gatehouse_issuer.jwks import StaticKeys
+from gatehouse_issuer.keys import b64url, generate_es256, jwk_thumbprint, public_jwk, sign_jwt
+
+from .conftest import ISSUER, MCP
+
+
+def validator(minter, **kwargs):
+    return TokenValidator(ISSUER, MCP, keys=minter.keys, **kwargs)
+
+
+def refused(minter, token, reason, **kwargs):
+    with pytest.raises(InvalidToken) as info:
+        validator(minter, **kwargs).verify(token)
+    assert info.value.reason == reason
+    # A reason never echoes the token back.
+    assert token not in str(info.value)
+
+
+# --- configuration --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("audience", [None, "", [], ["", "x"], "   "])
+def test_a_validator_with_no_audience_refuses_to_start(audience):
+    with pytest.raises(ConfigurationError, match="audience"):
+        TokenValidator(ISSUER, audience, keys=StaticKeys({"keys": []}))
+
+
+def test_the_issuer_must_be_https():
+    with pytest.raises(ConfigurationError):
+        TokenValidator("http://auth.example.com", MCP, keys=StaticKeys({"keys": []}))
+    TokenValidator("http://localhost:8000", MCP, keys=StaticKeys({"keys": []}))
+    TokenValidator("http://issuer:8000", MCP, keys=StaticKeys({"keys": []}), dev=True)
+
+
+def test_leeway_is_bounded():
+    with pytest.raises(ConfigurationError):
+        TokenValidator(ISSUER, MCP, keys=StaticKeys({"keys": []}), leeway=3600)
+
+
+def test_the_default_key_source_is_the_issuers_jwks():
+    v = TokenValidator(ISSUER, MCP)
+    assert v.keys.url == ISSUER + "/.well-known/jwks.json"
+
+
+# --- a good token -------------------------------------------------------------------------
+
+
+def test_a_good_token_verifies(minter):
+    token = minter.token(scope="orders:read orders:write", org="acme", act={"sub": "agent:support-bot"})
+    verified = validator(minter).verify(token)
+    assert verified.subject == "alice"
+    assert verified.client_id == "web"
+    assert verified.audience == MCP
+    assert verified.issuer == ISSUER
+    assert verified.session_id == "s-1"
+    assert verified.scopes == ("orders:read", "orders:write")
+    assert verified.org == "acme"
+    assert verified.agent == "agent:support-bot"
+    assert verified.perms.allows("order.own.read")
+    assert verified.dev is False
+    with pytest.raises(TypeError):
+        verified.claims["sub"] = "mallory"  # read-only
+
+
+def test_async_verify(minter):
+    async def go():
+        return await validator(minter).averify(minter.token())
+
+    assert anyio.run(go).subject == "alice"
+
+
+def test_an_audience_list_matches_one_of_ours(minter):
+    token = minter.token(aud=["https://api.example.com", MCP])
+    assert validator(minter).verify(token).audience == MCP
+
+
+def test_minted_claims_round_trip(minter):
+    now = int(time.time())
+    claims = AccessTokenClaims(
+        iss=ISSUER, sub="alice", aud=MCP, iat=now, exp=now + 300, jti="j", client_id="support-bot", sid="s",
+        perms=["order.own.read"], org="acme", act={"sub": "agent:support-bot"},
+        authorization_details=(AuthorizationDetail("order", "4417", ("cancel",)),),
+    )
+    token = sign_jwt({"typ": "at+jwt"}, claims.to_payload(), ring=minter.ring, now=now)
+    verified = validator(minter).verify(token)
+    assert verified.authorization_details == (AuthorizationDetail("order", "4417", ("cancel",)),)
+    assert verified.claims["nbf"] == now
+
+
+# --- the header ----------------------------------------------------------------------------
+
+
+def test_alg_none_is_refused(minter):
+    token = minter.raw({"alg": "none", "typ": "at+jwt", "kid": "x"}, minter.claims(), b"")
+    refused(minter, token, "algorithm not allowed")
+
+
+def test_algorithm_confusion_is_refused(minter):
+    """HS256 signed with the public key as the secret: the classic confusion."""
+    kid = minter.ring.signer(int(time.time())).kid
+    jwk = json.dumps(minter.ring.jwks(int(time.time()))["keys"][0]).encode()
+    header = {"alg": "HS256", "typ": "at+jwt", "kid": kid}
+    unsigned = minter.raw(header, minter.claims()).rsplit(".", 1)[0]
+    signature = hmac.new(jwk, unsigned.encode(), hashlib.sha256).digest()
+    refused(minter, unsigned + "." + b64url(signature), "algorithm not allowed")
+
+
+@pytest.mark.parametrize("alg", ["RS256", "ES384", "PS256", "EdDSA", "es256"])
+def test_other_algorithms_are_refused(minter, alg):
+    token = minter.raw({"alg": alg, "typ": "at+jwt", "kid": "x"}, minter.claims())
+    refused(minter, token, "algorithm not allowed")
+
+
+@pytest.mark.parametrize("typ", [None, "JWT", "jwt", "id_token", "at+jwt "])
+def test_typ_must_be_at_jwt(minter, typ):
+    header = {} if typ is None else {"typ": typ}
+    token = minter.token(header=header)
+    if typ is None:  # sign_jwt sets typ only when asked; build one without
+        token = minter.raw({"alg": "ES256", "kid": "x"}, minter.claims())
+    refused(minter, token, "not an access token (typ)")
+
+
+def test_typ_media_type_form_is_accepted(minter):
+    token = minter.token(header={"typ": "application/at+jwt"})
+    assert validator(minter).verify(token)
+
+
+@pytest.mark.parametrize("extra", [{"crit": ["exp"]}, {"jku": "https://evil.example/jwks"}, {"jwk": {"kty": "EC"}}, {"x5u": "https://evil"}, {"x5c": ["MII"]}])
+def test_embedded_keys_and_crit_are_refused(minter, extra):
+    refused(minter, minter.token(header=extra), "forbidden header parameter")
+
+
+def test_a_missing_or_unknown_kid_is_refused(minter):
+    refused(minter, minter.raw({"alg": "ES256", "typ": "at+jwt"}, minter.claims()), "no kid")
+    refused(minter, minter.raw({"alg": "ES256", "typ": "at+jwt", "kid": "nope"}, minter.claims()), "unknown kid")
+
+
+def test_a_signature_by_another_key_is_refused(minter):
+    """Same kid, different key: a forged token."""
+    impostor = generate_es256()
+    from gatehouse_issuer.keys import es256_sign
+
+    good = minter.token()
+    signing_input = good.rsplit(".", 1)[0]
+    forged = signing_input + "." + b64url(es256_sign(impostor, signing_input.encode()))
+    refused(minter, forged, "bad signature")
+
+
+def test_a_tampered_payload_is_refused(minter):
+    header, _, signature = minter.token().split(".")
+    payload = b64url(json.dumps(minter.claims(sub="mallory")).encode())
+    refused(minter, f"{header}.{payload}.{signature}", "bad signature")
+
+
+@pytest.mark.parametrize("token", ["", "abc", "a.b", "a.b.c.d", "é.é.é", "x" * 20_000])
+def test_garbage_is_refused(minter, token):
+    with pytest.raises(InvalidToken):
+        validator(minter).verify(token)
+
+
+# --- the standard claims ----------------------------------------------------------------------
+
+
+def test_expiry_with_leeway(minter):
+    now = int(time.time())
+    assert validator(minter).verify(minter.token(iat=now - 400, nbf=now - 400, exp=now - 20))
+    refused(minter, minter.token(iat=now - 400, nbf=now - 400, exp=now - 31), "expired")
+
+
+def test_nbf_with_leeway(minter):
+    now = int(time.time())
+    assert validator(minter).verify(minter.token(nbf=now + 20, exp=now + 300))
+    refused(minter, minter.token(nbf=now + 60, exp=now + 300), "not yet valid")
+
+
+def test_iat_in_the_future_is_refused(minter):
+    now = int(time.time())
+    refused(minter, minter.token(iat=now + 120, nbf=now, exp=now + 400), "issued in the future")
+
+
+def test_wrong_issuer_and_audience(minter):
+    refused(minter, minter.token(iss="https://evil.example.com"), "wrong issuer")
+    refused(minter, minter.token(aud="https://api.example.com"), "wrong audience")
+    refused(minter, minter.token(aud=["https://api.example.com"]), "wrong audience")
+
+
+@pytest.mark.parametrize("claim", ["iss", "sub", "aud", "exp", "iat", "nbf", "jti", "client_id", "sid", "perms", "perms_v"])
+def test_every_required_claim_is_required(minter, claim):
+    with pytest.raises(InvalidToken, match="missing claim"):
+        validator(minter).verify(minter.token(**{claim: ...}))
+
+
+def test_inconsistent_lifetimes_are_refused(minter):
+    now = int(time.time())
+    refused(minter, minter.token(iat=now, nbf=now, exp=now), "inconsistent lifetime")
+
+
+def test_float_times_are_refused(minter):
+    now = time.time()
+    refused(minter, minter.token(exp=now + 300.5), "claim exp must be an integer")
+
+
+# --- the format's own claims -------------------------------------------------------------------
+
+
+def test_unknown_claims_are_refused(minter):
+    refused(minter, minter.token(admin=True), "unknown claim")
+
+
+@pytest.mark.parametrize("claim,value", [("sub", ""), ("sub", 7), ("client_id", None), ("sid", ["s"]), ("jti", "")])
+def test_identity_claims_must_be_strings(minter, claim, value):
+    with pytest.raises(InvalidToken, match=f"claim {claim}"):
+        validator(minter).verify(minter.token(**{claim: value}))
+
+
+@pytest.mark.parametrize("value", [2, 0, "1", True, 1.0])
+def test_perms_v_must_be_exactly_1(minter, value):
+    refused(minter, minter.token(perms_v=value), "unsupported perms_v")
+
+
+@pytest.mark.parametrize("perms", [["order.own.read", "order.own"], "order.own.read", [1], None])
+def test_one_malformed_permission_rejects_the_token(minter, perms):
+    refused(minter, minter.token(perms=perms), "malformed permission")
+
+
+def test_empty_perms_are_valid(minter):
+    assert len(validator(minter).verify(minter.token(perms=[])).perms) == 0
+
+
+@pytest.mark.parametrize("act", [{"sub": "agent:a", "act": {"sub": "agent:b"}}, {"sub": ""}, {"client_id": "x"}, "agent:a", {"sub": 1}])
+def test_act_must_be_one_flat_sub(minter, act):
+    refused(minter, minter.token(act=act), "malformed act")
+
+
+@pytest.mark.parametrize("scope", [" a", "a ", "a  b", 3])
+def test_malformed_scope(minter, scope):
+    refused(minter, minter.token(scope=scope), "malformed scope")
+
+
+@pytest.mark.parametrize("org", ["", 5])
+def test_malformed_org(minter, org):
+    refused(minter, minter.token(org=org), "malformed org")
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        [],
+        {"type": "order"},
+        [{"type": "Order"}],
+        [{"type": "order", "locations": ["https://mcp.example.com"]}],
+        [{"type": "order", "actions": []}],
+        [{"type": "order", "actions": ["cancel", "cancel"]}],
+        [{"type": "order", "identifier": ""}],
+        [{"type": "order", "identifier": 4417}],
+        [{"identifier": "4417"}],
+    ],
+)
+def test_malformed_authorization_details(minter, details):
+    refused(minter, minter.token(authorization_details=details), "malformed authorization_details")
+
+
+def test_authorization_details_patterns():
+    (detail,) = parse_authorization_details([{"type": "order", "identifier": "4417", "actions": ["cancel"]}])
+    assert detail.patterns() == ["order.*.cancel"]
+    (any_action,) = parse_authorization_details([{"type": "order"}])
+    assert any_action.patterns() == ["order.*"]
+
+
+# --- dev mode -----------------------------------------------------------------------------------------
+
+
+def test_dev_tokens_are_refused_outside_dev_mode(minter):
+    token = minter.token(dev=True)
+    refused(minter, token, "dev-mode token refused outside dev mode")
+    assert validator(minter, dev=True).verify(token).dev is True
+
+
+@pytest.mark.parametrize("value", [False, "true", 1])
+def test_the_dev_claim_is_only_ever_true(minter, value):
+    refused(minter, minter.token(dev=value), "malformed dev claim", dev=True)
+
+
+def test_dev_validators_still_accept_normal_tokens(minter):
+    assert validator(minter, dev=True).verify(minter.token()).dev is False
+
+
+# --- keys ------------------------------------------------------------------------------------------------
+
+
+def test_a_token_signed_by_a_retired_key_verifies_until_the_key_leaves_the_jwks(minter):
+    now = int(time.time())
+    old_token = minter.token()
+    minter.ring.rotate(now, immediate=True)
+    keys = StaticKeys(minter.ring.jwks(now))
+    v = TokenValidator(ISSUER, MCP, keys=keys)
+    assert v.verify(old_token)
+    assert v.verify(minter.token())  # signed by the new key
+    gone = StaticKeys(minter.ring.jwks(now + 330))
+    with pytest.raises(InvalidToken, match="unknown kid"):
+        TokenValidator(ISSUER, MCP, keys=gone).verify(old_token)
+
+
+def test_keys_unavailable_is_its_own_reason(minter):
+    from gatehouse_issuer.jwks import JWKSCache
+
+    def down(url, timeout, max_bytes):
+        raise OSError("down")
+
+    v = TokenValidator(ISSUER, MCP, keys=JWKSCache(ISSUER + "/jwks", fetch=down))
+    with pytest.raises(InvalidToken) as info:
+        v.verify(minter.token())
+    assert info.value.reason == "issuer keys unavailable"
+
+
+def test_the_thumbprint_is_the_kid(minter):
+    record = minter.ring.signer(int(time.time()))
+    assert record.kid == jwk_thumbprint(public_jwk(minter.ring.backend._private[record.kid]))

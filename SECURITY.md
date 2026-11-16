@@ -1,0 +1,148 @@
+# Security
+
+`gatehouse-issuer` mints the tokens other services trust, so it's held to the
+standard it asks of them: fail closed, say what's trusted, and never put a
+token in a log.
+
+## Reporting a vulnerability
+
+Email **nick@nickgeorgeai.com** with the details. You'll get a reply within
+72 hours. Please don't open a public issue for anything exploitable; give me
+a chance to ship the fix first.
+
+## The shape of it
+
+One issuer mints tokens. Every other service, MCP servers included, only
+validates them. Tokens are ES256 JWTs. Only the issuer holds the private
+key; validators fetch the public keys from `/.well-known/jwks.json` and hold
+no secret at all, so no service can mint a token, however compromised it is.
+That's the difference from a shared-secret (HS256) setup, where every
+validator can also forge.
+
+## What's verified
+
+**By every validator** (`TokenValidator`, `IssuerTokenVerifier`), on every token:
+
+| Check | Refused when |
+|---|---|
+| Algorithm | `alg` is anything but `ES256`: no `none`, no HMAC, no algorithm confusion |
+| Type | `typ` isn't `at+jwt` (RFC 9068), so an ID token can't pass as an access token |
+| Header | there's no `kid`, or there's `crit`, `jwk`, `jku`, `x5u` or `x5c` (keys come from the JWKS only) |
+| Signature | the published key for that `kid` doesn't verify it, or the `kid` isn't published |
+| Issuer and audience | `iss` isn't the configured issuer, or `aud` isn't this service. A validator with no audience refuses to start |
+| Lifetime | `exp` passed, `nbf` or `iat` are in the future (30 s leeway), or the times are inconsistent |
+| Claim set | a claim outside the format, a required claim missing or mistyped, `perms_v` other than 1, one permission that doesn't parse, or a nested `act` |
+| Dev mode | the token carries `"dev": true` and the validator isn't in dev mode |
+
+**By the issuer**, on every request to `/token`:
+
+- **Sign-in:** the upstream ID token's signature against the provider's
+  JWKS (asymmetric algorithms only), `iss`, `aud` (and `azp`), `exp`,
+  `iat`, a usable `sub`, and for Firebase a past `auth_time`. Then that
+  `sub` must map to a member, and every admission hook must admit.
+- **Refresh:** the refresh token exists, belongs to the client presenting
+  it, its session is live, and it hasn't been used before (see
+  [refresh tokens](#refresh-tokens)). The member must still exist, and the
+  admission hooks run again.
+- **An agent's exchange:** the agent's `actor_token` is a JWT signed by the
+  agent's registered key, for the token endpoint, living at most five
+  minutes, and never seen before. The user's token must be this issuer's,
+  issued for that agent's own audience, carrying no `act`, with a live
+  session. The new token's permissions are the user's intersected with the
+  agent's ceiling (and with any `authorization_details`), and it expires no
+  later than the user's token.
+- **`client_credentials`:** a `private_key_jwt` assertion, checked the same way.
+- **Every grant:** the `resource` is one the client (or agent) may have,
+  scopes are only ones it may have, and the token fits the 8 KB budget.
+
+## What's trusted
+
+| Trusted | What the issuer relies on | When that isn't acceptable |
+|---|---|---|
+| **The upstream identity provider** | Whoever it says signed in, signed in. The issuer adds no passwords and no MFA. | Choose a provider whose sign-in you trust, enforce MFA there, and use admission hooks for the rules your app adds. |
+| **A user's upstream ID token** | A public client has no secret, so anyone who holds a user's valid ID token can exchange it for a token pair, as any registered public client. The ID token is the credential. | Keep ID tokens short-lived at the provider. Phase 2's authorization code flow with PKCE binds sign-in to the client that started it. |
+| **The config file** | Members, groups, permission sets, clients, agents and ceilings are exactly what it says, and admission hooks are the code it names. Whoever can edit it can grant anything. | Keep it in version control with review, mount it read-only, and give the issuer's host no wider access than it needs. |
+| **The key file and its host** | The private signing key is in `keys.json` (mode 0600, refused if others can read it). Whoever reads it can mint any token. | Mount it as a secret. A KMS backend, where the key never leaves the KMS, is phase 2; the `KeyBackend` protocol is the seam. |
+| **An agent's or service's private key** | Whoever holds it can act as that client, within its ceiling or groups. | Keep it in the agent's own secret store, rotate it by changing the JWK in the config, and keep ceilings narrow. |
+| **The validator's own code** | `permits()` decides "own" and "org" from the record your loader returned. A loader that reads the wrong row is enforced faithfully. | Load through the database's own access control, as mcp-gatehouse's `examples/orders_postgres.py` does. |
+| **Field filtering** | `fields_allowed` and `redact` remove fields only where a tool calls them. A tool that forgets shows every field the token didn't explicitly deny (a field nobody granted never opens a call, though: a call needs a grant covering every field). | Return records through `redact()` in every tool that returns one, and test it. |
+| **The clock** | Lifetimes, rotation and key states read the system clock, with 30 s leeway. | Run NTP on the issuer and on validators. |
+| **Rate limits** | Counted per process. With N replicas the effective limit is N times the configured one. | Rate-limit at the load balancer too. Shared limits come with a shared store. |
+
+## Revocation latency
+
+Access tokens are validated offline, so revoking something can't recall a
+token already issued. What revocation does, and how long until it bites:
+
+| You do | Takes effect at the issuer | Tokens already issued |
+|---|---|---|
+| Revoke a session (`/revoke`, or `gatehouse-issuer sessions revoke SID`) | At once: no refresh, no agent exchange | Live until they expire: at most `tokens.access_seconds` (300 s) plus the validators' 30 s leeway |
+| Revoke every session of a member (`sessions revoke-member ID`) | At once | The same: at most 330 s |
+| Remove a member, or change their permissions, in the config | At their next refresh, once the file reloads (checked every 2 s) | At most one access-token lifetime |
+| An admission rule changes (a new agreement version) | At the session's next refresh, which revokes it | At most one access-token lifetime |
+| A refresh token is reused after the grace window | At once: the whole session is revoked | At most 330 s |
+| Revoke a signing key (`keys revoke KID`) | At once: it leaves the JWKS | Accepted by validators until they refetch the JWKS: at most `keys.jwks_cache_seconds` (300 s) |
+
+An agent token lives no longer than the user's token it came from, and at
+most `tokens.agent_seconds` (300 s). There's no strict mode in phase 1
+(validators checking a revoked-session list); it's planned, behind
+introspection.
+
+## Refresh tokens
+
+Refresh tokens are 256-bit random strings, stored only as SHA-256 hashes,
+grouped into a session, and rotated on every use. A retired token presented
+again more than `tokens.refresh_grace_seconds` (5 s) after it was rotated is
+treated as stolen: the whole session is revoked and the event is audited.
+Inside the window it gets a sibling token in the same session, so a page
+that fires several requests at once doesn't log its user out. The cost: a
+thief who replays a stolen token within 5 s of the real client's refresh
+gets a sibling too, undetected. Set the window to 0 to refuse that, at the
+price of the race.
+
+Sessions end after `tokens.refresh_idle_seconds` (1 hour) without a refresh,
+and after `tokens.session_max_seconds` (30 days) whatever happens.
+
+## Keys
+
+Every key has a `kid` (its RFC 7638 thumbprint). Scheduled rotation
+(`gatehouse-issuer keys rotate`) publishes the new key one JWKS cache period
+before it signs, so every validator has it before the first token arrives,
+and keeps the old key published until the last token it signed has expired.
+Then `keys prune` deletes it.
+
+### Emergency rotation, after a key is exposed
+
+1. `gatehouse-issuer keys rotate --now`: a new key signs at once. Validators
+   that haven't refetched the JWKS refuse new tokens until they do (they
+   refetch on an unknown `kid`, at most every 30 s).
+2. `gatehouse-issuer keys revoke <the exposed kid>`: it leaves the JWKS at
+   once. Validators drop it at their next refetch, within
+   `keys.jwks_cache_seconds`.
+3. Revoke every session (`sessions revoke-member` per member, or delete the
+   session store) if the attacker could have minted tokens with live
+   sessions behind them.
+4. Find what the key signed: every token is in the audit log by `jti`, with
+   its `sid`, `sub` and `client_id`.
+
+Revoking the signing key without a newer one leaves the issuer with nothing
+to sign with. It then refuses to issue (`/healthz` says why) rather than
+fall back to an older key.
+
+## Dev mode
+
+`--dev` turns on generated keys and the fake upstream identity provider, and
+nothing else turns them on: a config naming the dev upstream refuses to load
+without the flag. Every token a dev issuer mints carries `"dev": true`, and
+every validator refuses it unless that validator was started in dev mode
+too. A dev token can't be mistaken for a real one by a production service.
+
+## Logs
+
+No token, ID token, refresh token or client assertion is ever logged. Audit
+events are built from a fixed list of fields (`jti`, `sid`, `sub`,
+`client_id`, `act`, `aud`, scopes, reasons). Refusal messages never echo
+token material. `/token` refuses parameters in the URL, so a token can't
+land in an access log, and the server runs with uvicorn's access log off.
+`sub` is a member ID you chose, and `sid`/`jti` are random, but the audit
+log is still a record of who did what. Keep its retention in line with that.
