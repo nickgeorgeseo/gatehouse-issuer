@@ -4,7 +4,7 @@
 
     gatehouse-issuer serve --config issuer.yaml [--dev] [--host 0.0.0.0] [--port 8000]
     gatehouse-issuer check --config issuer.yaml
-    gatehouse-issuer keys init|list|rotate [--now]|revoke KID|prune --config issuer.yaml
+    gatehouse-issuer keys init|list|rotate [--now]|revoke --kid=KID|prune --config issuer.yaml
     gatehouse-issuer sessions list [--member ID] --config issuer.yaml
     gatehouse-issuer sessions revoke SID --config issuer.yaml
     gatehouse-issuer sessions revoke-member ID --config issuer.yaml
@@ -78,13 +78,16 @@ def cmd_keys(args: argparse.Namespace) -> int:
         print(f"added {key.kid}; it signs {when}")
         if args.now:
             print("emergency rotation: validators that haven't refetched the JWKS refuse new tokens until they do. "
-                  "Revoke the compromised key next: gatehouse-issuer keys revoke <kid>")
+                  "Revoke the compromised key next: gatehouse-issuer keys revoke --kid=<kid>")
     elif args.action == "revoke":
-        if not args.kid:
-            print("keys revoke needs a kid", file=sys.stderr)
+        # A kid is a base64url thumbprint, so one in 64 starts with "-", which a
+        # bare positional argument would read as an option: --kid=KID always works.
+        kid = args.kid_option or args.kid
+        if not kid:
+            print("keys revoke needs a kid: gatehouse-issuer keys revoke --kid=KID", file=sys.stderr)
             return 2
-        ring.revoke(args.kid, now)
-        print(f"revoked {args.kid}: it's out of the JWKS and never signs again")
+        ring.revoke(kid, now)
+        print(f"revoked {kid}: it's out of the JWKS and never signs again")
     elif args.action == "prune":
         removed = ring.prune(now)
         print(f"removed {len(removed)} key(s)" + (": " + ", ".join(removed) if removed else ""))
@@ -186,7 +189,8 @@ def main(argv: list[str] | None = None) -> int:
 
     keys = with_config(sub.add_parser("keys", help="signing keys"))
     keys.add_argument("action", choices=["init", "list", "rotate", "revoke", "prune"])
-    keys.add_argument("kid", nargs="?")
+    keys.add_argument("kid", nargs="?", help="for revoke; use --kid=KID when the kid starts with -")
+    keys.add_argument("--kid", dest="kid_option", metavar="KID", help="for revoke: the key to revoke")
     keys.add_argument("--now", action="store_true", help="rotate: sign with the new key at once (emergency)")
     keys.set_defaults(fn=cmd_keys)
 

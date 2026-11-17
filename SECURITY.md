@@ -81,7 +81,7 @@ token already issued. What revocation does, and how long until it bites:
 | Remove a member, or change their permissions, in the config | At their next refresh, once the file reloads (checked every 2 s) | At most one access-token lifetime |
 | An admission rule changes (a new agreement version) | At the session's next refresh, which revokes it | At most one access-token lifetime |
 | A refresh token is reused after the grace window | At once: the whole session is revoked | At most 330 s |
-| Revoke a signing key (`keys revoke KID`) | At once: it leaves the JWKS | Accepted by validators until they refetch the JWKS: at most `keys.jwks_cache_seconds` (300 s) |
+| Revoke a signing key (`keys revoke --kid=KID`) | At once: it leaves the JWKS | Accepted by validators until they refetch the JWKS: at most `keys.jwks_cache_seconds` (300 s) |
 
 An agent token lives no longer than the user's token it came from, and at
 most `tokens.agent_seconds` (300 s). There's no strict mode in phase 1
@@ -116,9 +116,9 @@ Then `keys prune` deletes it.
 1. `gatehouse-issuer keys rotate --now`: a new key signs at once. Validators
    that haven't refetched the JWKS refuse new tokens until they do (they
    refetch on an unknown `kid`, at most every 30 s).
-2. `gatehouse-issuer keys revoke <the exposed kid>`: it leaves the JWKS at
-   once. Validators drop it at their next refetch, within
-   `keys.jwks_cache_seconds`.
+2. `gatehouse-issuer keys revoke --kid=<the exposed kid>`: it leaves the
+   JWKS at once. Validators drop it at their next refetch, within
+   `keys.jwks_cache_seconds`. (Keep the `=`: a kid can start with `-`.)
 3. Revoke every session (`sessions revoke-member` per member, or delete the
    session store) if the attacker could have minted tokens with live
    sessions behind them.
