@@ -7,6 +7,7 @@
 ``POST /token``                               the grants
 ``POST /revoke``                              RFC 7009
 ``GET  /healthz``                             liveness and readiness
+``GET  /authorize`` and its sign-in steps     with ``upstream.login`` set
 =========================================== =============================
 
 Request bodies are form-encoded, capped at 64 KB, and every parameter may
@@ -135,6 +136,17 @@ def create_app(issuer: Issuer) -> Starlette:
         return _json({"status": "ok" if ok else "unavailable", "checks": checks}, 200 if ok else 503,
                      {"Cache-Control": "no-store"})
 
+    def limit_ip(request: Request) -> Response | None:
+        ip = client_ip(request.client.host if request.client else None, request.headers.get("x-forwarded-for"), proxies)
+        wait = per_ip.allow("ip:" + ip)
+        if wait is None:
+            return None
+        from .authorize import pages
+
+        response = pages.error("Too many requests. Wait a moment and try again.", status=429)
+        response.headers["Retry-After"] = str(max(1, int(wait + 0.999)))
+        return response
+
     routes = [
         Route("/.well-known/oauth-authorization-server", metadata, methods=["GET"]),
         Route("/.well-known/openid-configuration", metadata, methods=["GET"]),
@@ -143,6 +155,10 @@ def create_app(issuer: Issuer) -> Starlette:
         Route("/revoke", revoke, methods=["POST"]),
         Route("/healthz", healthz, methods=["GET"]),
     ]
+    if issuer.login is not None:
+        from .authorize import AuthorizeEndpoint
+
+        routes.extend(AuthorizeEndpoint(issuer, issuer.login, limit=limit_ip).routes())
     app = Starlette(routes=routes)
     app.state.issuer = issuer
     return app

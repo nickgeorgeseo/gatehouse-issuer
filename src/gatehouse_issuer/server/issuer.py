@@ -8,13 +8,13 @@ from __future__ import annotations
 import secrets
 import sys
 import time
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence, Union
 
 import anyio
 import jwt
 from jwt import exceptions as jwt_errors
 
-from ..claims import ACCESS_TOKEN_TYP, AccessTokenClaims, AuthorizationDetail
+from ..claims import ACCESS_TOKEN_TYP, AccessTokenClaims, AuthorizationDetail, client_subject
 from ..jwks import KeySource, UnknownKey
 from ..keys import KeyRing, NoSigningKey, sign_jwt
 from ..permissions import PermissionSet
@@ -25,9 +25,13 @@ from .client_auth import ASSERTION_TYPE, AssertionRejected, ClientAuthenticator,
 from .config import ConfigSource, IssuerConfig
 from .errors import OAuthError, invalid_client, invalid_request, invalid_scope, invalid_target, unauthorized_client
 from .grants import ACCESS_TOKEN_TYPE, GrantHandler, TokenRequest, default_grants
-from .membership import Directory, PublicClient
-from .sessions import SessionStore
+from .clients.cimd import DocumentRejected, MetadataClient, MetadataDocuments, is_client_id_url
+from .membership import ClientTokens, Directory, Member, PublicClient
+from .sessions import AuthorizationStore, SessionStore
 from .upstream import Upstream
+
+#: A client that may sign users in: from the YAML, or from its metadata document.
+UserClient = Union[PublicClient, MetadataClient]
 
 __all__ = ["Issuer"]
 
@@ -65,6 +69,9 @@ class Issuer:
         authenticator: ClientAuthenticator | None = None,
         grants: Iterable[GrantHandler] | None = None,
         clock: Callable[[], float] = time.time,
+        authorizations: AuthorizationStore | None = None,
+        documents: MetadataDocuments | None = None,
+        login: Any = "auto",
     ) -> None:
         self.config = config
         self.keys = keys
@@ -82,9 +89,21 @@ class Issuer:
             leeway=config.tokens.leeway_seconds, clock=clock,
         )
         self._own_keys: KeySource = _RingKeys(keys, clock)
+        self.authorizations: AuthorizationStore = authorizations or sessions  # type: ignore[assignment]
+        self.documents = documents or MetadataDocuments(clock=clock)
         self.grants: dict[str, GrantHandler] = {}
         for grant in default_grants() if grants is None else grants:
             self.register_grant(grant)
+        if login == "auto":
+            from .authorize import login_for
+
+            login = login_for(self)
+        self.login = login
+        """How ``/authorize`` signs users in; ``None`` when it's off."""
+        if self.login is not None and grants is None:
+            from .grants.authorization_code import AuthorizationCodeGrant
+
+            self.register_grant(AuthorizationCodeGrant())
 
     # --- plumbing used by the grants ----------------------------------------------------------
 
@@ -148,6 +167,98 @@ class Issuer:
             if unknown:
                 raise invalid_scope(f"scope not allowed for this client: {unknown[0][:64]}").with_audit(**audit)
         return " ".join(sorted(dict.fromkeys(s for s in asked if s in allowed_set)))
+
+    # --- clients that sign users in (phase 2) ------------------------------------------------
+
+    async def resolve_client(self, client_id: str) -> UserClient | None:
+        """A public client from the YAML, or one known by its metadata
+        document (B16). ``None`` if there's no such client; an
+        ``invalid_client`` error if its document is refused."""
+        directory = self.directory
+        if is_client_id_url(client_id):
+            try:
+                return await self.db(self.documents.client, client_id, directory.client_metadata)
+            except DocumentRejected as exc:
+                raise invalid_client(exc.reason, audit_reason=f"metadata document: {exc.reason}") from None
+        client = directory.client(client_id)
+        return client if isinstance(client, PublicClient) else None
+
+    async def authenticate_client(self, request: TokenRequest, audit: dict[str, Any]) -> UserClient:
+        """The client calling the token endpoint for a user's tokens: a
+        public client by ``client_id``, or a metadata-document client with
+        ``private_key_jwt``. Service clients and agents aren't these."""
+        assertion = request.get("client_assertion")
+        client_id = request.get("client_id")
+        if assertion is not None:
+            if request.get("client_assertion_type") != ASSERTION_TYPE:
+                raise invalid_client(f"client_assertion_type must be {ASSERTION_TYPE}").with_audit(**audit)
+            try:
+                claimed = self.authenticator.claimed_client(assertion)
+            except AssertionRejected as exc:
+                raise invalid_client(exc.reason).with_audit(**audit) from None
+            if client_id is not None and client_id != claimed:
+                raise invalid_client("client_id and the client assertion disagree").with_audit(**audit)
+            audit["client_id"] = claimed
+            client = await self.resolve_client(claimed)
+            if not isinstance(client, MetadataClient) or client.auth_method != "private_key_jwt" or client.keys is None:
+                raise invalid_client("this client doesn't authenticate with private_key_jwt").with_audit(**audit)
+            try:
+                await self.authenticator.verify(assertion, client_id=claimed, keys=client.keys)
+            except AssertionRejected as exc:
+                raise invalid_client(exc.reason).with_audit(**audit) from None
+            return client
+        if client_id is None:
+            raise invalid_request("client_id is required").with_audit(**audit)
+        audit["client_id"] = client_id[:256]
+        try:
+            client = await self.resolve_client(client_id)
+        except OAuthError as exc:
+            raise exc.with_audit(**audit) from None
+        if client is None:
+            raise invalid_client("unknown client, or not a public client",
+                                 audit_reason="not a public client").with_audit(**audit)
+        if isinstance(client, MetadataClient) and client.auth_method != "none":
+            raise invalid_client("this client authenticates with private_key_jwt").with_audit(**audit)
+        return client
+
+    def lifetimes(self, client: Any) -> tuple[int, int]:
+        """(refresh idle, session maximum) for a client: its own ``tokens:``
+        where it sets them (B17), the issuer's otherwise."""
+        own: ClientTokens = getattr(client, "tokens", None) or ClientTokens()
+        most = own.session_max_seconds or self.config.tokens.session_max_seconds
+        idle = own.refresh_idle_seconds or self.config.tokens.refresh_idle_seconds
+        return min(idle, most), most
+
+    def authorization_scope(self, client: UserClient, requested: str | None) -> str:
+        """The scope a code will carry. A first-party client gets what the
+        phase 1 sign-in gives (B23): what it asked for, which may be nothing.
+        Any other client must end up with at least one scope, since its
+        permissions come only from scope ceilings (B15); with none asked
+        for, ``authorize.default_scopes`` apply, else ``invalid_scope``
+        (RFC 6749 §3.3)."""
+        asked = list(dict.fromkeys(requested.split())) if requested else []
+        if not asked and not client.first_party:
+            asked = [s for s in self.directory.authorize.default_scopes if s in client.scopes]
+        unknown = [s for s in asked if s not in client.scopes]
+        if unknown:
+            raise invalid_scope(f"scope not allowed for this client: {unknown[0][:64]}")
+        if not asked and not client.first_party:
+            raise invalid_scope("ask for at least one scope: this client's permissions come only from its scopes")
+        return " ".join(sorted(asked))
+
+    def authorization_grant(self, client: UserClient, member: Member, scope: str) -> tuple[PermissionSet, dict[str, str] | None]:
+        """What a token from ``/authorize`` holds, and its ``act``.
+        First-party: the member's permissions, no ``act`` (B23). Anyone
+        else: the member's permissions ∩ the granted scopes' ceilings ∩ the
+        client's own ceiling, and ``act`` naming the client (B15)."""
+        directory = self.directory
+        perms = directory.permissions_for(member.groups)
+        if client.first_party:
+            return perms, None
+        perms = perms.intersect(directory.scope_ceiling(scope.split()))
+        if client.ceiling is not None:
+            perms = perms.intersect(client.ceiling)
+        return perms, {"sub": client_subject(client.id)}
 
     def mint(
         self,
@@ -259,6 +370,9 @@ class Issuer:
     async def _revocation_client(self, request: TokenRequest) -> str:
         assertion = request.get("client_assertion")
         directory = self.directory
+        client_id = request.get("client_id") or ""
+        if is_client_id_url(client_id) or (assertion is not None and _claims_url_client(self, assertion)):
+            return (await self.authenticate_client(request, {})).id
         if assertion is None:
             client_id = request.require("client_id")
             if not isinstance(directory.client(client_id), PublicClient):
@@ -293,9 +407,23 @@ class Issuer:
 
     def metadata(self) -> dict[str, Any]:
         """RFC 8414 authorization server metadata, served at both
-        well-known paths. Phase 2 adds ``authorization_endpoint`` and
-        ``code`` to ``response_types_supported``."""
+        well-known paths. With ``/authorize`` on, it adds the authorization
+        endpoint, PKCE (S256 only), ``iss`` in responses (RFC 9207) and,
+        when the policy allows them, Client ID Metadata Documents."""
         base = self.config.issuer
+        directory = self.directory
+        extra: dict[str, Any] = {}
+        if self.login is not None:
+            extra = {
+                "authorization_endpoint": base + "/authorize",
+                "response_types_supported": ["code"],
+                "response_modes_supported": ["query"],
+                "code_challenge_methods_supported": ["S256"],
+                "authorization_response_iss_parameter_supported": True,
+                "client_id_metadata_document_supported": directory.client_metadata.enabled,
+            }
+            if directory.scope_ceilings:
+                extra["scopes_supported"] = sorted(directory.scope_ceilings)
         return {
             "issuer": base,
             "token_endpoint": self.config.token_endpoint,
@@ -308,8 +436,9 @@ class Issuer:
             "revocation_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
             "revocation_endpoint_auth_signing_alg_values_supported": ["ES256", "RS256"],
             "authorization_details_types_supported": sorted(
-                {p.resource for s in self.directory.permission_sets.values() for p in s if p.resource != "*"}
+                {p.resource for s in directory.permission_sets.values() for p in s if p.resource != "*"}
             ),
+            **extra,
         }
 
     def jwks(self) -> dict[str, Any]:
@@ -333,6 +462,13 @@ class Issuer:
         except Exception as exc:  # noqa: BLE001
             checks["directory"] = type(exc).__name__
         return all(v == "ok" for v in checks.values()), checks
+
+
+def _claims_url_client(issuer: Issuer, assertion: str) -> bool:
+    try:
+        return is_client_id_url(issuer.authenticator.claimed_client(assertion))
+    except AssertionRejected:
+        return False
 
 
 def _grant_name(grant_type: str | None) -> str | None:

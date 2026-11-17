@@ -13,6 +13,12 @@
   tokens already issued die within their lifetime (5 minutes).
 
 :class:`SessionStore` is the protocol a Redis or Postgres store implements.
+
+Phase 2 adds :class:`AuthorizationStore` for ``/authorize``: pending
+authorization requests (ten minutes, bound to the browser that started
+them), authorization codes (single use, 60 seconds, stored hashed; a second
+use revokes the session the first one started) and remembered consents.
+:class:`SqliteSessionStore` implements both, in the same file.
 """
 
 from __future__ import annotations
@@ -27,10 +33,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 
-__all__ = ["RotateResult", "Session", "SessionStore", "SqliteSessionStore", "hash_refresh_token"]
+__all__ = [
+    "AuthorizationStore",
+    "CodeRedemption",
+    "Consent",
+    "PendingAuthorization",
+    "RotateResult",
+    "Session",
+    "SessionStore",
+    "SqliteSessionStore",
+    "hash_refresh_token",
+    "hash_secret",
+]
 
 REFRESH_PREFIX = "gir_"
-_SCHEMA_VERSION = "1"
+CODE_PREFIX = "gic_"
+_SCHEMA_VERSION = "2"
 
 RotateStatus = Literal["rotated", "sibling", "reused", "expired", "unknown", "revoked", "wrong_client"]
 
@@ -47,6 +65,10 @@ class Session:
     expires_at: int
     revoked_at: int | None
     revoked_reason: str | None
+    origin: str = "id_token"
+    """How it began: ``id_token`` (the sign-in exchange) or
+    ``authorization_code`` (``/authorize``). Refresh treats them differently
+    for clients that aren't first-party (decision B15)."""
 
     def live(self, now: int) -> bool:
         return self.revoked_at is None and now < self.expires_at
@@ -60,11 +82,81 @@ class RotateResult:
     """The new refresh token, for ``rotated`` and ``sibling``."""
 
 
+@dataclass(frozen=True)
+class PendingAuthorization:
+    handle: str
+    binding_hash: str
+    request: Mapping[str, Any]
+    """What the client asked for, checked: client_id, redirect_uri,
+    code_challenge, resource, scope, state."""
+    upstream: Mapping[str, Any]
+    """What the sign-in needs: the upstream PKCE verifier and nonce hash."""
+    identity: Mapping[str, Any] | None
+    """Once signed in: the member and the upstream claims kept for hooks."""
+    created_at: int
+    expires_at: int
+    used_at: int | None
+
+    def live(self, now: int) -> bool:
+        return self.used_at is None and now < self.expires_at
+
+
+@dataclass(frozen=True)
+class CodeRedemption:
+    status: Literal["ok", "unknown", "expired", "reused"]
+    grant: Mapping[str, Any] | None = None
+    """For ``ok``: client_id, redirect_uri, code_challenge, resource, scope,
+    member_id, upstream_claims."""
+    sid: str | None = None
+    """For ``reused``: the session the first use started, to revoke."""
+
+
+@dataclass(frozen=True)
+class Consent:
+    member_id: str
+    client_id: str
+    resource: str
+    scope: str
+    granted_at: int
+    expires_at: int
+
+
+@runtime_checkable
+class AuthorizationStore(Protocol):
+    def create_pending(
+        self, *, binding: str, request: Mapping[str, Any], upstream: Mapping[str, Any], state: str | None,
+        now: int, expires_at: int,
+    ) -> str: ...
+
+    def pending(self, handle: str) -> PendingAuthorization | None: ...
+
+    def pending_by_state(self, state: str) -> PendingAuthorization | None: ...
+
+    def attach_identity(self, handle: str, identity: Mapping[str, Any], *, now: int) -> bool: ...
+
+    def finish_pending(self, handle: str, *, now: int) -> bool: ...
+
+    def issue_code(self, grant: Mapping[str, Any], *, now: int, expires_at: int) -> str: ...
+
+    def redeem_code(self, code: str, *, now: int) -> CodeRedemption: ...
+
+    def bind_code_session(self, code: str, sid: str) -> bool: ...
+
+    def remember_consent(self, *, member_id: str, client_id: str, resource: str, scope: str, now: int,
+                         expires_at: int) -> None: ...
+
+    def consented(self, *, member_id: str, client_id: str, resource: str, scope: str, now: int) -> bool: ...
+
+    def consents(self, *, member_id: str | None = None, now: int) -> list[Consent]: ...
+
+    def revoke_consents(self, member_id: str, client_id: str | None = None) -> int: ...
+
+
 @runtime_checkable
 class SessionStore(Protocol):
     def create_session(
         self, *, member_id: str, client_id: str, audience: str, scope: str,
-        upstream_claims: Mapping[str, Any], now: int, expires_at: int,
+        upstream_claims: Mapping[str, Any], now: int, expires_at: int, origin: str = "id_token",
     ) -> Session: ...
 
     def issue_refresh(self, sid: str, client_id: str, *, now: int, idle_seconds: int) -> str: ...
@@ -91,6 +183,10 @@ class SessionStore(Protocol):
 def hash_refresh_token(token: str) -> str:
     # A 256-bit random secret needs no slow hash: there's nothing to guess.
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+hash_secret = hash_refresh_token
+"""The same hash, for codes, browser bindings and upstream ``state``."""
 
 
 def _new_refresh_token() -> str:
@@ -129,6 +225,39 @@ CREATE TABLE IF NOT EXISTS spent_assertions (
 );
 """
 
+# Phase 2 (schema 2). Applied to a new database, and to a schema 1 one.
+_SCHEMA_2 = """
+CREATE TABLE IF NOT EXISTS pending_authorizations (
+    handle TEXT PRIMARY KEY,
+    binding_hash TEXT NOT NULL,
+    state_hash TEXT UNIQUE,
+    request TEXT NOT NULL,
+    upstream TEXT NOT NULL,
+    identity TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS authorization_codes (
+    code_hash TEXT PRIMARY KEY,
+    grant_data TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    sid TEXT,
+    reuse_attempted INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS consents (
+    member_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    granted_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (member_id, client_id, resource, scope)
+);
+"""
+
 
 class SqliteSessionStore:
     """One SQLite file. Writes are serialised in-process and use
@@ -151,12 +280,19 @@ class SqliteSessionStore:
             if self.path != ":memory:":
                 self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA foreign_keys=ON")
-            self._db.executescript(_SCHEMA)
-            row = self._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+            row = None
+            if self._db.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
+                row = self._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+            if row is not None and row["value"] not in ("1", _SCHEMA_VERSION):
+                raise RuntimeError(f"{self.path} has schema {row['value']}, this version needs {_SCHEMA_VERSION}")
+            self._db.executescript("BEGIN;" + _SCHEMA + _SCHEMA_2 + "COMMIT;")
+            columns = {r["name"] for r in self._db.execute("PRAGMA table_info(sessions)")}
+            if "origin" not in columns:
+                self._db.execute("ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'id_token'")
             if row is None:
                 self._db.execute("INSERT INTO meta (key, value) VALUES ('schema', ?)", (_SCHEMA_VERSION,))
             elif row["value"] != _SCHEMA_VERSION:
-                raise RuntimeError(f"{self.path} has schema {row['value']}, this version needs {_SCHEMA_VERSION}")
+                self._db.execute("UPDATE meta SET value = ? WHERE key = 'schema'", (_SCHEMA_VERSION,))
         self._writes = 0
 
     def close(self) -> None:
@@ -191,6 +327,7 @@ class SqliteSessionStore:
             sid=row["sid"], member_id=row["member_id"], client_id=row["client_id"], audience=row["audience"],
             scope=row["scope"], upstream_claims=json.loads(row["upstream_claims"]), created_at=row["created_at"],
             expires_at=row["expires_at"], revoked_at=row["revoked_at"], revoked_reason=row["revoked_reason"],
+            origin=row["origin"],
         )
 
     def _insert_refresh(self, db: sqlite3.Connection, sid: str, client_id: str, now: int, expires_at: int) -> str:
@@ -213,19 +350,23 @@ class SqliteSessionStore:
             "DELETE FROM sessions WHERE expires_at < ? AND sid NOT IN (SELECT sid FROM refresh_tokens)",
             (now - 7 * day,),
         )
+        db.execute("DELETE FROM pending_authorizations WHERE expires_at < ?", (now - day,))
+        db.execute("DELETE FROM authorization_codes WHERE expires_at < ?", (now - day,))
+        db.execute("DELETE FROM consents WHERE expires_at < ?", (now,))
 
     # --- SessionStore ----------------------------------------------------------------
 
     def create_session(
         self, *, member_id: str, client_id: str, audience: str, scope: str,
-        upstream_claims: Mapping[str, Any], now: int, expires_at: int,
+        upstream_claims: Mapping[str, Any], now: int, expires_at: int, origin: str = "id_token",
     ) -> Session:
         sid = "s_" + secrets.token_urlsafe(18)
         with self._tx() as db:
             db.execute(
-                "INSERT INTO sessions (sid, member_id, client_id, audience, scope, upstream_claims, created_at, expires_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (sid, member_id, client_id, audience, scope, json.dumps(dict(upstream_claims)), now, expires_at),
+                "INSERT INTO sessions (sid, member_id, client_id, audience, scope, upstream_claims, created_at,"
+                " expires_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (sid, member_id, client_id, audience, scope, json.dumps(dict(upstream_claims)), now, expires_at,
+                 origin),
             )
             self._maybe_purge(db, now)
             return self._session(db.execute("SELECT * FROM sessions WHERE sid = ?", (sid,)).fetchone())  # type: ignore[return-value]
@@ -332,3 +473,141 @@ class SqliteSessionStore:
     def ping(self) -> None:
         with self._lock:
             self._db.execute("SELECT 1").fetchone()
+
+    # --- AuthorizationStore ------------------------------------------------------------
+
+    @staticmethod
+    def _pending(row: sqlite3.Row | None) -> PendingAuthorization | None:
+        if row is None:
+            return None
+        return PendingAuthorization(
+            handle=row["handle"], binding_hash=row["binding_hash"], request=json.loads(row["request"]),
+            upstream=json.loads(row["upstream"]),
+            identity=json.loads(row["identity"]) if row["identity"] is not None else None,
+            created_at=row["created_at"], expires_at=row["expires_at"], used_at=row["used_at"],
+        )
+
+    def create_pending(
+        self, *, binding: str, request: Mapping[str, Any], upstream: Mapping[str, Any], state: str | None,
+        now: int, expires_at: int,
+    ) -> str:
+        handle = "gip_" + secrets.token_urlsafe(24)
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO pending_authorizations (handle, binding_hash, state_hash, request, upstream, created_at,"
+                " expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (handle, hash_secret(binding), hash_secret(state) if state else None, json.dumps(dict(request)),
+                 json.dumps(dict(upstream)), now, expires_at),
+            )
+            self._maybe_purge(db, now)
+        return handle
+
+    def pending(self, handle: str) -> PendingAuthorization | None:
+        if not isinstance(handle, str) or not handle.startswith("gip_") or len(handle) > 64:
+            return None
+        with self._lock:
+            return self._pending(
+                self._db.execute("SELECT * FROM pending_authorizations WHERE handle = ?", (handle,)).fetchone()
+            )
+
+    def pending_by_state(self, state: str) -> PendingAuthorization | None:
+        if not isinstance(state, str) or not state or len(state) > 128:
+            return None
+        with self._lock:
+            return self._pending(self._db.execute(
+                "SELECT * FROM pending_authorizations WHERE state_hash = ?", (hash_secret(state),)
+            ).fetchone())
+
+    def attach_identity(self, handle: str, identity: Mapping[str, Any], *, now: int) -> bool:
+        """Record who signed in, once, on a live request."""
+        with self._tx() as db:
+            cursor = db.execute(
+                "UPDATE pending_authorizations SET identity = ? WHERE handle = ? AND identity IS NULL"
+                " AND used_at IS NULL AND expires_at > ?",
+                (json.dumps(dict(identity)), handle, now),
+            )
+            return cursor.rowcount == 1
+
+    def finish_pending(self, handle: str, *, now: int) -> bool:
+        """Use a request up, once: True for the one caller that gets to."""
+        with self._tx() as db:
+            cursor = db.execute(
+                "UPDATE pending_authorizations SET used_at = ? WHERE handle = ? AND used_at IS NULL AND expires_at > ?",
+                (now, handle, now),
+            )
+            return cursor.rowcount == 1
+
+    def issue_code(self, grant: Mapping[str, Any], *, now: int, expires_at: int) -> str:
+        code = CODE_PREFIX + secrets.token_urlsafe(32)
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO authorization_codes (code_hash, grant_data, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                (hash_secret(code), json.dumps(dict(grant)), now, expires_at),
+            )
+        return code
+
+    def redeem_code(self, code: str, *, now: int) -> CodeRedemption:
+        if not isinstance(code, str) or not code.startswith(CODE_PREFIX) or len(code) > 128:
+            return CodeRedemption("unknown")
+        with self._tx() as db:
+            row = db.execute("SELECT * FROM authorization_codes WHERE code_hash = ?", (hash_secret(code),)).fetchone()
+            if row is None:
+                return CodeRedemption("unknown")
+            if row["used_at"] is not None:
+                db.execute("UPDATE authorization_codes SET reuse_attempted = 1 WHERE code_hash = ?", (row["code_hash"],))
+                return CodeRedemption("reused", sid=row["sid"])
+            if now >= row["expires_at"]:
+                return CodeRedemption("expired")
+            db.execute("UPDATE authorization_codes SET used_at = ? WHERE code_hash = ?", (now, row["code_hash"]))
+            return CodeRedemption("ok", grant=json.loads(row["grant_data"]))
+
+    def bind_code_session(self, code: str, sid: str) -> bool:
+        """Note the session a code started. False if someone tried the code
+        again meanwhile: the caller then revokes that session."""
+        with self._tx() as db:
+            db.execute("UPDATE authorization_codes SET sid = ? WHERE code_hash = ?", (sid, hash_secret(code)))
+            row = db.execute(
+                "SELECT reuse_attempted FROM authorization_codes WHERE code_hash = ?", (hash_secret(code),)
+            ).fetchone()
+            return row is not None and not row["reuse_attempted"]
+
+    def remember_consent(self, *, member_id: str, client_id: str, resource: str, scope: str, now: int,
+                         expires_at: int) -> None:
+        with self._tx() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO consents (member_id, client_id, resource, scope, granted_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (member_id, client_id, resource, _scope_key(scope), now, expires_at),
+            )
+
+    def consented(self, *, member_id: str, client_id: str, resource: str, scope: str, now: int) -> bool:
+        """Whether a live consent covers every scope asked for."""
+        wanted = set(scope.split())
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT scope FROM consents WHERE member_id = ? AND client_id = ? AND resource = ? AND expires_at > ?",
+                (member_id, client_id, resource, now),
+            ).fetchall()
+        return any(wanted <= set(r["scope"].split()) for r in rows)
+
+    def consents(self, *, member_id: str | None = None, now: int) -> list[Consent]:
+        query, args = "SELECT * FROM consents WHERE expires_at > ?", [now]
+        if member_id is not None:
+            query += " AND member_id = ?"
+            args.append(member_id)
+        with self._lock:
+            rows = self._db.execute(query + " ORDER BY granted_at", args).fetchall()
+        return [Consent(r["member_id"], r["client_id"], r["resource"], r["scope"], r["granted_at"], r["expires_at"])
+                for r in rows]
+
+    def revoke_consents(self, member_id: str, client_id: str | None = None) -> int:
+        with self._tx() as db:
+            if client_id is None:
+                cursor = db.execute("DELETE FROM consents WHERE member_id = ?", (member_id,))
+            else:
+                cursor = db.execute("DELETE FROM consents WHERE member_id = ? AND client_id = ?", (member_id, client_id))
+            return cursor.rowcount
+
+
+def _scope_key(scope: str) -> str:
+    return " ".join(sorted(set(scope.split())))

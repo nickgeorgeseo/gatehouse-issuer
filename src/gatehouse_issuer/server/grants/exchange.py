@@ -98,15 +98,12 @@ class TokenExchangeGrant:
 
         perms = directory.permissions_for(member.groups)
         now = issuer.now()
+        idle, most = issuer.lifetimes(client)
         session = await issuer.db(
             issuer.sessions.create_session, member_id=member.id, client_id=client_id, audience=target, scope=scope,
-            upstream_claims=json.loads(json.dumps(stored, default=str)), now=now,
-            expires_at=now + issuer.config.tokens.session_max_seconds,
+            upstream_claims=json.loads(json.dumps(stored, default=str)), now=now, expires_at=now + most,
         )
-        refresh = await issuer.db(
-            issuer.sessions.issue_refresh, session.sid, client_id, now=now,
-            idle_seconds=issuer.config.tokens.refresh_idle_seconds,
-        )
+        refresh = await issuer.db(issuer.sessions.issue_refresh, session.sid, client_id, now=now, idle_seconds=idle)
         token, claims = issuer.mint(
             sub=member.id, aud=target, client_id=client_id, sid=session.sid, perms=perms, scope=scope, org=member.org,
         )

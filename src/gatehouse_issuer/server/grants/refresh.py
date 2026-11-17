@@ -3,6 +3,10 @@
 Every refresh re-reads the member and re-runs the admission hooks, so a
 removed member or a changed rule ends the session at its next refresh, and
 permission changes apply within one access-token lifetime (design G5).
+
+A session that began at ``/authorize`` for a client that isn't first-party
+keeps its scope ceilings and its ``act`` at every refresh (B15), read from
+the config as it is now. The client's own refresh lifetime applies (B17).
 """
 
 from __future__ import annotations
@@ -10,8 +14,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ..admission import Reject, run_hooks
-from ..errors import invalid_client, invalid_grant, invalid_scope
-from ..membership import PublicClient
+from ..errors import invalid_grant, invalid_scope
 from . import TokenRequest
 
 if TYPE_CHECKING:
@@ -27,16 +30,14 @@ class RefreshTokenGrant:
 
     async def handle(self, request: TokenRequest, issuer: Issuer) -> dict[str, Any]:
         directory = issuer.directory
-        client_id = request.require("client_id")
-        client = directory.client(client_id)
-        audit: dict[str, Any] = {"grant": "refresh_token", "client_id": client_id}
-        if not isinstance(client, PublicClient):
-            raise invalid_client("unknown client, or not a public client").with_audit(**audit)
+        audit: dict[str, Any] = {"grant": "refresh_token"}
+        client = await issuer.authenticate_client(request, audit)
+        client_id = client.id
 
-        settings = issuer.config.tokens
+        idle, _ = issuer.lifetimes(client)
         result = await issuer.db(
             issuer.sessions.rotate_refresh, request.require("refresh_token"), client_id, now=issuer.now(),
-            idle_seconds=settings.refresh_idle_seconds, grace_seconds=settings.refresh_grace_seconds,
+            idle_seconds=idle, grace_seconds=issuer.config.tokens.refresh_grace_seconds,
         )
         session = result.session
         if session is not None:
@@ -69,10 +70,15 @@ class RefreshTokenGrant:
             raise invalid_scope("a refresh can't add scopes the session wasn't granted").with_audit(**audit)
         scope = issuer.grant_scope(requested or session.scope, client.scopes, audit, strict=False)
 
+        if session.origin == "authorization_code":
+            perms, act = issuer.authorization_grant(client, member, scope)
+        else:
+            perms, act = directory.permissions_for(member.groups), None
         token, claims = issuer.mint(
-            sub=member.id, aud=target, client_id=client_id, sid=session.sid,
-            perms=directory.permissions_for(member.groups), scope=scope, org=member.org,
+            sub=member.id, aud=target, client_id=client_id, sid=session.sid, perms=perms, scope=scope,
+            org=member.org, act=act,
         )
         issuer.record("token_issued", outcome="ok", jti=claims.jti, aud=target, scope=scope,
+                      act=act["sub"] if act else None,
                       reason="grace window sibling" if result.status == "sibling" else None, **audit)
         return issuer.token_response(token, claims, refresh_token=result.refresh_token)
