@@ -13,7 +13,11 @@
  * and allows lone surrogates, so the JSON here has its own small parser.
  */
 
-export const MAX_DEPTH = 16;
+const MAX_DEPTH = 16;
+
+export const ES256 = "ES256";
+/** Header parameters that would let a token name its own key or extensions: refused in every JWS read here. */
+export const FORBIDDEN_HEADERS = ["crit", "jwk", "jku", "x5u", "x5c"];
 
 /** WebCrypto's key type, taken from the global `crypto` so it works with Node's, Workers' and the DOM's typings. */
 export type CryptoKey = Awaited<ReturnType<typeof crypto.subtle.importKey>>;
@@ -52,7 +56,7 @@ export function b64urlDecode(segment: unknown): Uint8Array {
   return out;
 }
 
-export type Json = null | boolean | number | string | Json[] | { [name: string]: Json };
+type Json = null | boolean | number | string | Json[] | { [name: string]: Json };
 export type JsonObject = { [name: string]: Json };
 
 export function isObject(value: unknown): value is JsonObject {
@@ -64,7 +68,7 @@ export function hasOwn(value: object, name: string): boolean {
 }
 
 /** Whether a string has no lone surrogates. */
-export function wellFormed(text: string): boolean {
+function wellFormed(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
     if (c >= 0xd800 && c <= 0xdbff) {
@@ -104,7 +108,7 @@ export function parseStrictObject(bytes: Uint8Array): JsonObject {
 
 /** ASCII lower case, or null for a string with anything outside ASCII (RFC 7515 §4.1.9). */
 export function asciiLower(text: string): string | null {
-  return /^[\x00-\x7f]*$/.test(text) ? text.toLowerCase() : null;
+  return isAscii(text) ? text.toLowerCase() : null;
 }
 
 export function isAscii(text: string): boolean {
@@ -295,7 +299,7 @@ export async function sha256b64url(bytes: Uint8Array): Promise<string> {
   return b64urlEncode(new Uint8Array(digest));
 }
 
-/** A deep, frozen copy, so verified claims can't be changed after the checks. */
+/** Freeze `value` and everything in it, in place, so verified claims can't be changed after the checks. */
 export function deepFreeze<T>(value: T): T {
   if (typeof value === "object" && value !== null) {
     for (const item of Object.values(value)) deepFreeze(item);

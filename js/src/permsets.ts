@@ -6,14 +6,15 @@
  * `<issuer>/permission-sets/<v>`, and `v` is the SHA-256 of its bytes.
  */
 
-import type { PermsRef } from "./claims.js";
-import { isVersion } from "./claims.js";
-import { Malformed, isObject, parseStrictObject, sha256b64url } from "./jose.js";
-import { type Clock, type Fetcher, checkFetchUrl, defaultFetch, positive, systemClock } from "./jwks.js";
+import { type Clock, type Fetcher, checkFetchUrl, defaultFetch, issuerUrl, positive, systemClock } from "./http.js";
+import { Malformed, b64urlDecode, codePoints, hasOwn, isObject, parseStrictObject, sha256b64url } from "./jose.js";
 import { MalformedPermission, PERMS_VERSION, PermissionSet } from "./permissions.js";
 
 export const PERMISSION_SETS_PATH = "/permission-sets/";
 const MAX_DOCUMENT = 512 * 1024;
+const VERSION = /^[A-Za-z0-9_-]{43}$/;
+const MAX_SETS = 256;
+const MAX_SET_NAME = 128;
 
 export class SetsUnavailable extends Error {
   constructor(message = "the document couldn't be had") {
@@ -27,6 +28,37 @@ export class UnknownSet extends Error {
     super("a set the document doesn't have");
     this.name = "UnknownSet";
   }
+}
+
+/** A parsed `perms_ref` claim (spec/tokens.md section 4.5). */
+export interface PermsRef {
+  sets: string[];
+  v: string;
+}
+
+export function parsePermsRef(value: unknown): PermsRef {
+  if (!isObject(value)) throw new TypeError("perms_ref is an object");
+  const keys = Object.keys(value);
+  if (keys.length !== 2 || !hasOwn(value, "sets") || !hasOwn(value, "v")) throw new TypeError("perms_ref is an object with sets and v");
+  const sets = value["sets"];
+  const v = value["v"];
+  if (
+    !Array.isArray(sets) ||
+    sets.length === 0 ||
+    sets.length > MAX_SETS ||
+    !sets.every((s) => typeof s === "string" && s.length > 0 && codePoints(s) <= MAX_SET_NAME) ||
+    new Set(sets).size !== sets.length
+  ) {
+    throw new TypeError("perms_ref.sets is a non-empty array of distinct set names");
+  }
+  if (typeof v !== "string" || !VERSION.test(v)) throw new TypeError("perms_ref.v is a SHA-256 in base64url");
+  try {
+    if (b64urlDecode(v).length !== 32) throw new TypeError("perms_ref.v is a SHA-256 in base64url");
+  } catch (error) {
+    if (error instanceof Malformed) throw new TypeError("perms_ref.v is a SHA-256 in base64url");
+    throw error;
+  }
+  return { sets: [...(sets as string[])], v };
 }
 
 export type PermissionSets = ReadonlyMap<string, PermissionSet>;
@@ -129,7 +161,7 @@ export class PermissionSetCache implements PermissionSetSource {
   private readonly inflight = new Map<string, Promise<PermissionSets>>();
 
   constructor(issuer: string, options: PermissionSetCacheOptions = {}) {
-    let base = checkFetchUrl(options.baseUrl ?? issuer.replace(/\/+$/, "") + PERMISSION_SETS_PATH);
+    let base = checkFetchUrl(options.baseUrl ?? issuerUrl(issuer, PERMISSION_SETS_PATH));
     if (!base.endsWith("/")) base += "/";
     this.baseUrl = base;
     this.timeout = positive("timeout", options.timeout ?? 5);
@@ -141,7 +173,7 @@ export class PermissionSetCache implements PermissionSetSource {
   }
 
   async get(version: string): Promise<PermissionSets> {
-    if (!isVersion(version)) throw new SetsUnavailable("not a version");
+    if (!VERSION.test(version)) throw new SetsUnavailable("not a version");
     const kept = this.sets.get(version);
     if (kept !== undefined) {
       this.sets.delete(version);
@@ -155,8 +187,7 @@ export class PermissionSetCache implements PermissionSetSource {
     if (failedAt !== undefined && now - failedAt < this.retry) throw new SetsUnavailable("the document couldn't be fetched");
     const fetching = (async () => {
       try {
-        // Through a resolved promise, so a fetcher that throws synchronously is a failed fetch too.
-        const body = await Promise.resolve().then(() => this.fetcher(this.baseUrl + version, this.timeout, this.maxBytes));
+        const body = await this.fetcher(this.baseUrl + version, this.timeout, this.maxBytes);
         const sets = await parseDocument(body, version);
         this.failed.delete(version);
         this.sets.set(version, sets);

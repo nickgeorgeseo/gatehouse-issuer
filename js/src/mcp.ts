@@ -69,5 +69,5 @@ function claimsFor(verified: VerifiedToken): Readonly<Record<string, unknown>> {
 /** The verified token behind an `AuthInfo` this verifier made, or null. */
 export function verifiedToken(authInfo: AuthInfo | undefined): VerifiedToken | null {
   const verified = authInfo?.extra?.["verified"];
-  return verified !== undefined && verified !== null && typeof verified === "object" ? (verified as VerifiedToken) : null;
+  return verified !== null && typeof verified === "object" ? (verified as VerifiedToken) : null;
 }

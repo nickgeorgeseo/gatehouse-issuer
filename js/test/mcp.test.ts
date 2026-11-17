@@ -10,13 +10,13 @@ import { test } from "node:test";
 import { createMcpExpressApp, requireBearerAuth as expressBearerAuth } from "@modelcontextprotocol/express";
 import { requireBearerAuth as fetchBearerAuth } from "@modelcontextprotocol/server";
 
-import { StaticKeys } from "../src/index.js";
+import { PermissionSet, StaticPermissionSets } from "../src/index.js";
 import { IssuerTokenVerifier, verifiedToken } from "../src/mcp.js";
-import { ISSUER, MCP, accessToken, signer } from "./support.js";
+import { FakeClock, ISSUER, MCP, accessToken, documentFor, keysFor, signer } from "./support.js";
 
 async function setup() {
   const key = await signer();
-  const verifier = new IssuerTokenVerifier({ issuer: ISSUER, audience: MCP, keys: new StaticKeys({ keys: [key.jwk] }) });
+  const verifier = new IssuerTokenVerifier({ issuer: ISSUER, audience: MCP, keys: keysFor(key) });
   const now = Math.floor(Date.now() / 1000);
   return { key, verifier, now };
 }
@@ -73,4 +73,21 @@ test("anything but a refusal is not dressed up as one", async () => {
     } } as never,
   });
   await assert.rejects(broken.verifyAccessToken("x"), /boom/);
+});
+
+test("the MCP adapter hands handlers the resolved perms of a token by reference, not its ceiling", async () => {
+  const key = await signer();
+  const clock = new FakeClock(Math.floor(Date.now() / 1000));
+  const [v, doc] = await documentFor({ buyer: ["order.own.read"] });
+  const verifier = new IssuerTokenVerifier({
+    issuer: ISSUER, audience: MCP, keys: keysFor(key), clock: clock.read,
+    permissionSets: new StaticPermissionSets({ [v]: doc }),
+  });
+  const info = await verifier.verifyAccessToken(await accessToken(key, clock.now, { perms: ["*"], perms_ref: { sets: ["buyer"], v } }));
+  const claims = info.extra!["claims"] as Record<string, unknown>;
+  const perms = PermissionSet.fromClaim(claims["perms"]);
+  assert.equal(perms.allows("order.own.read"), true);
+  assert.equal(perms.allows("order.any.delete"), false, "the raw ceiling would have allowed this");
+  assert.deepEqual(JSON.parse(JSON.stringify(claims["perms_ref"])), { sets: ["buyer"], v });
+  assert.ok(Object.isFrozen(claims));
 });

@@ -14,21 +14,10 @@
  * ```
  */
 
-export { ACCESS_TOKEN_TYP, type AuthorizationDetail, type PermsRef, parseAuthorizationDetails, parsePermsRef } from "./claims.js";
+export { ACCESS_TOKEN_TYP, type AuthorizationDetail, parseAuthorizationDetails } from "./claims.js";
 export { type Getter, type RecordOptions, fieldsAllowed, recordScope, redact } from "./fields.js";
-export { Malformed } from "./jose.js";
-export {
-  type Clock,
-  type Fetcher,
-  JwksCache,
-  type JwksCacheOptions,
-  KeyUnavailable,
-  type KeySource,
-  StaticKeys,
-  UnknownKey,
-  checkFetchUrl,
-  parseJwks,
-} from "./jwks.js";
+export { type Clock, type Fetcher, checkFetchUrl } from "./http.js";
+export { JwksCache, type JwksCacheOptions, KeyUnavailable, type KeySource, StaticKeys, UnknownKey, parseJwks } from "./jwks.js";
 export {
   type Decision,
   MalformedPermission,
@@ -36,7 +25,6 @@ export {
   PERMS_VERSION,
   Pattern,
   PermissionSet,
-  type Permissions,
   SCOPES,
   type Scope,
   evaluate,
@@ -47,9 +35,11 @@ export {
   type PermissionSetCacheOptions,
   type PermissionSetSource,
   type PermissionSets,
+  type PermsRef,
   SetsUnavailable,
   StaticPermissionSets,
   parseDocument,
+  parsePermsRef,
 } from "./permsets.js";
 export {
   REVOCATIONS_PATH,

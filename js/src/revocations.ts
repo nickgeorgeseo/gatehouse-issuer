@@ -6,12 +6,13 @@
  * It fails closed: with no list newer than `maxStale`, every token is refused.
  */
 
-import { Malformed, b64urlDecode, es256Ok, hasOwn, isAscii, isObject, parseStrictObject } from "./jose.js";
-import { type Clock, type Fetcher, JwksCache, type KeySource, checkFetchUrl, defaultFetch, positive, systemClock } from "./jwks.js";
+import { MAX_LEEWAY } from "./claims.js";
+import { type Clock, type Fetcher, checkFetchUrl, defaultFetch, issuerUrl, positive, systemClock } from "./http.js";
+import { ES256, FORBIDDEN_HEADERS, Malformed, b64urlDecode, es256Ok, hasOwn, isAscii, isObject, parseStrictObject } from "./jose.js";
+import { JWKS_PATH, JwksCache, type KeySource } from "./jwks.js";
 
 export const REVOCATIONS_PATH = "/revocations";
 export const REVOCATIONS_TYP = "revocations+jwt";
-const FORBIDDEN_HEADERS = ["crit", "jwk", "jku", "x5u", "x5c"];
 const MAX_LIST = 2 * 1024 * 1024;
 const MAX_STALE = 60;
 
@@ -46,7 +47,7 @@ export async function parseRevocationList(text: string, options: { issuer: strin
     if (error instanceof Malformed) throw new TypeError("not strict base64url or JSON");
     throw error;
   }
-  if (header["alg"] !== "ES256" || header["typ"] !== REVOCATIONS_TYP) throw new TypeError("not a revocation list");
+  if (header["alg"] !== ES256 || header["typ"] !== REVOCATIONS_TYP) throw new TypeError("not a revocation list");
   if (FORBIDDEN_HEADERS.some((name) => hasOwn(header, name))) throw new TypeError("forbidden header parameter");
   const kid = header["kid"];
   if (typeof kid !== "string" || !kid) throw new TypeError("no kid");
@@ -78,6 +79,7 @@ export async function parseRevocationList(text: string, options: { issuer: strin
 }
 
 export interface RevocationListOptions {
+  /** What the list's signature is checked with. Left out, a `TokenValidator` given this list lends it its own keys. */
   keys?: KeySource;
   url?: string;
   maxStale?: number;
@@ -106,7 +108,7 @@ export interface Checkable {
 export class RevocationList {
   readonly issuer: string;
   readonly url: string;
-  readonly keys: KeySource;
+  private ownKeys: KeySource | null;
   private readonly maxStale: number;
   private readonly poll: number;
   private readonly leeway: number;
@@ -126,17 +128,30 @@ export class RevocationList {
     }
     if (!(poll > 0 && poll < maxStale)) throw new RangeError("pollSeconds must be more than 0 and less than maxStale");
     this.issuer = issuer;
-    this.url = checkFetchUrl(options.url ?? issuer.replace(/\/+$/, "") + REVOCATIONS_PATH);
-    this.keys = options.keys ?? new JwksCache(issuer.replace(/\/+$/, "") + "/.well-known/jwks.json");
+    this.url = checkFetchUrl(options.url ?? issuerUrl(issuer, REVOCATIONS_PATH));
+    this.ownKeys = options.keys ?? null;
     this.maxStale = maxStale;
     this.poll = poll;
     const leeway = options.leeway ?? 30;
-    if (!Number.isInteger(leeway) || leeway < 0 || leeway > 300) throw new RangeError("leeway must be whole seconds between 0 and 300");
+    if (!Number.isInteger(leeway) || leeway < 0 || leeway > MAX_LEEWAY) {
+      throw new RangeError(`leeway must be whole seconds between 0 and ${MAX_LEEWAY}`);
+    }
     this.leeway = leeway;
     this.timeout = positive("timeout", options.timeout ?? 5);
     this.maxBytes = positive("maxBytes", options.maxBytes ?? MAX_LIST);
     this.fetcher = options.fetch ?? ((url, timeout, maxBytes) => defaultFetch(url, timeout, maxBytes, "application/jwt"));
     this.clock = options.clock ?? systemClock;
+  }
+
+  /** The keys the list is checked with: its own, a validator's, or else the issuer's JWKS. */
+  get keys(): KeySource {
+    this.ownKeys ??= new JwksCache(issuerUrl(this.issuer, JWKS_PATH));
+    return this.ownKeys;
+  }
+
+  /** Check the list with `keys` (a validator's), unless it already has its own. */
+  lendKeys(keys: KeySource): void {
+    this.ownKeys ??= keys;
   }
 
   private usable(now: number): boolean {
@@ -146,12 +161,12 @@ export class RevocationList {
   private async refresh(): Promise<void> {
     const now = this.clock();
     try {
+      const body = await this.fetcher(this.url, this.timeout, this.maxBytes);
       // ignoreBOM keeps a byte-order mark, which the ASCII check then refuses (as Python's ASCII decode does).
-      const body = await Promise.resolve().then(() => this.fetcher(this.url, this.timeout, this.maxBytes));
       const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)
         .replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
-      const fresh = await parseRevocationList(text, { issuer: this.issuer, keys: this.keys, now: Math.floor(now), leeway: this.leeway });
-      if (this.list === null || fresh.issuedAt >= this.list.issuedAt) this.list = fresh;
+      const fetched = await parseRevocationList(text, { issuer: this.issuer, keys: this.keys, now: Math.floor(now), leeway: this.leeway });
+      if (this.list === null || fetched.issuedAt >= this.list.issuedAt) this.list = fetched;
     } catch {
       // A list that doesn't check out is one never received.
     }
@@ -167,8 +182,8 @@ export class RevocationList {
         await this.inflight;
         continue;
       }
-      const since = this.lastAttempt === null ? null : now - this.lastAttempt;
-      if (since !== null && since < (usable ? this.poll : 1)) {
+      const sinceAttempt = this.lastAttempt === null ? null : now - this.lastAttempt;
+      if (sinceAttempt !== null && sinceAttempt < (usable ? this.poll : 1)) {
         if (usable) return this.list!;
         throw new Refused("revocation list unavailable");
       }
@@ -190,6 +205,6 @@ export class RevocationList {
     if (typeof iat !== "number" || iat < list.since) throw new Refused("older than the revocation list");
     if (list.sids.has(verified.sessionId)) throw new Refused("session revoked");
     const removed = list.clients.get(verified.clientId);
-    if (removed !== undefined && typeof iat === "number" && iat <= removed) throw new Refused("client removed");
+    if (removed !== undefined && iat <= removed) throw new Refused("client removed");
   }
 }

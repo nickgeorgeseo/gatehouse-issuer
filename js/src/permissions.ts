@@ -164,20 +164,8 @@ function parseRequest(request: unknown): [string, number, string, string | null]
   return [segments[0]!, scopeRank(segments[1]), segments[2]!, segments.length === 4 ? segments[3]! : null];
 }
 
-/** What a verified token allows: a `PermissionSet`, or with `perms_ref` the named sets ∩ the ceiling. */
-export interface Permissions {
-  /** `order.own.cancel` (an action request) or `order.own.read.cost` (a field request). */
-  allows(request: string): boolean;
-  allowsAction(resource: string, scope: Scope, action: string): boolean;
-  allowsField(resource: string, scope: Scope, action: string, field: string): boolean;
-  /** The request scopes at which the action is allowed, narrowest first. */
-  scopesFor(resource: string, action: string): Scope[];
-  /** Of `fields`, those the caller may see, in the order given. */
-  fieldsAllowed(resource: string, scope: Scope, action: string, fields: Iterable<string>): string[];
-}
-
 /** A parsed `perms` claim: grants and denials, wildcards intact. Frozen. */
-export class PermissionSet implements Permissions {
+export class PermissionSet {
   readonly grants: readonly Pattern[];
   readonly denials: readonly Pattern[];
 
@@ -249,6 +237,7 @@ export class PermissionSet implements Permissions {
     return { allowed: grant !== null && denial === null, grant, denial };
   }
 
+  /** `order.own.cancel` (an action request) or `order.own.read.cost` (a field request). */
   allows(request: string): boolean {
     const [resource, rank, action, field] = parseRequest(request);
     return this.decide(resource, rank, action, field).allowed;
@@ -262,10 +251,12 @@ export class PermissionSet implements Permissions {
     return this.decideField(resource, scope, action, field).allowed;
   }
 
+  /** The request scopes at which the action is allowed, narrowest first. */
   scopesFor(resource: string, action: string): Scope[] {
     return SCOPES.filter((scope) => this.allowsAction(resource, scope, action));
   }
 
+  /** Of `fields`, those the caller may see, in the order given. */
   fieldsAllowed(resource: string, scope: Scope, action: string, fields: Iterable<string>): string[] {
     return [...fields].filter((field) => this.allowsField(resource, scope, action, field));
   }

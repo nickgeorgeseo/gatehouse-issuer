@@ -1,6 +1,7 @@
 // Test helpers: ES256 keys and tokens, signed with WebCrypto.
 
-import { b64urlEncode } from "../src/jose.js";
+import { StaticKeys } from "../src/index.js";
+import { type CryptoKey, b64urlEncode, sha256b64url } from "../src/jose.js";
 
 export const ISSUER = "https://auth.example.com";
 export const MCP = "https://mcp.example.com/mcp";
@@ -8,13 +9,13 @@ export const MCP = "https://mcp.example.com/mcp";
 export interface Signer {
   kid: string;
   jwk: Record<string, string>;
-  privateKey: Awaited<ReturnType<typeof crypto.subtle.importKey>>;
+  privateKey: CryptoKey;
 }
 
 export async function signer(kid = "k1"): Promise<Signer> {
   const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as {
-    publicKey: Signer["privateKey"];
-    privateKey: Signer["privateKey"];
+    publicKey: CryptoKey;
+    privateKey: CryptoKey;
   };
   const exported = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as Record<string, string>;
   return { kid, jwk: { kty: "EC", crv: "P-256", x: exported["x"]!, y: exported["y"]!, kid, alg: "ES256", use: "sig" }, privateKey: pair.privateKey };
@@ -55,3 +56,13 @@ export class FakeClock {
 }
 
 export const body = (value: unknown): Uint8Array => new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value));
+
+/** A key source holding these signers' public keys. */
+export const keysFor = (...signers: Signer[]): StaticKeys => new StaticKeys({ keys: signers.map((s) => s.jwk) });
+
+/** A permission-set document for `sets`, as the issuer writes it, and its version. */
+export async function documentFor(sets: Record<string, string[]>): Promise<[string, Uint8Array]> {
+  const sorted = Object.fromEntries(Object.entries(sets).sort(([x], [y]) => (x < y ? -1 : 1)));
+  const bytes = body({ perms_v: 1, permission_sets: sorted });
+  return [await sha256b64url(bytes), bytes];
+}

@@ -8,17 +8,29 @@
  * audience is there to prevent.
  */
 
-import { type AuthorizationDetail, KNOWN_CLAIMS, type PermsRef, REQUIRED_CLAIMS, parseAuthorizationDetails, parsePermsRef } from "./claims.js";
-import { type CryptoKey, type JsonObject, Malformed, asciiLower, b64urlDecode, deepFreeze, es256Ok, hasOwn, isAscii, isObject, parseStrictObject } from "./jose.js";
-import { type Clock, JwksCache, KeyUnavailable, type KeySource, isLoopback, systemClock } from "./jwks.js";
+import { ACCESS_TOKEN_TYP, type AuthorizationDetail, KNOWN_CLAIMS, MAX_LEEWAY, REQUIRED_CLAIMS, parseAuthorizationDetails } from "./claims.js";
+import { type Clock, isLoopback, issuerUrl, systemClock } from "./http.js";
+import {
+  type CryptoKey,
+  ES256,
+  FORBIDDEN_HEADERS,
+  type JsonObject,
+  Malformed,
+  asciiLower,
+  b64urlDecode,
+  deepFreeze,
+  es256Ok,
+  hasOwn,
+  isAscii,
+  isObject,
+  parseStrictObject,
+} from "./jose.js";
+import { JWKS_PATH, JwksCache, KeyUnavailable, type KeySource } from "./jwks.js";
 import { MalformedPermission, PERMS_VERSION, PermissionSet } from "./permissions.js";
-import { PermissionSetCache, type PermissionSetSource, SetsUnavailable, UnknownSet, resolve } from "./permsets.js";
+import { PermissionSetCache, type PermissionSetSource, type PermsRef, UnknownSet, parsePermsRef, resolve } from "./permsets.js";
 import { Refused, type RevocationList } from "./revocations.js";
 
-const ALGORITHM = "ES256";
-const TYPS = ["at+jwt", "application/at+jwt"];
-const FORBIDDEN_HEADERS = ["crit", "jwk", "jku", "x5u", "x5c"];
-const MAX_LEEWAY = 300;
+const TYPS = [ACCESS_TOKEN_TYP, `application/${ACCESS_TOKEN_TYP}`];
 const SCOPE_TOKEN = "[\\x21\\x23-\\x5b\\x5d-\\x7e]+"; // RFC 6749 §3.3
 const SCOPE = new RegExp(`^${SCOPE_TOKEN}(?: ${SCOPE_TOKEN})*$`);
 
@@ -87,7 +99,7 @@ function checkIssuer(issuer: unknown, dev: boolean): string {
   try {
     parts = new URL(issuer);
   } catch {
-    parts = null;
+    // not a URL: refused below
   }
   if (parts !== null && parts.hostname) {
     if (parts.protocol === "https:") return issuer;
@@ -133,24 +145,19 @@ export class TokenValidator {
     if (!Number.isSafeInteger(maxTokenBytes) || maxTokenBytes <= 0) throw new ConfigurationError("maxTokenBytes must be a positive whole number");
     this.maxTokenBytes = maxTokenBytes;
     this.clock = options.clock ?? systemClock;
-    this.keys = options.keys ?? new JwksCache(options.jwksUrl ?? this.issuer.replace(/\/+$/, "") + "/.well-known/jwks.json", { clock: this.clock });
+    this.keys = options.keys ?? new JwksCache(options.jwksUrl ?? issuerUrl(this.issuer, JWKS_PATH), { clock: this.clock });
     this.sets = options.permissionSets ?? null;
     const revocations = options.revocations ?? null;
-    if (revocations !== null && revocations.issuer.replace(/\/+$/, "") !== this.issuer.replace(/\/+$/, "")) {
+    if (revocations !== null && issuerUrl(revocations.issuer, "") !== issuerUrl(this.issuer, "")) {
       throw new ConfigurationError("the revocation list is another issuer's");
     }
+    revocations?.lendKeys(this.keys);
     this.revocations = revocations;
   }
 
   /** Made the first time a token needs it, so a validator that never meets `perms_ref` needs no https issuer to fetch from. */
   private permissionSets(): PermissionSetSource {
-    if (this.sets === null) {
-      try {
-        this.sets = new PermissionSetCache(this.issuer);
-      } catch {
-        throw new InvalidToken("permission sets unavailable");
-      }
-    }
+    this.sets ??= new PermissionSetCache(this.issuer);
     return this.sets;
   }
 
@@ -168,15 +175,13 @@ export class TokenValidator {
       let sets;
       try {
         sets = await this.permissionSets().get(verified.permsRef.v);
-      } catch (error) {
-        if (error instanceof InvalidToken) throw error;
+      } catch {
         throw new InvalidToken("permission sets unavailable");
       }
       try {
         verified = { ...verified, perms: resolve(sets, verified.permsRef, verified.perms) };
       } catch (error) {
         if (error instanceof UnknownSet) throw new InvalidToken("unknown permission set");
-        if (error instanceof SetsUnavailable) throw new InvalidToken("permission sets unavailable");
         throw error;
       }
     }
@@ -203,7 +208,7 @@ export class TokenValidator {
       if (error instanceof Malformed) throw new InvalidToken("malformed header");
       throw error;
     }
-    if (header["alg"] !== ALGORITHM) throw new InvalidToken("algorithm not allowed");
+    if (header["alg"] !== ES256) throw new InvalidToken("algorithm not allowed");
     const typ = header["typ"];
     if (typeof typ !== "string" || !TYPS.includes(asciiLower(typ) ?? "")) throw new InvalidToken("not an access token (typ)");
     if (FORBIDDEN_HEADERS.some((name) => hasOwn(header, name))) throw new InvalidToken("forbidden header parameter");
@@ -311,7 +316,7 @@ export class TokenValidator {
       tokenId: claims["jti"] as string,
       expiresAt: exp,
       scopes: Object.freeze(scope ? (scope as string).split(" ") : []),
-      org: (org as string | null) ?? null,
+      org: org as string | null,
       act: actSub !== null ? Object.freeze({ sub: actSub }) : null,
       agent: actSub,
       authorizationDetails: details === null ? null : deepFreeze(details),
