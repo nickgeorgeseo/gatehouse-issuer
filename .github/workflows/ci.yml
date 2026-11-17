@@ -39,8 +39,19 @@ jobs:
   floor:
     # The lowest versions pyproject.toml claims, installed together. A change
     # that quietly needs something newer fails here, not in someone's install.
+    # It runs the server tests on Postgres, so psycopg's floors meet a database.
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres: &postgres
+        image: postgres@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229  # 16.14-alpine
+        env:
+          POSTGRES_USER: issuer
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: issuer
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U issuer -d issuer" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       # pyproject.toml's floors, plus mcp's: mcp-gatehouse 0.6 needs mcp>=2.3.
       # The check below fails if these and pyproject.toml disagree. anyio
@@ -53,6 +64,12 @@ jobs:
         starlette==0.40.0
         uvicorn==0.31.1
         pyyaml==6.0.1
+        psycopg==3.2.1
+        psycopg-pool==3.2.0
+        google-auth==2.29.0
+      # A throwaway database in this job's service container; the password reaches libpq the usual way.
+      GATEHOUSE_ISSUER_TEST_POSTGRES: postgresql://issuer@127.0.0.1:5432/issuer
+      PGPASSWORD: ci-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -60,8 +77,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
-      # Our own requirement keeps pyjwt's [crypto] extra; the pin only sets the version.
-      - run: pip install -e ".[server,gatehouse,dev]" $FLOORS
+      # Our own requirements keep their extras ([crypto], [binary]); the pins only set versions.
+      - run: pip install -e ".[server,gatehouse,postgres,gcp-kms,dev]" $FLOORS
       - name: The pins are pyproject.toml's floors
         shell: python
         run: |
@@ -89,6 +106,26 @@ jobs:
                   note, bad = f"  <- installed {got}", True
               print(f"{name}=={want}{note}")
           sys.exit(1 if bad else 0)
+      - run: pytest -q
+
+  postgres:
+    # The whole server suite with the store in Postgres, at current versions.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres: *postgres
+    env:
+      GATEHOUSE_ISSUER_TEST_POSTGRES: postgresql://issuer@127.0.0.1:5432/issuer
+      PGPASSWORD: ci-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[server,gatehouse,postgres,gcp-kms,dev]"
+      - run: pip list | grep -iE "^(psycopg|psycopg-binary|psycopg-pool|google-auth) "
       - run: pytest -q
 
   lint:

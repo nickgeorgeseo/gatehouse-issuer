@@ -24,6 +24,7 @@ from __future__ import annotations
 import importlib
 import ipaddress
 import os
+import re
 import sys
 import threading
 import time
@@ -41,7 +42,9 @@ from .ratelimit import Limit
 __all__ = [
     "ConfigError",
     "ConfigSource",
+    "CookieSettings",
     "IssuerConfig",
+    "LoginSettings",
     "RateLimits",
     "TokenSettings",
     "UpstreamSettings",
@@ -49,10 +52,13 @@ __all__ = [
     "parse_config",
 ]
 
-DIRECTORY_KEYS = ("audiences", "clients", "agents", "groups", "permission_sets", "members")
+DIRECTORY_KEYS = (
+    "audiences", "clients", "agents", "groups", "permission_sets", "members", "scopes", "client_metadata", "authorize",
+    "membership",
+)
 TOP_KEYS = (
     "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",
-    "rate_limits", "trusted_proxies", *DIRECTORY_KEYS,
+    "rate_limits", "trusted_proxies", "cookies", *DIRECTORY_KEYS,
 )
 
 
@@ -82,6 +88,28 @@ class TokenSettings:
 
 
 @dataclass(frozen=True)
+class LoginSettings:
+    """How ``/authorize`` signs a user in at the upstream (decision B14).
+
+    - ``oidc``: the issuer is the provider's OIDC client and sends the
+      browser there. It authenticates with ``private_key_file``
+      (``private_key_jwt``) or ``client_secret_file``.
+    - ``handoff``: a sign-in page you host (``handoff_url``) signs the user
+      in, Firebase for example, and posts the ID token back.
+    - ``dev``: the ``--dev`` sign-in form.
+
+    Only file paths are kept here, never the secrets themselves.
+    """
+
+    kind: str
+    client_id: str | None = None
+    private_key_file: Path | None = None
+    client_secret_file: Path | None = None
+    scopes: tuple[str, ...] = ("openid",)
+    handoff_url: str | None = None
+
+
+@dataclass(frozen=True)
 class UpstreamSettings:
     kind: str  # "oidc", "firebase" or "dev"
     issuer: str | None = None
@@ -89,6 +117,22 @@ class UpstreamSettings:
     algorithms: tuple[str, ...] = ("RS256", "ES256", "PS256")
     session_claims: tuple[str, ...] = ()
     key_file: Path | None = None
+    login: LoginSettings | None = None
+    """``None``: no sign-in at ``/authorize``, which is then off."""
+
+
+@dataclass(frozen=True)
+class CookieSettings:
+    """Cookie mode (decisions B18, B25): the public clients that may use
+    ``/cookie/*``, and the origins accepted when a browser sends no
+    ``Sec-Fetch-Site``. Empty ``clients``: cookie mode is off."""
+
+    clients: frozenset[str] = frozenset()
+    origins: tuple[str, ...] = ()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.clients)
 
 
 @dataclass(frozen=True)
@@ -114,6 +158,12 @@ class IssuerConfig:
     directory: Directory
     dev: bool
     source: Path | None = None
+    cookies: CookieSettings = CookieSettings()
+    kms_key: str | None = None
+    """``keys.gcp_kms``: signing keys are Cloud KMS key versions (B20)."""
+    postgres_dsn: str | None = None
+    """``store.postgres``: the store is Postgres, not SQLite (B20)."""
+    store_schema: str | None = None
 
     @property
     def token_endpoint(self) -> str:
@@ -145,9 +195,75 @@ def _check_issuer(value: Any, dev: bool) -> str:
     raise ConfigError("issuer must be https (http only to localhost, or with --dev)")
 
 
+def _secret_file(value: Any, base: Path, where: str) -> Path:
+    import stat
+
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{where} must be a path")
+    path = Path(value).expanduser()
+    path = path if path.is_absolute() else base / path
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        raise ConfigError(f"{where}: no file at {path}") from None
+    if not stat.S_ISREG(mode):
+        raise ConfigError(f"{where}: {path} isn't a file")
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise ConfigError(f"{where}: {path} is readable by others (mode {stat.S_IMODE(mode):o}); chmod 600 it")
+    return path
+
+
+def _handoff_url(value: Any, dev: bool, where: str) -> str:
+    if isinstance(value, str):
+        parts = urllib.parse.urlsplit(value)
+        if not parts.fragment and parts.hostname and (
+            parts.scheme == "https" or (parts.scheme == "http" and (dev or _is_loopback(parts.hostname)))
+        ):
+            return value
+    raise ConfigError(f"{where} must be the https URL of your sign-in page (http only to localhost, or with --dev)")
+
+
+def _login(raw: Any, kind: str, client_id: str | None, base: Path, dev: bool) -> LoginSettings | None:
+    if kind == "dev":
+        if raw is not None:
+            raise ConfigError("upstream.login: the dev upstream signs in with its own form; leave login out")
+        return LoginSettings("dev")
+    if raw is None:
+        return None
+    where = "upstream.login"
+    section = _mapping(raw, where)
+    if "handoff" in section:
+        _only(section, {"handoff"}, where)
+        return LoginSettings("handoff", handoff_url=_handoff_url(section["handoff"], dev, f"{where}.handoff"))
+    if kind == "firebase":
+        raise ConfigError(
+            f"{where}: Firebase has no authorize endpoint for other servers; use handoff: <your sign-in page>"
+        )
+    _only(section, {"client_id", "private_key_file", "client_secret_file", "scopes"}, where)
+    login_client = section.get("client_id", client_id)
+    if not isinstance(login_client, str) or not login_client:
+        raise ConfigError(f"{where}.client_id must be the issuer's client ID at the provider")
+    given = [k for k in ("private_key_file", "client_secret_file") if k in section]
+    if len(given) != 1:
+        raise ConfigError(
+            f"{where}: give exactly one of private_key_file (private_key_jwt, preferred) or client_secret_file"
+        )
+    scopes = tuple(dict.fromkeys(_strings(section.get("scopes"), f"{where}.scopes"))) or ("openid",)
+    if "openid" not in scopes:
+        raise ConfigError(f"{where}.scopes must include openid")
+    return LoginSettings(
+        "oidc", client_id=login_client,
+        private_key_file=_secret_file(section["private_key_file"], base, f"{where}.private_key_file")
+        if "private_key_file" in section else None,
+        client_secret_file=_secret_file(section["client_secret_file"], base, f"{where}.client_secret_file")
+        if "client_secret_file" in section else None,
+        scopes=scopes,
+    )
+
+
 def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettings:
     section = _mapping(raw, "upstream")
-    _only(section, {"oidc", "client_id", "firebase", "dev", "algorithms", "session_claims"}, "upstream")
+    _only(section, {"oidc", "client_id", "firebase", "dev", "algorithms", "session_claims", "login"}, "upstream")
     kinds = [k for k in ("oidc", "firebase", "dev") if k in section]
     if len(kinds) != 1:
         raise ConfigError("upstream: give exactly one of oidc, firebase or dev")
@@ -158,7 +274,8 @@ def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettin
             raise ConfigError("upstream.dev must be true")
         if not dev:
             raise ConfigError("upstream.dev is the fake identity provider: it only runs with --dev")
-        return UpstreamSettings("dev", session_claims=session_claims, key_file=data_dir / "dev-upstream-keys.json")
+        return UpstreamSettings("dev", session_claims=session_claims, key_file=data_dir / "dev-upstream-keys.json",
+                                login=_login(section.get("login"), "dev", None, base, dev))
     if kind == "firebase":
         project = section["firebase"]
         if not isinstance(project, str) or not project:
@@ -166,6 +283,7 @@ def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettin
         return UpstreamSettings(
             "firebase", issuer=f"https://securetoken.google.com/{project}", client_id=project,
             algorithms=("RS256",), session_claims=session_claims,
+            login=_login(section.get("login"), "firebase", project, base, dev),
         )
     issuer = section["oidc"]
     if not isinstance(issuer, str) or not issuer.startswith(("https://", "http://localhost", "http://127.0.0.1")):
@@ -178,7 +296,36 @@ def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettin
         if alg not in ("RS256", "ES256", "PS256"):
             raise ConfigError(f"upstream.algorithms: {alg!r} isn't allowed (RS256, ES256 or PS256 only)")
     return UpstreamSettings("oidc", issuer=issuer.rstrip("/"), client_id=client_id, algorithms=algorithms,
-                            session_claims=session_claims)
+                            session_claims=session_claims,
+                            login=_login(section.get("login"), "oidc", client_id, base, dev))
+
+
+def _origin_of(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def _cookies(raw: Any, issuer: str, directory: Directory, dev: bool) -> CookieSettings:
+    from .membership import PublicClient
+
+    section = _mapping(raw, "cookies")
+    _only(section, {"clients", "origins"}, "cookies")
+    clients = _strings(section.get("clients"), "cookies.clients")
+    for client_id in clients:
+        if not isinstance(directory.client(client_id), PublicClient):
+            raise ConfigError(f"cookies.clients: {client_id!r} isn't a public client in clients:")
+    origins = []
+    for origin in _strings(section.get("origins"), "cookies.origins"):
+        parts = urllib.parse.urlsplit(origin)
+        if parts.scheme not in ("https", "http") or not parts.hostname or parts.path or parts.query or parts.fragment:
+            raise ConfigError(f"cookies.origins: {origin!r} must be an origin, scheme://host[:port], with no path")
+        origins.append(origin.lower())
+    if clients:
+        parts = urllib.parse.urlsplit(issuer)
+        if parts.scheme != "https" and not (dev or _is_loopback(parts.hostname or "")):
+            raise ConfigError("cookies: cookie mode needs an https issuer (its cookies are Secure)")
+        origins = list(dict.fromkeys([_origin_of(issuer), *origins]))
+    return CookieSettings(frozenset(clients), tuple(origins))
 
 
 def _hooks(raw: Any) -> tuple[tuple[Callable[..., Any], ...], tuple[str, ...]]:
@@ -217,13 +364,37 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
     data_dir = path(raw.get("data_dir"), Path(default_data) if default_data else base_dir / ".gatehouse-issuer")
 
     keys = _mapping(raw.get("keys"), "keys")
-    _only(keys, {"file", "jwks_cache_seconds"}, "keys")
+    _only(keys, {"file", "jwks_cache_seconds", "gcp_kms"}, "keys")
+    kms_key = keys.get("gcp_kms")
+    if kms_key is not None:
+        from ..keys.gcpkms import KMS_KEY_NAME
+
+        if "file" in keys:
+            raise ConfigError("keys: give file or gcp_kms, not both")
+        if not isinstance(kms_key, str) or not KMS_KEY_NAME.fullmatch(kms_key):
+            raise ConfigError("keys.gcp_kms must be projects/P/locations/L/keyRings/R/cryptoKeys/K")
     jwks_cache = _int(keys, "jwks_cache_seconds", 300, "keys")
     if not 60 <= jwks_cache <= 3600:
         raise ConfigError("keys.jwks_cache_seconds must be between 60 and 3600")
 
     store = _mapping(raw.get("store"), "store")
-    _only(store, {"sqlite"}, "store")
+    _only(store, {"sqlite", "postgres", "schema"}, "store")
+    postgres = store.get("postgres")
+    if postgres is not None:
+        from .postgres import dsn_has_password
+
+        if "sqlite" in store:
+            raise ConfigError("store: give sqlite or postgres, not both")
+        if not isinstance(postgres, str) or not postgres:
+            raise ConfigError("store.postgres must be a Postgres connection string")
+        if dsn_has_password(postgres):
+            raise ConfigError("store.postgres: keep the password out of the config; use PGPASSWORD, ~/.pgpass or IAM")
+    schema = store.get("schema")
+    if schema is not None:
+        if postgres is None:
+            raise ConfigError("store.schema is for the Postgres store")
+        if not isinstance(schema, str) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
+            raise ConfigError("store.schema must be a lower-case SQL identifier")
 
     t = _mapping(raw.get("tokens"), "tokens")
     _only(t, TokenSettings.__dataclass_fields__, "tokens")
@@ -259,6 +430,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
             raise ConfigError(f"trusted_proxies: {value!r} is not an address or network") from None
 
     hooks, hook_names = _hooks(raw.get("admission"))
+    directory = parse_directory(raw, issuer=issuer)
 
     return IssuerConfig(
         issuer=issuer,
@@ -273,9 +445,13 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         audit_jsonl=audit_jsonl,
         rate_limits=rate_limits,
         trusted_proxies=tuple(proxies),
-        directory=parse_directory(raw, issuer=issuer),
+        directory=directory,
         dev=dev,
         source=source,
+        cookies=_cookies(raw.get("cookies"), issuer, directory, dev),
+        postgres_dsn=postgres,
+        store_schema=schema,
+        kms_key=kms_key,
     )
 
 

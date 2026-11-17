@@ -295,6 +295,16 @@ def test_a_racing_refresh_inside_the_grace_window_gets_a_sibling(h):
     assert [e.get("reason") for e in h.events("token_issued")].count("grace window sibling") == 1
 
 
+def test_a_grace_window_of_0_gives_no_siblings(tmp_path):
+    """SECURITY.md: set the window to 0 to refuse a racing reuse. Even one
+    in the same second as the rotation is reuse, and revokes the session."""
+    h = Harness(tmp_path, overrides={"tokens": {"refresh_grace_seconds": 0}})
+    first = h.sign_in().json()["refresh_token"]
+    assert h.refresh(first).status_code == 200
+    again = h.refresh(first)
+    assert again.status_code == 400 and h.events("refresh_reuse_detected")
+
+
 def test_reuse_after_the_grace_window_revokes_the_session(tmp_path):
     clock = {"offset": 0}
     h = Harness(tmp_path, clock=lambda: time.time() + clock["offset"])

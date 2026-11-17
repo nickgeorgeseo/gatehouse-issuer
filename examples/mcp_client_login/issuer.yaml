@@ -1,0 +1,39 @@
+# The issuer for the MCP-client sign-in example. run.py fills in the ports
+# and starts the issuer with --dev on it.
+#
+# An MCP client (here, the MCP SDK's own OAuth client, as Claude Code or
+# Cursor would use it) signs alice in at /authorize. It isn't first-party,
+# so alice sees a consent page, and its tokens hold only what its scopes'
+# ceilings allow, with act naming it (decision B15).
+
+issuer: http://127.0.0.1:8000
+upstream:
+  dev: true                       # /authorize shows the dev sign-in form
+data_dir: .gatehouse-issuer
+audit:
+  jsonl: issuer-audit.jsonl
+
+audiences:
+  - http://127.0.0.1:8001/mcp     # the order desk
+
+# Each OAuth scope is a ceiling: a token granted it may hold at most this.
+scopes:
+  orders:read: ["order.own.read"]
+  orders:write: ["order.own.note"]
+
+clients:
+  desk-cli:                       # pre-registered; a client could instead bring a metadata document
+    type: public
+    name: Order desk CLI
+    audiences: [http://127.0.0.1:8001/mcp]
+    scopes: [orders:read, orders:write]
+    redirect_uris: [http://127.0.0.1/callback]   # any port, as RFC 8252 says
+
+groups:
+  buyers: [buyer]
+permission_sets:
+  buyer: ["order.own.read", "-order.own.read.cost", "order.own.cancel", "order.own.note"]
+members:
+  - id: alice
+    sub_from_upstream: alice@dev
+    groups: [buyers]

@@ -15,7 +15,8 @@ An access token is a JWT signed ES256, with header ``typ: at+jwt``
 ``org``                  the active organisation (optional)
 ``perms``                merged grant and deny patterns, unexpanded
 ``perms_v``              ``1``
-``act``                  ``{"sub": "agent:<id>"}`` on an agent's token (optional)
+``act``                  ``{"sub": "agent:<id>"}`` on an agent's token, ``{"sub": "client:<id>"}`` on
+                         a token ``/authorize`` gave a client that isn't first-party (optional)
 ``authorization_details`` RFC 9396 entries pinning the token to records (optional)
 ``dev``                  ``true`` on every token a ``--dev`` issuer mints (optional)
 ======================== ===========================================================
@@ -37,6 +38,7 @@ __all__ = [
     "REQUIRED_CLAIMS",
     "AccessTokenClaims",
     "agent_subject",
+    "client_subject",
     "parse_authorization_details",
 ]
 
@@ -55,11 +57,18 @@ _MAX_IDENTIFIER = 256
 _MAX_DETAILS = 16
 
 AGENT_PREFIX = "agent:"
+CLIENT_PREFIX = "client:"
 
 
 def agent_subject(agent_id: str) -> str:
     """The ``act.sub`` an agent's token carries."""
     return AGENT_PREFIX + agent_id
+
+
+def client_subject(client_id: str) -> str:
+    """The ``act.sub`` on a token from ``/authorize`` for a client that
+    isn't first-party (decision B15): an MCP client acting for the user."""
+    return CLIENT_PREFIX + client_id
 
 
 @dataclass(frozen=True)

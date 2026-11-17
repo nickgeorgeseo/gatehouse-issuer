@@ -1,0 +1,77 @@
+<!doctype html>
+<!--
+  The hand-off sign-in page for gatehouse-issuer with Firebase (decision B14).
+
+  Host it on your own front end's origin and point the issuer at it:
+
+    upstream:
+      firebase: my-project
+      login:
+        handoff: https://app.example.com/issuer-login.html
+
+  The issuer sends the browser here with one thing in the URL fragment: the
+  pending request's handle. This page signs the user in with the Firebase
+  SDK you already use and posts the Firebase ID token back to the issuer,
+  which checks it exactly as it checks the sign-in exchange.
+
+  Two rules this page must keep:
+  - ISSUER below is fixed here. Never take where to post from the URL:
+    whoever crafts the link could point it elsewhere and collect the
+    user's ID token.
+  - Post with a top-level form, from this origin. The issuer accepts
+    /authorize/complete only from the configured page's origin.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Sign in</title>
+</head>
+<body>
+  <p id="status">Signing you in…</p>
+  <button id="google" hidden>Sign in with Google</button>
+  <form id="handoff" method="post" hidden>
+    <input type="hidden" name="gatehouse_request">
+    <input type="hidden" name="id_token">
+  </form>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getAuth, onAuthStateChanged, signInWithPopup, GoogleAuthProvider }
+      from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+
+    // Yours: fixed here, never read from the URL.
+    const ISSUER = "https://auth.example.com";
+    const firebaseConfig = { apiKey: "YOUR-WEB-API-KEY", authDomain: "my-project.firebaseapp.com", projectId: "my-project" };
+
+    const status = document.getElementById("status");
+    const handle = new URLSearchParams(location.hash.slice(1)).get("gatehouse_request");
+    // Out of the address bar and the history, now that it's read.
+    history.replaceState(null, "", location.pathname + location.search);
+    if (!handle || !/^gip_[A-Za-z0-9_-]{20,64}$/.test(handle)) {
+      status.textContent = "Start signing in from your app.";
+      throw new Error("no sign-in request");
+    }
+
+    const auth = getAuth(initializeApp(firebaseConfig));
+    const button = document.getElementById("google");
+    button.onclick = () => signInWithPopup(auth, new GoogleAuthProvider()).catch((e) => {
+      status.textContent = "Sign-in didn't complete: " + e.code;
+    });
+
+    onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        status.textContent = "Sign in to continue.";
+        button.hidden = false;
+        return;
+      }
+      const form = document.getElementById("handoff");
+      form.action = ISSUER + "/authorize/complete";
+      form.elements.gatehouse_request.value = handle;
+      form.elements.id_token.value = await user.getIdToken();
+      status.textContent = "Continuing…";
+      form.submit();
+    });
+  </script>
+</body>
+</html>

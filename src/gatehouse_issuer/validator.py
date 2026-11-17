@@ -122,8 +122,13 @@ class TokenValidator:
         dev: bool = False,
         max_token_bytes: int = 16 * 1024,
         clock: Callable[[], float] = time.time,
+        introspect: Any = None,
     ) -> None:
+        """``introspect``: an :class:`~gatehouse_issuer.Introspector` for
+        strict mode, where the issuer also confirms each token is still live
+        (RFC 7662, decision B22). Off by default: validation stays offline."""
         self.issuer = _check_issuer(issuer, dev=dev)
+        self.introspect = introspect
         self.audiences = _check_audiences(audience)
         if not isinstance(leeway, int) or not 0 <= leeway <= _MAX_LEEWAY:
             raise ConfigurationError(f"leeway must be whole seconds between 0 and {_MAX_LEEWAY}")
@@ -145,7 +150,19 @@ class TokenValidator:
             raise InvalidToken("unknown kid") from None
         except KeyUnavailable:
             raise InvalidToken("issuer keys unavailable") from None
-        return self._check_claims(token, key)
+        verified = self._check_claims(token, key)
+        self._strict(token, verified)
+        return verified
+
+    def _strict(self, token: str, verified: VerifiedToken) -> None:
+        if self.introspect is None:
+            return
+        from .introspection import NotActive
+
+        try:
+            self.introspect.check(token, verified.token_id)
+        except NotActive as exc:
+            raise InvalidToken(exc.reason) from None
 
     async def averify(self, token: str) -> VerifiedToken:
         header = self._check_shape_and_header(token)
@@ -155,7 +172,12 @@ class TokenValidator:
             raise InvalidToken("unknown kid") from None
         except KeyUnavailable:
             raise InvalidToken("issuer keys unavailable") from None
-        return self._check_claims(token, key)
+        verified = self._check_claims(token, key)
+        if self.introspect is not None:
+            from .jwks import _to_thread
+
+            await _to_thread(self._strict, token, verified)
+        return verified
 
     # --- checks --------------------------------------------------------------------
 

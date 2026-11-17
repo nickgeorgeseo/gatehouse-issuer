@@ -1,10 +1,16 @@
 """Who's who: members, the clients and agents tokens are issued to, and the
 permission sets behind them.
 
-In phase 1 all of it comes from the YAML config (config as code, decision
-Q10), and changes when the file does. :class:`MembershipStore` and
+All of it comes from the YAML config (config as code, decision Q10), and
+changes when the file does. :class:`MembershipStore` and
 :class:`ClientRegistry` are the protocols a database-backed store
-implements in phase 2, alongside the admin API.
+implements, alongside the admin API (decision B19).
+
+Phase 2 adds what ``/authorize`` needs: redirect URIs, ``first_party`` and
+an optional ``ceiling`` on public clients, OAuth scopes mapped to
+permission ceilings (``scopes:``, decision B15), the policy for clients
+that sign in with a Client ID Metadata Document (``client_metadata:``,
+decisions B16 and B24), and the ``authorize:`` settings.
 
 Parsing is strict: an unknown key (a typo such as ``ceilng``), a reference
 to a group or set that doesn't exist, or a permission that doesn't parse
@@ -23,12 +29,17 @@ from ..permissions import MalformedPermission, PermissionSet
 
 __all__ = [
     "Agent",
+    "AuthorizeSettings",
     "ClientRegistry",
+    "ClientTokens",
     "ConfigError",
     "Directory",
     "Member",
     "MembershipStore",
+    "MetadataPolicy",
     "PublicClient",
+    "StoreDirectory",
+    "WritableMembershipStore",
     "ServiceClient",
     "parse_directory",
 ]
@@ -58,13 +69,37 @@ class Member:
 
 
 @dataclass(frozen=True)
+class ClientTokens:
+    """Per-client overrides of the refresh-token lifetimes (decision B17).
+    ``None`` means the issuer-wide ``tokens:`` setting."""
+
+    refresh_idle_seconds: int | None = None
+    session_max_seconds: int | None = None
+
+
+@dataclass(frozen=True)
 class PublicClient:
-    """A front end that exchanges a user's upstream ID token. It has no
-    secret, so it can only do what the user's own ID token allows."""
+    """A client with no secret: a front end that exchanges a user's upstream
+    ID token, or (with ``redirect_uris``) a client that signs users in at
+    ``/authorize`` with PKCE. It can only do what the user lets it."""
 
     id: str
     audiences: frozenset[str]
     scopes: frozenset[str]
+    redirect_uris: tuple[str, ...] = ()
+    first_party: bool = False
+    """Your own front end: at ``/authorize`` it gets what the phase 1
+    sign-in gives, with no consent screen and no ``act`` (decision B23)."""
+    name: str | None = None
+    """Shown on the consent screen."""
+    ceiling: PermissionSet | None = None
+    """For a client that isn't first-party: the most its tokens may hold,
+    on top of the scope ceilings."""
+    tokens: ClientTokens = ClientTokens()
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.id
 
 
 @dataclass(frozen=True)
@@ -78,6 +113,9 @@ class ServiceClient:
     groups: tuple[str, ...]
     org: str | None
     keys: KeySource = field(repr=False, compare=False)
+    introspects: frozenset[str] = frozenset()
+    """The audiences whose tokens it may introspect (RFC 7662): the
+    resources this client serves. Empty: it may introspect nothing."""
 
 
 @dataclass(frozen=True)
@@ -97,6 +135,47 @@ class Agent:
 Client = Union[PublicClient, ServiceClient]
 
 
+@dataclass(frozen=True)
+class MetadataPolicy:
+    """What a client that signs in with a Client ID Metadata Document may
+    have (decisions B16, B24). Such a client isn't known in advance, so it
+    reaches only the ``audiences`` listed here, asks only for ``scopes``
+    that have ceilings, and is never first-party. With no audiences, CIMD
+    is off."""
+
+    audiences: frozenset[str] = frozenset()
+    scopes: frozenset[str] = frozenset()
+    allow_hosts: tuple[str, ...] = ()
+    """Hosts whose documents are accepted: ``example.com`` exactly, or
+    ``*.example.com`` for its subdomains. Empty means any host."""
+    tokens: ClientTokens = ClientTokens(refresh_idle_seconds=86400)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.audiences)
+
+    def host_allowed(self, host: str) -> bool:
+        if not self.allow_hosts:
+            return True
+        host = host.lower()
+        for pattern in self.allow_hosts:
+            if pattern.startswith("*."):
+                if host.endswith(pattern[1:]) and len(host) > len(pattern) - 1:
+                    return True
+            elif host == pattern:
+                return True
+        return False
+
+
+@dataclass(frozen=True)
+class AuthorizeSettings:
+    default_scopes: tuple[str, ...] = ()
+    """Used when a client that isn't first-party asks for no scope. With
+    none, such a request fails with ``invalid_scope`` (RFC 6749 §3.3)."""
+    consent_days: int = 30
+    """How long a consent is remembered (decision B14). 0 asks every time."""
+
+
 @runtime_checkable
 class MembershipStore(Protocol):
     def member(self, member_id: str) -> Member | None: ...
@@ -104,6 +183,24 @@ class MembershipStore(Protocol):
     def member_by_upstream(self, upstream_subject: str) -> Member | None: ...
 
     def permissions_for(self, groups: Iterable[str]) -> PermissionSet: ...
+
+
+@runtime_checkable
+class WritableMembershipStore(Protocol):
+    """Members kept in a store instead of the YAML (``membership: store``),
+    for the admin API (decision B19)."""
+
+    def member(self, member_id: str) -> Member | None: ...
+
+    def member_by_upstream(self, upstream_subject: str) -> Member | None: ...
+
+    def members(self, *, org: str | None = None) -> list[Member]: ...
+
+    def count(self) -> int: ...
+
+    def put_member(self, member: Member, *, now: int) -> bool: ...
+
+    def delete_member(self, member_id: str) -> bool: ...
 
 
 @runtime_checkable
@@ -124,6 +221,14 @@ class Directory:
     permission_sets: Mapping[str, PermissionSet]
     members: Mapping[str, Member]
     _by_upstream: Mapping[str, Member] = field(repr=False)
+    scope_ceilings: Mapping[str, PermissionSet] = field(default_factory=lambda: MappingProxyType({}))
+    assignable: frozenset[str] = frozenset()
+    """Groups the admin API may put members in (B19). Others: YAML only."""
+    members_in_store: bool = False
+    """``membership: store``: the YAML holds no members (B19)."""
+    """OAuth scope → the most a token granted that scope may hold (B15)."""
+    client_metadata: MetadataPolicy = MetadataPolicy()
+    authorize: AuthorizeSettings = AuthorizeSettings()
 
     def member(self, member_id: str) -> Member | None:
         return self.members.get(member_id)
@@ -143,6 +248,11 @@ class Directory:
         unexpanded; patterns another one already covers are dropped."""
         sets = [self.permission_sets[s] for g in groups for s in self.groups.get(g, ())]
         return PermissionSet.merge(sets)
+
+    def scope_ceiling(self, scopes: Iterable[str]) -> PermissionSet:
+        """The union of the ceilings of these scopes. A scope with no
+        ceiling adds nothing, so no scope at all means no permissions."""
+        return PermissionSet.merge([self.scope_ceilings[s] for s in scopes if s in self.scope_ceilings])
 
 
 # --- parsing -------------------------------------------------------------------------
@@ -199,6 +309,50 @@ def _audience_list(value: Any, where: str, known: frozenset[str]) -> frozenset[s
     return frozenset(items)
 
 
+_HOST = re.compile(r"(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
+MAX_LIFETIME = 365 * 86400
+
+
+def _client_tokens(value: Any, where: str, default: ClientTokens | None = None) -> ClientTokens:
+    if value is None:
+        return default or ClientTokens()
+    section = _mapping(value, where)
+    _only(section, {"refresh_idle_seconds", "session_max_seconds"}, where)
+    found: dict[str, int] = {}
+    for key in ("refresh_idle_seconds", "session_max_seconds"):
+        if key in section:
+            v = section[key]
+            if type(v) is not int or not 60 <= v <= MAX_LIFETIME:
+                raise ConfigError(f"{where}.{key} must be a whole number of seconds between 60 and {MAX_LIFETIME}")
+            found[key] = v
+    idle, most = found.get("refresh_idle_seconds"), found.get("session_max_seconds")
+    if idle is not None and most is not None and idle > most:
+        raise ConfigError(f"{where}: refresh_idle_seconds can't be longer than session_max_seconds")
+    return ClientTokens(idle, most)
+
+
+def _redirect_uris(value: Any, where: str) -> tuple[str, ...]:
+    from .clients.redirects import check_redirect_uri
+
+    uris = _strings(value, where)
+    for uri in uris:
+        try:
+            check_redirect_uri(uri)
+        except ValueError as exc:
+            raise ConfigError(f"{where}: {exc}") from None
+    if len(set(uris)) != len(uris):
+        raise ConfigError(f"{where}: a redirect URI is listed twice")
+    return tuple(uris)
+
+
+def _display_name(value: Any, where: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or len(value) > 100 or not value.isprintable():
+        raise ConfigError(f"{where} must be a short printable name (at most 100 characters)")
+    return value
+
+
 def _keys(entry: dict[str, Any], where: str) -> KeySource:
     given = [k for k in ("jwk", "jwks", "jwks_url") if k in entry]
     if len(given) != 1:
@@ -234,7 +388,17 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         for name, patterns in _mapping(raw.get("permission_sets"), "permission_sets").items()
     }
     groups: dict[str, tuple[str, ...]] = {}
+    assignable: set[str] = set()
     for name, sets in _mapping(raw.get("groups"), "groups").items():
+        if isinstance(sets, dict):
+            # The long form: {sets: [...], assignable: true}.
+            _only(sets, {"sets", "assignable"}, f"groups.{name}")
+            flag = sets.get("assignable", False)
+            if not isinstance(flag, bool):
+                raise ConfigError(f"groups.{name}.assignable must be true or false")
+            if flag:
+                assignable.add(name)
+            sets = sets.get("sets")
         names = _strings(sets, f"groups.{name}")
         for s in names:
             if s not in permission_sets:
@@ -248,6 +412,12 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
                 raise ConfigError(f"{where}: no group named {g!r}")
         return tuple(names)
 
+    scope_ceilings: dict[str, PermissionSet] = {}
+    for name, patterns in _mapping(raw.get("scopes"), "scopes").items():
+        if not isinstance(name, str) or not _SCOPE.fullmatch(name):
+            raise ConfigError(f"scopes: {name!r} is not a valid OAuth scope")
+        scope_ceilings[name] = _patterns(patterns, f"scopes.{name}")
+
     clients: dict[str, Client] = {}
     for client_id, entry in _mapping(raw.get("clients"), "clients").items():
         where = f"clients.{client_id}"
@@ -255,24 +425,25 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         entry = _mapping(entry, where)
         kind = entry.get("type")
         if kind == "public":
-            _only(entry, {"type", "audiences", "scopes"}, where)
-            clients[client_id] = PublicClient(
-                client_id, _audience_list(entry.get("audiences"), f"{where}.audiences", audiences),
-                _scopes(entry.get("scopes"), f"{where}.scopes"),
-            )
+            _only(entry, {"type", "audiences", "scopes", "redirect_uris", "first_party", "name", "ceiling", "tokens"},
+                  where)
+            clients[client_id] = _public_client(client_id, entry, where, audiences, scope_ceilings)
         elif kind == "service":
-            _only(entry, {"type", "audiences", "scopes", "groups", "org", "jwk", "jwks", "jwks_url"}, where)
+            _only(entry, {"type", "audiences", "scopes", "groups", "org", "jwk", "jwks", "jwks_url", "introspects"},
+                  where)
             org = entry.get("org")
             if org is not None and (not isinstance(org, str) or not org):
                 raise ConfigError(f"{where}.org must be a non-empty string")
+            introspects = _audience_list(entry.get("introspects"), f"{where}.introspects", audiences)
             clients[client_id] = ServiceClient(
                 client_id, _audience_list(entry.get("audiences"), f"{where}.audiences", audiences),
                 _scopes(entry.get("scopes"), f"{where}.scopes"), group_list(entry.get("groups"), f"{where}.groups"),
-                org, _keys(entry, where),
+                org, _keys(entry, where), introspects,
             )
         else:
             raise ConfigError(f"{where}.type must be public or service")
-        if not clients[client_id].audiences:
+        made = clients[client_id]
+        if not made.audiences and not (isinstance(made, ServiceClient) and made.introspects):
             raise ConfigError(f"{where}.audiences: list the audiences this client may get tokens for")
 
     agents: dict[str, Agent] = {}
@@ -294,6 +465,25 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         agents[agent_id] = Agent(
             agent_id, audience, resources, _patterns(entry["ceiling"], f"{where}.ceiling"),
             _scopes(entry.get("scopes"), f"{where}.scopes"), _keys(entry, where),
+        )
+
+    client_metadata = _metadata_policy(raw.get("client_metadata"), audiences, scope_ceilings)
+
+    settings = _mapping(raw.get("authorize"), "authorize")
+    _only(settings, {"default_scopes", "consent_days"}, "authorize")
+    default_scopes = tuple(dict.fromkeys(_strings(settings.get("default_scopes"), "authorize.default_scopes")))
+    _scopes(list(default_scopes), "authorize.default_scopes")
+    consent_days = settings.get("consent_days", 30)
+    if type(consent_days) is not int or not 0 <= consent_days <= 365:
+        raise ConfigError("authorize.consent_days must be a whole number of days between 0 and 365")
+
+    membership = raw.get("membership", "yaml")
+    if membership not in ("yaml", "store"):
+        raise ConfigError("membership must be yaml (members: in this file) or store (the admin API's store)")
+    if membership == "store" and raw.get("members"):
+        raise ConfigError(
+            "membership: store keeps members in the store, so members: must be empty here; "
+            "seed the store with gatehouse-issuer members import"
         )
 
     members: dict[str, Member] = {}
@@ -330,4 +520,94 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         permission_sets=MappingProxyType(permission_sets),
         members=MappingProxyType(members),
         _by_upstream=MappingProxyType(by_upstream),
+        scope_ceilings=MappingProxyType(scope_ceilings),
+        assignable=frozenset(assignable),
+        members_in_store=membership == "store",
+        client_metadata=client_metadata,
+        authorize=AuthorizeSettings(default_scopes, consent_days),
     )
+
+
+class StoreDirectory:
+    """A directory whose members come from a store, and everything else from
+    the YAML snapshot. Unknown groups on a stored member grant nothing."""
+
+    def __init__(self, base: Directory, store: WritableMembershipStore) -> None:
+        self._base = base
+        self.store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+    def member(self, member_id: str) -> Member | None:
+        return self.store.member(member_id)
+
+    def member_by_upstream(self, upstream_subject: str) -> Member | None:
+        return self.store.member_by_upstream(upstream_subject)
+
+    @property
+    def members(self) -> Mapping[str, Member]:
+        return MappingProxyType({m.id: m for m in self.store.members()})
+
+
+def _public_client(
+    client_id: str, entry: dict[str, Any], where: str, audiences: frozenset[str],
+    scope_ceilings: Mapping[str, PermissionSet],
+) -> PublicClient:
+    redirect_uris = _redirect_uris(entry.get("redirect_uris"), f"{where}.redirect_uris")
+    first_party = entry.get("first_party", False)
+    if not isinstance(first_party, bool):
+        raise ConfigError(f"{where}.first_party must be true or false")
+    scopes = _scopes(entry.get("scopes"), f"{where}.scopes")
+    for key in ("first_party", "ceiling", "name", "tokens"):
+        if key in entry and not redirect_uris:
+            raise ConfigError(f"{where}.{key} applies only at /authorize; give the client redirect_uris")
+    ceiling = None
+    if "ceiling" in entry:
+        if first_party:
+            raise ConfigError(f"{where}.ceiling: a first-party client has no ceiling (decision B23)")
+        ceiling = _patterns(entry["ceiling"], f"{where}.ceiling")
+    if redirect_uris and not first_party:
+        for s in sorted(scopes):
+            if s not in scope_ceilings:
+                raise ConfigError(
+                    f"{where}.scopes: {s!r} has no ceiling under scopes:, so a client that isn't first-party "
+                    "would get nothing for it"
+                )
+    return PublicClient(
+        client_id, _audience_list(entry.get("audiences"), f"{where}.audiences", audiences), scopes,
+        redirect_uris=redirect_uris, first_party=first_party,
+        name=_display_name(entry.get("name"), f"{where}.name"), ceiling=ceiling,
+        tokens=_client_tokens(entry.get("tokens"), f"{where}.tokens"),
+    )
+
+
+def _metadata_policy(
+    value: Any, audiences: frozenset[str], scope_ceilings: Mapping[str, PermissionSet]
+) -> MetadataPolicy:
+    where = "client_metadata"
+    section = _mapping(value, where)
+    _only(section, {"audiences", "scopes", "allow_hosts", "tokens"}, where)
+    reach = _audience_list(section.get("audiences"), f"{where}.audiences", audiences)
+    if "scopes" in section:
+        scopes = _scopes(section["scopes"], f"{where}.scopes")
+        for s in sorted(scopes):
+            if s not in scope_ceilings:
+                raise ConfigError(f"{where}.scopes: {s!r} has no ceiling under scopes:")
+    else:
+        scopes = frozenset(scope_ceilings)
+    if reach and not scopes:
+        raise ConfigError(
+            f"{where}: a client with a metadata document gets permissions only through scope ceilings; "
+            "define scopes: first"
+        )
+    hosts = []
+    for host in _strings(section.get("allow_hosts"), f"{where}.allow_hosts"):
+        if not _HOST.fullmatch(host):
+            raise ConfigError(f"{where}.allow_hosts: {host!r} must be a lower-case host name, or *.domain")
+        hosts.append(host)
+    tokens = _client_tokens(section.get("tokens"), f"{where}.tokens", MetadataPolicy.tokens)
+    if tokens.refresh_idle_seconds is None:
+        # Keep the 24-hour default (B17) unless the session maximum is shorter.
+        tokens = ClientTokens(min(86400, tokens.session_max_seconds or 86400), tokens.session_max_seconds)
+    return MetadataPolicy(reach, scopes, tuple(hosts), tokens)

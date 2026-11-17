@@ -50,10 +50,19 @@ def test_keys_lifecycle(capsys, config_path):
     code, out, _ = run(capsys, "keys", "rotate", "--now", "--config", str(config_path))
     assert "emergency rotation" in out
     kid = out.split()[1].rstrip(";")
-    code, out, _ = run(capsys, "keys", "revoke", kid, "--config", str(config_path))
+    code, out, _ = run(capsys, "keys", "revoke", f"--kid={kid}", "--config", str(config_path))
     assert code == 0 and "never signs again" in out
     code, out, _ = run(capsys, "keys", "prune", "--config", str(config_path))
     assert code == 0
+
+
+def test_a_kid_that_starts_with_a_dash_can_be_revoked(capsys, config_path):
+    """One kid in 64 starts with "-"; the runbook's --kid=KID form must take it."""
+    assert run(capsys, "keys", "init", "--config", str(config_path))[0] == 0
+    code, _, err = run(capsys, "keys", "revoke", "--kid=-NotAKidYet", "--config", str(config_path))
+    assert code == 1 and "-NotAKidYet" in err, "parsed as a kid, then refused as unknown, not as an option"
+    code, _, err = run(capsys, "keys", "revoke", "--config", str(config_path))
+    assert code == 2 and "--kid=KID" in err
 
 
 def test_keys_need_a_key_file(capsys, config_path):

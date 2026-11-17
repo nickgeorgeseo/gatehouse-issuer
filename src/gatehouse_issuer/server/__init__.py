@@ -39,14 +39,21 @@ __all__ = [
     "create_app",
     "key_ring",
     "load_config",
+    "store_for",
     "parse_config",
     "upstream_for",
 ]
 
 
-def key_ring(config: IssuerConfig, *, create: bool = False) -> KeyRing:
-    """The config's key ring. In dev mode a missing key file is generated;
-    otherwise it must exist (``gatehouse-issuer keys init``)."""
+def key_ring(config: IssuerConfig, *, create: bool = False, store: Any = None) -> KeyRing:
+    """The config's key ring. With ``keys.gcp_kms`` the keys are Cloud KMS
+    key versions, their timestamps in ``store`` (B20). Otherwise a key file:
+    generated in dev mode, else it must exist (``gatehouse-issuer keys init``)."""
+    if config.kms_key is not None:
+        from ..keys.gcpkms import GcpKmsKeyBackend
+
+        backend = GcpKmsKeyBackend.connect(config.kms_key, records=store if store is not None else store_for(config))
+        return KeyRing(backend, retain_seconds=config.retain_seconds, publish_lead_seconds=config.jwks_cache_seconds)
     path = config.keys_file
     if not path.exists():
         if not (config.dev or create):
@@ -55,6 +62,15 @@ def key_ring(config: IssuerConfig, *, create: bool = False) -> KeyRing:
     else:
         backend = LocalFileKeyBackend(path)
     return KeyRing(backend, retain_seconds=config.retain_seconds, publish_lead_seconds=config.jwks_cache_seconds)
+
+
+def store_for(config: IssuerConfig) -> Any:
+    """The store the config names: SQLite by default, or Postgres (B20)."""
+    if config.postgres_dsn is not None:
+        from .postgres import PostgresStore
+
+        return PostgresStore(config.postgres_dsn, schema=config.store_schema)
+    return SqliteSessionStore(config.sqlite_path)
 
 
 def upstream_for(config: IssuerConfig) -> Upstream:
@@ -85,10 +101,11 @@ def build_issuer(
         sys.stderr.write(
             "gatehouse-issuer: DEV MODE. Tokens are marked dev and refused by validators that aren't in dev mode.\n"
         )
+    store = store_for(config)
     return Issuer(
         config,
-        keys=key_ring(config),
-        sessions=SqliteSessionStore(config.sqlite_path),
+        keys=key_ring(config, store=store),
+        sessions=store,
         upstream=upstream or upstream_for(config),
         audit=audit or JsonlSink(config.audit_jsonl),
         hooks=list(config.admission) + list(hooks or []),
