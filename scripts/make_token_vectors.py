@@ -250,6 +250,13 @@ def build() -> None:
     accept("accept-scope-token-characters", token(c=claims(scope="a!#$%&'()*+,-./:;<=>?@[]^_`{|}~ b")),
            "Every character RFC 6749 allows in a scope token.", scopes=["a!#$%&'()*+,-./:;<=>?@[]^_`{|}~", "b"])
     accept("accept-nesting-16", token(header(note=nested(15))), "Nesting 16 deep, counting the header itself.")
+    accept("accept-null-optional-claims", token(c=claims(scope=None, org=None, act=None)),
+           "An optional claim that is null counts as absent: scope, org and act.", scopes=[], org=None, act=None,
+           agent=None)
+    accept("accept-details-null-members",
+           token(c=claims(authorization_details=[{"type": "order", "identifier": None, "actions": None}])),
+           "In authorization_details, a member that is null counts as absent.",
+           authorization_details=[{"type": "order"}])
     accept("accept-escaped-names", token(raw_header=encode(b'{"\\u0061lg":"ES256","typ":"at+jwt","kid":"'
                                                            + KIDS["main"].encode() + b'"}')),
            "Member names are compared after escapes are decoded.")

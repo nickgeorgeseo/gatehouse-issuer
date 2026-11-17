@@ -170,7 +170,7 @@ class RevocationList:
         now = self._clock()
         try:
             text = self._fetch(self.url, self._timeout, self._max_bytes).decode("ascii")
-            fresh = parse_revocation_list(text.strip(), issuer=self.issuer, keys=self.keys, now=int(now),
+            fresh = parse_revocation_list(text.strip(" \t\r\n"), issuer=self.issuer, keys=self.keys, now=int(now),
                                           leeway=self._leeway)
         except (OSError, ValueError, urllib.error.URLError):
             return

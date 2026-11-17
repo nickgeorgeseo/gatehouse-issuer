@@ -128,6 +128,43 @@ jobs:
       - run: pip list | grep -iE "^(psycopg|psycopg-binary|psycopg-pool|google-auth) "
       - run: pytest -q
 
+  js:
+    # The JavaScript validator in js/ (docs/design.md, B26 to B29, B46, B47):
+    # both vector files, its unit tests, the MCP adapter against the SDK's real
+    # requireBearerAuth, the type check, and what npm would ship.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22", "24", "26"]
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      # No install scripts run: the lockfile's packages need none.
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --version && npx tsc --version
+      - run: npm run lint
+      - run: npm test
+      - name: What npm would ship
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          node -e '
+            const [pack] = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            const files = pack.files.map((f) => f.path).sort();
+            console.log(files.join("\n"));
+            const stray = files.filter((f) => !/^(dist\/[a-z]+\.(js|d\.ts)|package\.json|README\.md|LICENSE)$/.test(f));
+            const needed = ["dist/index.js", "dist/index.d.ts", "dist/mcp.js", "README.md", "LICENSE"].filter((f) => !files.includes(f));
+            if (stray.length || needed.length) { console.error("stray:", stray, "missing:", needed); process.exit(1); }
+          ' "$RUNNER_TEMP/pack.json"
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 5
