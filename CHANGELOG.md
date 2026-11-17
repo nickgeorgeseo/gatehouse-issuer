@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased: maintenance before 0.1.0
+
+A pass for modularity and simplicity, to decisions B50 to B53. Behaviour is
+unchanged except where it says so.
+
+- **Dev mode keeps its own state** (B50): with `--dev`, the default key file
+  and SQLite store live in `<data_dir>/dev/`. Before, a production run in
+  the same folder signed with the key dev mode generated, and refreshed
+  sessions the fake identity provider had started into tokens with no `dev`
+  mark.
+- **The store** (B51, B52) is `gatehouse_issuer.server.store`: its
+  protocols in one place, the SQL both databases run in `SqlStore`, and
+  `SqliteStore` (formerly `SqliteSessionStore` in `server/sessions.py`).
+  `PostgresStore` runs the same SQL. `build_issuer(store=...)` takes your
+  own, and the protocols an embedder implements (`SessionStore`,
+  `AuthorizationStore`, `Upstream`, `AuditSink`, `Hook`) are exported from
+  `gatehouse_issuer.server`.
+- Removed (B53): `PermissionSet.parse` (use `from_claim`),
+  `hash_refresh_token` (use `hash_secret`), `TokenRequest.client_ip`, and in
+  the JavaScript package the `Permissions` interface and the `Malformed`
+  export. A `RevocationList` given no keys now shares its validator's.
+- The CLI has `--version`, help for every command and option, says where it
+  looked for a missing config, reports the signing key in `check`, and warns
+  when `--port` isn't the port in `issuer:`.
+- `from gatehouse_issuer.gatehouse import ...` without the extra says to
+  install `gatehouse-issuer[gatehouse]`.
+- Fixed: a SQLite write that couldn't begin (the database locked by another
+  process past the timeout) left the store's lock held, so every later call
+  hung. `CookieBearer`'s 403 body was not valid JSON when the refused
+  request's `Sec-Fetch-Site` held a quote. The "restart to apply" warning
+  missed changes to `keys.gcp_kms`, `keys.jwks_cache_seconds`,
+  `store.postgres` and `store.schema`. `upstream.oidc` accepted
+  `http://localhost.example.com` at load and failed at the first sign-in; it
+  is now checked as every fetch is. `/healthz` no longer pings the store on
+  the event loop. `visible_scope` raised a private exception for a token with
+  no `perms`; it raises `PermissionError`, as for no grant. A store without
+  the revocation tables is refused at start-up with `revocations` on,
+  instead of failing at the first poll.
+- For contributors: `CONTRIBUTING.md`, ruff's rules in `pyproject.toml`,
+  tests filed under the module they cover, and the HTTP plumbing the
+  validators share in one module (`_http.py`, `http.ts`).
+
 ## Unreleased: phase 3
 
 Phase 3 of [`docs/design.md`](docs/design.md), built to decisions B26 to B49.

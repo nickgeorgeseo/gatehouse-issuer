@@ -74,7 +74,7 @@ def test_error_messages_quote_and_cut_hostile_values():
 
 
 def test_request_errors_are_not_denials():
-    perms = PermissionSet.parse(["*"])
+    perms = PermissionSet.from_claim(["*"])
     with pytest.raises(MalformedRequest):
         perms.allows_action("Order", "own", "read")
     with pytest.raises(MalformedRequest):
@@ -89,7 +89,7 @@ def test_constructor_refuses_strings():
 
 
 def test_scopes_for_and_fields_allowed():
-    perms = PermissionSet.parse(["order.any.read", "-order.own.read.cost", "-order.org.cancel", "order.any.cancel"])
+    perms = PermissionSet.from_claim(["order.any.read", "-order.own.read.cost", "-order.org.cancel", "order.any.cancel"])
     assert perms.scopes_for("order", "read") == ("own", "org", "any")
     assert perms.scopes_for("order", "cancel") == ("any",)
     assert perms.fields_allowed("order", "own", "read", ["id", "cost", "status"]) == ["id", "status"]
@@ -97,7 +97,7 @@ def test_scopes_for_and_fields_allowed():
 
 
 def test_decision_names_the_patterns():
-    perms = PermissionSet.parse(["order.any.cancel", "-order.own.cancel"])
+    perms = PermissionSet.from_claim(["order.any.cancel", "-order.own.cancel"])
     decision = perms.decide_action("order", "own", "cancel")
     assert not decision.allowed
     assert str(decision.grant) == "order.any.cancel"
@@ -105,12 +105,12 @@ def test_decision_names_the_patterns():
 
 
 def test_to_claim_is_sorted_and_unique():
-    perms = PermissionSet.parse(["order.own.read.*", "order.own.read", "-x.*", "a.any.b"])
+    perms = PermissionSet.from_claim(["order.own.read.*", "order.own.read", "-x.*", "a.any.b"])
     assert perms.to_claim() == ["-x.*.*", "a.any.b", "order.own.read"]
 
 
 def test_simplified_drops_covered_patterns():
-    perms = PermissionSet.parse([
+    perms = PermissionSet.from_claim([
         "order.own.read", "order.any.read", "order.any.read.status", "invoice.own.read",
         "-invoice.*", "-invoice.own.read.cost",
     ])
@@ -118,12 +118,12 @@ def test_simplified_drops_covered_patterns():
 
 
 def test_simplified_keeps_denials_that_overlap_a_grant():
-    perms = PermissionSet.parse(["order.own.read", "-order.own.read.cost", "-invoice.*"])
+    perms = PermissionSet.from_claim(["order.own.read", "-order.own.read.cost", "-invoice.*"])
     assert perms.simplified().to_claim() == ["-order.own.read.cost", "order.own.read"]
 
 
 def test_simplified_keeps_one_of_two_equivalent_patterns():
-    assert len(PermissionSet.parse(["order.*.read", "order.any.read"]).simplified()) == 1
+    assert len(PermissionSet.from_claim(["order.*.read", "order.any.read"]).simplified()) == 1
 
 
 def test_simplify_merge_and_intersect_keep_their_meaning():
@@ -134,13 +134,13 @@ def test_simplify_merge_and_intersect_keep_their_meaning():
         assert decisions(a.simplified()) == decisions(a)
         union = PermissionSet(list(a) + list(b))
         assert decisions(PermissionSet.merge([a, b])) == decisions(union)
-        both = [x and y for x, y in zip(decisions(a), decisions(b))]
+        both = [x and y for x, y in zip(decisions(a), decisions(b), strict=True)]
         assert decisions(a.intersect(b)) == both
 
 
 def test_intersection_with_a_ceiling():
-    user = PermissionSet.parse(["order.any.*", "-order.any.read.cost", "invoice.own.read"])
-    ceiling = PermissionSet.parse(["order.own.read.*", "order.own.cancel"])
+    user = PermissionSet.from_claim(["order.any.*", "-order.any.read.cost", "invoice.own.read"])
+    ceiling = PermissionSet.from_claim(["order.own.read.*", "order.own.cancel"])
     agent = user.intersect(ceiling)
     assert agent.to_claim() == ["-order.any.read.cost", "order.own.cancel", "order.own.read"]
     assert agent.allows("order.own.cancel")

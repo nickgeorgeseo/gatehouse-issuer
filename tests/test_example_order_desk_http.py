@@ -1,4 +1,4 @@
-"""Step 6: the end-to-end example, over real HTTP: the issuer and
+"""The order_desk_http example, over real HTTP: the issuer and
 mcp-gatehouse's demo order desk on streamable HTTP, an agent backend
 exchanging alice's token and calling the tools."""
 

@@ -32,7 +32,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[server,gatehouse,dev]"
       - run: pip list | grep -iE "^(pyjwt|mcp|mcp-gatehouse|starlette|uvicorn|pyyaml|anyio) "
-      # Includes tests/test_e2e.py: the issuer and mcp-gatehouse's demo
+      # Includes tests/test_example_order_desk_http.py: the issuer and mcp-gatehouse's demo
       # order desk over real HTTP, on free ports on 127.0.0.1.
       - run: pytest -q
 
@@ -176,9 +176,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
-      # The same pinned ruff and rules as `uvx ruff@0.9.6 check ...` locally.
+      # The rules are in pyproject.toml's [tool.ruff], and the version in its dev extra.
       - run: pip install "ruff==0.9.6"
-      - run: ruff check --select F,E9,B --ignore B004 --line-length 140 src tests examples scripts
+      - run: ruff check src tests examples scripts
 
   build:
     runs-on: ubuntu-latest

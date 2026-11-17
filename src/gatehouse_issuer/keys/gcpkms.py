@@ -37,9 +37,8 @@ from typing import Any, Callable, Mapping, Protocol
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from . import ALGORITHM, KeyRecord, jwk_thumbprint, public_jwk
+from . import ALGORITHM, KeyRecord, jwk_thumbprint, public_jwk, raw_signature
 
 __all__ = ["KMS_KEY_NAME", "GcpKmsKeyBackend", "KmsError", "KeyRecordStore", "crc32c"]
 
@@ -77,10 +76,6 @@ def crc32c(data: bytes) -> int:
     for byte in data:
         crc = _TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
     return crc ^ 0xFFFFFFFF
-
-
-def _b64(data: bytes) -> str:
-    return base64.b64encode(data).decode("ascii")
 
 
 class GcpKmsKeyBackend:
@@ -205,7 +200,7 @@ class GcpKmsKeyBackend:
         version = row["version"]
         digest = hashlib.sha256(data).digest()
         answer = self._call("POST", version + ":asymmetricSign",
-                            {"digest": {"sha256": _b64(digest)}, "digestCrc32c": str(crc32c(digest))})
+                            {"digest": {"sha256": base64.b64encode(digest).decode("ascii")}, "digestCrc32c": str(crc32c(digest))})
         if answer.get("name") != version:
             raise KmsError("Cloud KMS signed with a different key version than asked")
         if answer.get("verifiedDigestCrc32c") is not True:
@@ -220,8 +215,7 @@ class GcpKmsKeyBackend:
             self._public_key(version).verify(der, data, ec.ECDSA(hashes.SHA256()))
         except InvalidSignature:
             raise KmsError("the signature from Cloud KMS doesn't verify") from None
-        r, s = decode_dss_signature(der)
-        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+        return raw_signature(der)
 
     def create(self, *, now: int, activate_at: int) -> KeyRecord:
         made = self._call("POST", self.key_name + "/cryptoKeyVersions", {})

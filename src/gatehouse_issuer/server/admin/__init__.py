@@ -42,7 +42,8 @@ from starlette.routing import Route
 
 from ...permissions import PermissionSet
 from ...validator import InvalidToken, VerifiedToken
-from ..membership import ID, Member, ServiceClient
+from ..membership import Member, ServiceClient
+from ..values import ID
 
 if TYPE_CHECKING:
     from ..issuer import Issuer
@@ -58,7 +59,7 @@ def admin_audience(issuer_url: str) -> str:
     return issuer_url.rstrip("/") + ADMIN_PATH
 
 
-class _Refused(Exception):
+class Refused(Exception):
     def __init__(self, status: int, error: str, description: str) -> None:
         super().__init__(description)
         self.status, self.error, self.description = status, error, description
@@ -73,7 +74,7 @@ def _member_json(m: Member) -> dict[str, Any]:
             "metadata": dict(m.metadata)}
 
 
-class _Caller:
+class Caller:
     def __init__(self, token: VerifiedToken) -> None:
         self.token = token
         self.sub = token.subject
@@ -89,7 +90,7 @@ class _Caller:
         return "any"
 
     def require(self, resource: str, action: str, member: Member | None, member_id: str) -> None:
-        self._need(resource, self.scope_for(member, member_id), action)
+        self.need(resource, self.scope_for(member, member_id), action)
 
     def require_destination(self, member: Member) -> None:
         """Where a record lands (a new member, or one moving org) is judged by
@@ -97,79 +98,79 @@ class _Caller:
         which covers ``own``, would let an admin move themselves into another
         org and manage that one."""
         scope = "org" if member.org is not None and self.org is not None and member.org == self.org else "any"
-        self._need("member", scope, "manage")
+        self.need("member", scope, "manage")
 
-    def _need(self, resource: str, scope: str, action: str) -> None:
+    def need(self, resource: str, scope: str, action: str) -> None:
         if not self.perms.allows_action(resource, scope, action):
-            raise _Refused(403, "insufficient_scope", f"needs {resource}.{scope}.{action}")
+            raise Refused(403, "insufficient_scope", f"needs {resource}.{scope}.{action}")
 
 
 class AdminService:
     """What the admin API does, apart from HTTP: the JSON routes and the
     admin UI (B41) both call it, so they make the same checks. Every method
-    raises :class:`_Refused` with the HTTP status the API answers."""
+    raises :class:`Refused` with the HTTP status the API answers."""
 
     def __init__(self, issuer: Issuer) -> None:
         self.issuer = issuer
         self.audience = admin_audience(issuer.config.issuer)
 
-    async def authenticate(self, token: str) -> _Caller:
+    async def authenticate(self, token: str) -> Caller:
         issuer = self.issuer
         try:
             verified = await issuer.own_validator(self.audience).averify(token)
         except InvalidToken as exc:
-            raise _Refused(401, "invalid_token", exc.reason) from None
+            raise Refused(401, "invalid_token", exc.reason) from None
         if verified.act is not None:
-            raise _Refused(403, "insufficient_scope", "an agent or a third-party client can't use the admin API")
+            raise Refused(403, "insufficient_scope", "an agent or a third-party client can't use the admin API")
         session = await issuer.db(issuer.sessions.session, verified.claims["sid"])
         directory = issuer.directory
         if session is not None:
             if not session.live(issuer.now()) or directory.member(verified.subject) is None:
-                raise _Refused(401, "invalid_token", "the session behind this token has ended")
+                raise Refused(401, "invalid_token", "the session behind this token has ended")
         elif not isinstance(directory.client(verified.subject), ServiceClient):
-            raise _Refused(401, "invalid_token", "the session behind this token has ended")
-        return _Caller(verified)
+            raise Refused(401, "invalid_token", "the session behind this token has ended")
+        return Caller(verified)
 
     def writable(self) -> Any:
         if self.issuer.members is None:
-            raise _Refused(409, "invalid_request",
+            raise Refused(409, "invalid_request",
                            "members live in the YAML (config as code); set membership: store to manage them here")
         return self.issuer.members
 
     # --- members -----------------------------------------------------------------------
 
-    def list_members(self, caller: _Caller) -> list[Member]:
+    def list_members(self, caller: Caller) -> list[Member]:
         everyone = list(self.issuer.directory.members.values())
         visible = [m for m in everyone if caller.perms.allows_action("member", caller.scope_for(m, m.id), "read")]
         return sorted(visible, key=lambda m: m.id)
 
-    def get_member(self, caller: _Caller, member_id: str) -> Member:
+    def get_member(self, caller: Caller, member_id: str) -> Member:
         member = self.issuer.directory.member(member_id)
         caller.require("member", "read", member, member_id)
         if member is None:
-            raise _Refused(404, "not_found", "no such member")
+            raise Refused(404, "not_found", "no such member")
         return member
 
-    async def put_member(self, caller: _Caller, member_id: str, body: Mapping[str, Any]) -> tuple[Member, bool]:
+    async def put_member(self, caller: Caller, member_id: str, body: Mapping[str, Any]) -> tuple[Member, bool]:
         issuer = self.issuer
         store = self.writable()
         if not ID.fullmatch(member_id):
-            raise _Refused(400, "invalid_request", "a member ID is letters, digits and . _ : @ -, up to 128")
+            raise Refused(400, "invalid_request", "a member ID is letters, digits and . _ : @ -, up to 128")
         extra = set(body) - {"sub_from_upstream", "groups", "org", "metadata"}
         if extra:
-            raise _Refused(400, "invalid_request", f"unknown field {sorted(extra)[0]!r}")
+            raise Refused(400, "invalid_request", f"unknown field {sorted(extra)[0]!r}")
         upstream = body.get("sub_from_upstream")
         if not isinstance(upstream, str) or not upstream or len(upstream) > 255:
-            raise _Refused(400, "invalid_request", "sub_from_upstream must be the member's subject at the upstream")
+            raise Refused(400, "invalid_request", "sub_from_upstream must be the member's subject at the upstream")
         groups = body.get("groups", [])
         if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups) or len(set(groups)) != len(groups):
-            raise _Refused(400, "invalid_request", "groups must be a list of group names, each once")
+            raise Refused(400, "invalid_request", "groups must be a list of group names, each once")
         org = body.get("org")
         if org is not None and (not isinstance(org, str) or not org or len(org) > 128):
-            raise _Refused(400, "invalid_request", "org must be a non-empty string")
+            raise Refused(400, "invalid_request", "org must be a non-empty string")
         metadata = body.get("metadata", {})
         if not isinstance(metadata, dict) or len(json.dumps(metadata)) > 4096:
-            raise _Refused(400, "invalid_request", "metadata must be a JSON object of at most 4 KB")
+            raise Refused(400, "invalid_request", "metadata must be a JSON object of at most 4 KB")
 
         directory = issuer.directory
         existing = directory.member(member_id)
@@ -182,32 +183,32 @@ class AdminService:
                 caller.require_destination(new)
         for group in groups:
             if group not in directory.groups:
-                raise _Refused(400, "invalid_request", f"no group named {group!r}")
+                raise Refused(400, "invalid_request", f"no group named {group!r}")
             had = existing is not None and group in existing.groups
             if group not in directory.assignable and not had:
-                raise _Refused(403, "insufficient_scope", f"group {group!r} isn't assignable here; it's set in the YAML")
+                raise Refused(403, "insufficient_scope", f"group {group!r} isn't assignable here; it's set in the YAML")
         if existing is not None:
             for group in set(existing.groups) - set(groups):
                 if group not in directory.assignable:
-                    raise _Refused(403, "insufficient_scope", f"group {group!r} isn't assignable here; it's set in the YAML")
+                    raise Refused(403, "insufficient_scope", f"group {group!r} isn't assignable here; it's set in the YAML")
         try:
             created = await issuer.db(store.put_member, new, now=issuer.now())
         except ValueError as exc:
-            raise _Refused(409, "conflict", str(exc)) from None
+            raise Refused(409, "conflict", str(exc)) from None
         issuer.record("member_saved", outcome="ok", by=caller.by, sub=member_id,
                       reason="created" if created else "replaced")
         return new, created
 
-    async def delete_member(self, caller: _Caller, member_id: str) -> int:
+    async def delete_member(self, caller: Caller, member_id: str) -> int:
         issuer = self.issuer
         store = self.writable()
         member = issuer.directory.member(member_id)
         caller.require("member", "manage", member, member_id)
         if member is None:
-            raise _Refused(404, "not_found", "no such member")
+            raise Refused(404, "not_found", "no such member")
         for group in member.groups:
             if group not in issuer.directory.assignable:
-                raise _Refused(403, "insufficient_scope", f"this member is in {group!r}, which only the YAML manages")
+                raise Refused(403, "insufficient_scope", f"this member is in {group!r}, which only the YAML manages")
         await issuer.db(store.delete_member, member_id)
         sids = await issuer.db(issuer.sessions.revoke_member, member_id, "member deleted by an administrator",
                                now=issuer.now())
@@ -216,27 +217,24 @@ class AdminService:
 
     # --- sessions ----------------------------------------------------------------------
 
-    def _target(self, member_id: str) -> Member | None:
-        return self.issuer.directory.member(member_id)
-
-    async def sessions(self, caller: _Caller, member_id: str) -> list[Any]:
-        caller.require("session", "read", self._target(member_id), member_id)
+    async def sessions(self, caller: Caller, member_id: str) -> list[Any]:
+        caller.require("session", "read", self.issuer.directory.member(member_id), member_id)
         return await self.issuer.db(self.issuer.sessions.sessions, member_id=member_id, now=self.issuer.now())
 
-    async def revoke_session(self, caller: _Caller, sid: str) -> str:
+    async def revoke_session(self, caller: Caller, sid: str) -> str:
         """Revoke one session; returns its member's ID."""
         issuer = self.issuer
         session = await issuer.db(issuer.sessions.session, sid)
         member_id = session.member_id if session is not None else ""
-        caller.require("session", "revoke", self._target(member_id) if session else None, member_id)
+        caller.require("session", "revoke", self.issuer.directory.member(member_id) if session else None, member_id)
         if session is None or not await issuer.end_session(sid, "revoked by an administrator", by=caller.by,
                                                            sub=member_id, client_id=session.client_id):
-            raise _Refused(404, "not_found", "no live session with that ID")
+            raise Refused(404, "not_found", "no live session with that ID")
         return member_id
 
-    async def revoke_member_sessions(self, caller: _Caller, member_id: str) -> int:
+    async def revoke_member_sessions(self, caller: Caller, member_id: str) -> int:
         issuer = self.issuer
-        caller.require("session", "revoke", self._target(member_id), member_id)
+        caller.require("session", "revoke", self.issuer.directory.member(member_id), member_id)
         sids = await issuer.db(issuer.sessions.revoke_member, member_id, "revoked by an administrator",
                                now=issuer.now())
         issuer.record("session_revoked", outcome="ok", reason="every session of a member, by an administrator",
@@ -245,13 +243,13 @@ class AdminService:
 
     # --- consents ----------------------------------------------------------------------
 
-    async def consents(self, caller: _Caller, member_id: str) -> list[Any]:
-        caller.require("consent", "read", self._target(member_id), member_id)
+    async def consents(self, caller: Caller, member_id: str) -> list[Any]:
+        caller.require("consent", "read", self.issuer.directory.member(member_id), member_id)
         return await self.issuer.db(self.issuer.authorizations.consents, member_id=member_id, now=self.issuer.now())
 
-    async def revoke_consents(self, caller: _Caller, member_id: str, client_id: str | None) -> int:
+    async def revoke_consents(self, caller: Caller, member_id: str, client_id: str | None) -> int:
         issuer = self.issuer
-        caller.require("consent", "revoke", self._target(member_id), member_id)
+        caller.require("consent", "revoke", self.issuer.directory.member(member_id), member_id)
         count = await issuer.db(issuer.authorizations.revoke_consents, member_id, client_id)
         issuer.record("consent_revoked", outcome="ok", by=caller.by, sub=member_id, client_id=client_id, count=count)
         return count
@@ -265,10 +263,10 @@ def admin_routes(issuer: Issuer) -> list[Route]:
             try:
                 header = request.headers.get("authorization", "")
                 if not header.startswith("Bearer "):
-                    raise _Refused(401, "invalid_token", "send an access token for the admin API as a Bearer header")
+                    raise Refused(401, "invalid_token", "send an access token for the admin API as a Bearer header")
                 caller = await service.authenticate(header[7:])
                 return await fn(request, caller)
-            except _Refused as exc:
+            except Refused as exc:
                 headers = dict(_HEADERS)
                 if exc.status == 401:
                     headers["WWW-Authenticate"] = f'Bearer error="{exc.error}"'
@@ -279,18 +277,18 @@ def admin_routes(issuer: Issuer) -> list[Route]:
 
     async def body_of(request: Request) -> dict[str, Any]:
         if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
-            raise _Refused(415, "invalid_request", "send application/json")
+            raise Refused(415, "invalid_request", "send application/json")
         raw = bytearray()
         async for chunk in request.stream():
             raw.extend(chunk)
             if len(raw) > MAX_BODY:
-                raise _Refused(413, "invalid_request", "body too large")
+                raise Refused(413, "invalid_request", "body too large")
         try:
             body = json.loads(raw)
         except ValueError:
-            raise _Refused(400, "invalid_request", "the body isn't JSON") from None
+            raise Refused(400, "invalid_request", "the body isn't JSON") from None
         if not isinstance(body, dict):
-            raise _Refused(400, "invalid_request", "the body must be a JSON object")
+            raise Refused(400, "invalid_request", "the body must be a JSON object")
         return body
 
     def session_json(s: Any) -> dict[str, Any]:
@@ -300,44 +298,44 @@ def admin_routes(issuer: Issuer) -> list[Route]:
     def member_query(request: Request) -> str:
         member_id = request.query_params.get("member")
         if not member_id:
-            raise _Refused(400, "invalid_request", "name the member: ?member=ID")
+            raise Refused(400, "invalid_request", "name the member: ?member=ID")
         return member_id
 
-    async def list_members(request: Request, caller: _Caller) -> Response:
+    async def list_members(request: Request, caller: Caller) -> Response:
         return _json({"members": [_member_json(m) for m in service.list_members(caller)]})
 
-    async def get_member(request: Request, caller: _Caller) -> Response:
+    async def get_member(request: Request, caller: Caller) -> Response:
         return _json(_member_json(service.get_member(caller, request.path_params["member_id"])))
 
-    async def put_member(request: Request, caller: _Caller) -> Response:
+    async def put_member(request: Request, caller: Caller) -> Response:
         service.writable()
         member_id = request.path_params["member_id"]
         if not ID.fullmatch(member_id):
-            raise _Refused(400, "invalid_request", "a member ID is letters, digits and . _ : @ -, up to 128")
+            raise Refused(400, "invalid_request", "a member ID is letters, digits and . _ : @ -, up to 128")
         member, created = await service.put_member(caller, member_id, await body_of(request))
         return _json(_member_json(member), 201 if created else 200)
 
-    async def delete_member(request: Request, caller: _Caller) -> Response:
+    async def delete_member(request: Request, caller: Caller) -> Response:
         await service.delete_member(caller, request.path_params["member_id"])
         return Response(status_code=204, headers=_HEADERS)
 
-    async def list_sessions(request: Request, caller: _Caller) -> Response:
+    async def list_sessions(request: Request, caller: Caller) -> Response:
         sessions = await service.sessions(caller, member_query(request))
         return _json({"sessions": [session_json(s) for s in sessions]})
 
-    async def revoke_session(request: Request, caller: _Caller) -> Response:
+    async def revoke_session(request: Request, caller: Caller) -> Response:
         await service.revoke_session(caller, request.path_params["sid"])
         return Response(status_code=204, headers=_HEADERS)
 
-    async def revoke_member_sessions(request: Request, caller: _Caller) -> Response:
+    async def revoke_member_sessions(request: Request, caller: Caller) -> Response:
         return _json({"revoked": await service.revoke_member_sessions(caller, request.path_params["member_id"])})
 
-    async def list_consents(request: Request, caller: _Caller) -> Response:
+    async def list_consents(request: Request, caller: Caller) -> Response:
         consents = await service.consents(caller, member_query(request))
         return _json({"consents": [{"client_id": c.client_id, "resource": c.resource, "scope": c.scope,
                                     "granted_at": c.granted_at, "expires_at": c.expires_at} for c in consents]})
 
-    async def revoke_consents(request: Request, caller: _Caller) -> Response:
+    async def revoke_consents(request: Request, caller: Caller) -> Response:
         count = await service.revoke_consents(caller, request.path_params["member_id"],
                                               request.query_params.get("client_id"))
         return _json({"revoked": count})

@@ -1,16 +1,16 @@
 """Who's who: members, the clients and agents tokens are issued to, and the
 permission sets behind them.
 
-All of it comes from the YAML config (config as code, decision Q10), and
-changes when the file does. :class:`MembershipStore` and
-:class:`ClientRegistry` are the protocols a database-backed store
-implements, alongside the admin API (decision B19).
+It comes from the YAML config (config as code, decision Q10) and changes
+when the file does. With ``membership: store``, members live in the store
+instead (:class:`WritableMembershipStore`, for the admin API, decision B19)
+while groups, permission sets, clients and agents stay in the YAML.
 
-Phase 2 adds what ``/authorize`` needs: redirect URIs, ``first_party`` and
-an optional ``ceiling`` on public clients, OAuth scopes mapped to
-permission ceilings (``scopes:``, decision B15), the policy for clients
-that sign in with a Client ID Metadata Document (``client_metadata:``,
-decisions B16 and B24), and the ``authorize:`` settings.
+For ``/authorize``: redirect URIs, ``first_party`` and an optional
+``ceiling`` on public clients, OAuth scopes mapped to permission ceilings
+(``scopes:``, decision B15), the policy for clients that sign in with a
+Client ID Metadata Document (``client_metadata:``, decisions B16 and B24),
+and the ``authorize:`` settings.
 
 Parsing is strict: an unknown key (a typo such as ``ceilng``), a reference
 to a group or set that doesn't exist, or a permission that doesn't parse
@@ -20,6 +20,7 @@ stops the load, so a mistake never quietly widens or narrows access.
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from functools import cached_property
 from types import MappingProxyType
@@ -28,6 +29,7 @@ from typing import Any, Iterable, Mapping, Protocol, Union, runtime_checkable
 from ..jwks import JWKSCache, KeySource, StaticKeys, check_fetch_url, parse_jwks
 from ..permissions import MalformedPermission, PermissionSet
 from ..permsets import document_version, encode_document
+from .values import ConfigError, identifier, mapping, only, strings
 
 __all__ = [
     "Agent",
@@ -51,14 +53,9 @@ ADMIN_UI_CLIENT = "gatehouse-issuer-admin"
 RESERVED_CLIENT_IDS = frozenset({ADMIN_UI_CLIENT})
 
 #: Client, agent and member IDs: they end up in tokens and audit lines.
-ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
 _SCOPE = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")  # RFC 6749 scope-token
 CLIENT_ASSERTION_ALGS = ("ES256", "RS256")
 _PRIVATE_JWK_MEMBERS = frozenset({"d", "p", "q", "dp", "dq", "qi", "k", "oth"})
-
-
-class ConfigError(ValueError):
-    """The config can't be used as written."""
 
 
 @dataclass(frozen=True)
@@ -94,8 +91,9 @@ class PublicClient:
     scopes: frozenset[str]
     redirect_uris: tuple[str, ...] = ()
     first_party: bool = False
-    """Your own front end: at ``/authorize`` it gets what the phase 1
-    sign-in gives, with no consent screen and no ``act`` (decision B23)."""
+    """Your own front end: at ``/authorize`` it gets what the sign-in
+    exchange gives (the member's full permissions), with no consent screen
+    and no ``act`` (decision B23)."""
     name: str | None = None
     """Shown on the consent screen."""
     ceiling: PermissionSet | None = None
@@ -160,6 +158,11 @@ class MetadataPolicy:
     def enabled(self) -> bool:
         return bool(self.audiences)
 
+    def accepts(self, client_id: str, audience: Any) -> bool:
+        """Whether a metadata-document client may still have a token for ``audience``."""
+        return self.enabled and self.host_allowed(urllib.parse.urlsplit(client_id).hostname or "") \
+            and audience in self.audiences
+
     def host_allowed(self, host: str) -> bool:
         if not self.allow_hosts:
             return True
@@ -201,8 +204,6 @@ class WritableMembershipStore(Protocol):
     def member_by_upstream(self, upstream_subject: str) -> Member | None: ...
 
     def members(self, *, org: str | None = None) -> list[Member]: ...
-
-    def count(self) -> int: ...
 
     def put_member(self, member: Member, *, now: int) -> bool: ...
 
@@ -279,36 +280,8 @@ class Directory:
 # --- parsing -------------------------------------------------------------------------
 
 
-def _mapping(value: Any, where: str) -> dict[str, Any]:
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise ConfigError(f"{where} must be a mapping")
-    return value
-
-
-def _only(value: dict[str, Any], allowed: Iterable[str], where: str) -> None:
-    extra = set(value) - set(allowed)
-    if extra:
-        raise ConfigError(f"{where}: unknown key {sorted(extra)[0]!r}")
-
-
-def _id(value: Any, where: str) -> str:
-    if not isinstance(value, str) or not ID.fullmatch(value):
-        raise ConfigError(f"{where}: {value!r} is not a valid ID (letters, digits and . _ : @ -, up to 128)")
-    return value
-
-
-def _strings(value: Any, where: str) -> list[str]:
-    if value is None:
-        return []
-    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-        raise ConfigError(f"{where} must be a list of strings")
-    return list(value)
-
-
 def _scopes(value: Any, where: str) -> frozenset[str]:
-    scopes = _strings(value, where)
+    scopes = strings(value, where)
     for s in scopes:
         if not _SCOPE.fullmatch(s):
             raise ConfigError(f"{where}: {s!r} is not a valid OAuth scope")
@@ -317,13 +290,13 @@ def _scopes(value: Any, where: str) -> frozenset[str]:
 
 def _patterns(value: Any, where: str) -> PermissionSet:
     try:
-        return PermissionSet.from_claim(_strings(value, where))
+        return PermissionSet.from_claim(strings(value, where))
     except MalformedPermission as exc:
         raise ConfigError(f"{where}: {exc}") from None
 
 
 def _audience_list(value: Any, where: str, known: frozenset[str]) -> frozenset[str]:
-    items = _strings(value, where)
+    items = strings(value, where)
     for item in items:
         if item not in known:
             raise ConfigError(f"{where}: {item!r} is not one of the issuer's audiences")
@@ -337,8 +310,8 @@ MAX_LIFETIME = 365 * 86400
 def _client_tokens(value: Any, where: str, default: ClientTokens | None = None) -> ClientTokens:
     if value is None:
         return default or ClientTokens()
-    section = _mapping(value, where)
-    _only(section, {"refresh_idle_seconds", "session_max_seconds"}, where)
+    section = mapping(value, where)
+    only(section, {"refresh_idle_seconds", "session_max_seconds"}, where)
     found: dict[str, int] = {}
     for key in ("refresh_idle_seconds", "session_max_seconds"):
         if key in section:
@@ -355,7 +328,7 @@ def _client_tokens(value: Any, where: str, default: ClientTokens | None = None) 
 def _redirect_uris(value: Any, where: str) -> tuple[str, ...]:
     from .clients.redirects import check_redirect_uri
 
-    uris = _strings(value, where)
+    uris = strings(value, where)
     for uri in uris:
         try:
             check_redirect_uri(uri)
@@ -408,7 +381,7 @@ def _audiences(value: Any) -> tuple[frozenset[str], frozenset[str]]:
     every, by_reference = [], []
     for i, entry in enumerate(value):
         if isinstance(entry, dict):
-            _only(entry, {"url", "perms_by_reference"}, f"audiences[{i}]")
+            only(entry, {"url", "perms_by_reference"}, f"audiences[{i}]")
             url, flag = entry.get("url"), entry.get("perms_by_reference", False)
             if not isinstance(flag, bool):
                 raise ConfigError(f"audiences[{i}].perms_by_reference must be true or false")
@@ -432,54 +405,54 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         raise ConfigError("audiences: the issuer can't be an audience of its own tokens")
 
     permission_sets = {
-        _id(name, "permission_sets"): _patterns(patterns, f"permission_sets.{name}")
-        for name, patterns in _mapping(raw.get("permission_sets"), "permission_sets").items()
+        identifier(name, "permission_sets"): _patterns(patterns, f"permission_sets.{name}")
+        for name, patterns in mapping(raw.get("permission_sets"), "permission_sets").items()
     }
     groups: dict[str, tuple[str, ...]] = {}
     assignable: set[str] = set()
-    for name, sets in _mapping(raw.get("groups"), "groups").items():
+    for name, sets in mapping(raw.get("groups"), "groups").items():
         if isinstance(sets, dict):
             # The long form: {sets: [...], assignable: true}.
-            _only(sets, {"sets", "assignable"}, f"groups.{name}")
+            only(sets, {"sets", "assignable"}, f"groups.{name}")
             flag = sets.get("assignable", False)
             if not isinstance(flag, bool):
                 raise ConfigError(f"groups.{name}.assignable must be true or false")
             if flag:
                 assignable.add(name)
             sets = sets.get("sets")
-        names = _strings(sets, f"groups.{name}")
+        names = strings(sets, f"groups.{name}")
         for s in names:
             if s not in permission_sets:
                 raise ConfigError(f"groups.{name}: no permission set named {s!r}")
-        groups[_id(name, "groups")] = tuple(names)
+        groups[identifier(name, "groups")] = tuple(names)
 
     def group_list(value: Any, where: str) -> tuple[str, ...]:
-        names = _strings(value, where)
+        names = strings(value, where)
         for g in names:
             if g not in groups:
                 raise ConfigError(f"{where}: no group named {g!r}")
         return tuple(names)
 
     scope_ceilings: dict[str, PermissionSet] = {}
-    for name, patterns in _mapping(raw.get("scopes"), "scopes").items():
+    for name, patterns in mapping(raw.get("scopes"), "scopes").items():
         if not isinstance(name, str) or not _SCOPE.fullmatch(name):
             raise ConfigError(f"scopes: {name!r} is not a valid OAuth scope")
         scope_ceilings[name] = _patterns(patterns, f"scopes.{name}")
 
     clients: dict[str, Client] = {}
-    for client_id, entry in _mapping(raw.get("clients"), "clients").items():
+    for client_id, entry in mapping(raw.get("clients"), "clients").items():
         where = f"clients.{client_id}"
-        _id(client_id, "clients")
+        identifier(client_id, "clients")
         if client_id in RESERVED_CLIENT_IDS:
             raise ConfigError(f"{where}: {client_id!r} is reserved for the issuer's own admin UI")
-        entry = _mapping(entry, where)
+        entry = mapping(entry, where)
         kind = entry.get("type")
         if kind == "public":
-            _only(entry, {"type", "audiences", "scopes", "redirect_uris", "first_party", "name", "ceiling", "tokens"},
+            only(entry, {"type", "audiences", "scopes", "redirect_uris", "first_party", "name", "ceiling", "tokens"},
                   where)
             clients[client_id] = _public_client(client_id, entry, where, audiences, scope_ceilings)
         elif kind == "service":
-            _only(entry, {"type", "audiences", "scopes", "groups", "org", "jwk", "jwks", "jwks_url", "introspects"},
+            only(entry, {"type", "audiences", "scopes", "groups", "org", "jwk", "jwks", "jwks_url", "introspects"},
                   where)
             org = entry.get("org")
             if org is not None and (not isinstance(org, str) or not org):
@@ -497,15 +470,15 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
             raise ConfigError(f"{where}.audiences: list the audiences this client may get tokens for")
 
     agents: dict[str, Agent] = {}
-    for agent_id, entry in _mapping(raw.get("agents"), "agents").items():
+    for agent_id, entry in mapping(raw.get("agents"), "agents").items():
         where = f"agents.{agent_id}"
-        _id(agent_id, "agents")
+        identifier(agent_id, "agents")
         if agent_id in clients:
             raise ConfigError(f"{where}: an agent and a client can't share the ID {agent_id!r}")
         if agent_id in RESERVED_CLIENT_IDS:
             raise ConfigError(f"{where}: {agent_id!r} is reserved for the issuer's own admin UI")
-        entry = _mapping(entry, where)
-        _only(entry, {"audience", "resources", "ceiling", "scopes", "jwk", "jwks", "jwks_url"}, where)
+        entry = mapping(entry, where)
+        only(entry, {"audience", "resources", "ceiling", "scopes", "jwk", "jwks", "jwks_url"}, where)
         audience = entry.get("audience")
         if audience not in audiences:
             raise ConfigError(f"{where}.audience must be one of the issuer's audiences: the agent backend's own URL")
@@ -521,9 +494,9 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
 
     client_metadata = _metadata_policy(raw.get("client_metadata"), audiences, scope_ceilings)
 
-    settings = _mapping(raw.get("authorize"), "authorize")
-    _only(settings, {"default_scopes", "consent_days"}, "authorize")
-    default_scopes = tuple(dict.fromkeys(_strings(settings.get("default_scopes"), "authorize.default_scopes")))
+    settings = mapping(raw.get("authorize"), "authorize")
+    only(settings, {"default_scopes", "consent_days"}, "authorize")
+    default_scopes = tuple(dict.fromkeys(strings(settings.get("default_scopes"), "authorize.default_scopes")))
     _scopes(list(default_scopes), "authorize.default_scopes")
     consent_days = settings.get("consent_days", 30)
     if type(consent_days) is not int or not 0 <= consent_days <= 365:
@@ -545,9 +518,9 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         raise ConfigError("members must be a list")
     for i, entry in enumerate(raw_members):
         where = f"members[{i}]"
-        entry = _mapping(entry, where)
-        _only(entry, {"id", "sub_from_upstream", "groups", "org", "metadata"}, where)
-        member_id = _id(entry.get("id"), f"{where}.id")
+        entry = mapping(entry, where)
+        only(entry, {"id", "sub_from_upstream", "groups", "org", "metadata"}, where)
+        member_id = identifier(entry.get("id"), f"{where}.id")
         upstream = entry.get("sub_from_upstream")
         if not isinstance(upstream, str) or not upstream:
             raise ConfigError(f"{where}.sub_from_upstream must be the member's subject at the upstream IdP")
@@ -560,7 +533,7 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
             raise ConfigError(f"{where}: upstream subject {upstream!r} is mapped twice")
         member = Member(
             member_id, upstream, group_list(entry.get("groups"), f"{where}.groups"), org,
-            MappingProxyType(dict(_mapping(entry.get("metadata"), f"{where}.metadata"))),
+            MappingProxyType(dict(mapping(entry.get("metadata"), f"{where}.metadata"))),
         )
         members[member_id] = by_upstream[upstream] = member
 
@@ -639,8 +612,8 @@ def _metadata_policy(
     value: Any, audiences: frozenset[str], scope_ceilings: Mapping[str, PermissionSet]
 ) -> MetadataPolicy:
     where = "client_metadata"
-    section = _mapping(value, where)
-    _only(section, {"audiences", "scopes", "allow_hosts", "tokens"}, where)
+    section = mapping(value, where)
+    only(section, {"audiences", "scopes", "allow_hosts", "tokens"}, where)
     reach = _audience_list(section.get("audiences"), f"{where}.audiences", audiences)
     if "scopes" in section:
         scopes = _scopes(section["scopes"], f"{where}.scopes")
@@ -655,7 +628,7 @@ def _metadata_policy(
             "define scopes: first"
         )
     hosts = []
-    for host in _strings(section.get("allow_hosts"), f"{where}.allow_hosts"):
+    for host in strings(section.get("allow_hosts"), f"{where}.allow_hosts"):
         if not _HOST.fullmatch(host):
             raise ConfigError(f"{where}.allow_hosts: {host!r} must be a lower-case host name, or *.domain")
         hosts.append(host)

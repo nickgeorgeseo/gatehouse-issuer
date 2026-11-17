@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from starlette.testclient import TestClient
 from gatehouse_issuer import TokenValidator
 from gatehouse_issuer.client import make_client_assertion
 from gatehouse_issuer.jwks import StaticKeys
-from gatehouse_issuer.keys import KeyRing, generate_es256, jwk_thumbprint, public_jwk, sign_jwt
+from gatehouse_issuer.keys import KeyRing, b64url, es256_sign, generate_es256, jwk_thumbprint, public_jwk, sign_jwt
 from gatehouse_issuer.keys.localfile import LocalFileKeyBackend
 from gatehouse_issuer.server import build_issuer, create_app, load_config
 from gatehouse_issuer.server.audit import CallableSink
@@ -121,7 +122,7 @@ class Harness:
             self.config, audit=CallableSink(self.audit.append), hooks=hooks,
             upstream=OidcUpstream(IDP, IDP_CLIENT, keys=self.idp.keys), **kwargs,
         )
-        self.issuer._directory._check_interval = 0
+        self.issuer._source._check_interval = 0
         self.http = TestClient(create_app(self.issuer))
 
     def write_config(self, raw: dict) -> None:
@@ -138,8 +139,6 @@ class Harness:
     # --- requests ---------------------------------------------------------------
 
     def post(self, path: str, form: dict | list, **kwargs):
-        import urllib.parse
-
         pairs = list(form.items()) if isinstance(form, dict) else list(form)
         return self.http.post(
             path, content=urllib.parse.urlencode(pairs),
@@ -161,8 +160,6 @@ class Harness:
                    "jti": secrets.token_urlsafe(8)}
         payload.update(overrides)
         payload = {k: v for k, v in payload.items() if v is not ...}
-        from gatehouse_issuer.keys import b64url, es256_sign
-
         header = {"alg": "ES256", "typ": "JWT", "kid": jwk_thumbprint(public_jwk(key))}
         signing_input = b64url(json.dumps(header).encode()) + "." + b64url(json.dumps(payload).encode())
         return signing_input + "." + b64url(es256_sign(key, signing_input.encode()))
@@ -177,9 +174,12 @@ class Harness:
         return self.post("/token", {"grant_type": "refresh_token", "refresh_token": refresh_token,
                                     "client_id": client_id, **extra})
 
+    def published_keys(self) -> StaticKeys:
+        """The keys the issuer publishes, as a validator would fetch them."""
+        return StaticKeys(self.http.get("/.well-known/jwks.json").json())
+
     def validator(self, audience: str, **kwargs) -> TokenValidator:
-        keys = StaticKeys(self.http.get("/.well-known/jwks.json").json())
-        return TokenValidator(ISSUER, audience, keys=keys, **kwargs)
+        return TokenValidator(ISSUER, audience, keys=self.published_keys(), **kwargs)
 
     def events(self, name: str) -> list[dict[str, Any]]:
         return [e for e in self.audit if e["event"] == name]

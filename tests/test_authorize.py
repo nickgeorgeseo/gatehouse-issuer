@@ -1,5 +1,5 @@
-"""Phase 2, step 3: /authorize with PKCE, consent and the authorization_code
-grant (B14 to B16, B23, B24, and the RFC defaults in the design doc)."""
+"""/authorize with PKCE, consent and the authorization_code grant (B14 to
+B16, B23, B24, and the RFC defaults in the design doc)."""
 
 from __future__ import annotations
 
@@ -24,16 +24,7 @@ from .authorize_support import (
     pkce,
 )
 from .server_support import API, ISSUER, MCP, TOKEN, Harness, jwk_for
-
-
-class Clock:
-    def __init__(self):
-        import time
-
-        self.now = time.time()
-
-    def __call__(self):
-        return self.now
+from .support import Clock
 
 
 @pytest.fixture
@@ -553,7 +544,7 @@ def test_pages_are_not_cacheable_or_frameable(flow):
     assert f"form-action 'self' {urllib.parse.urlsplit(PARTNER_CB).scheme}://partner.example.com" in csp
 
 
-# --- found in review: the hand-off must be finished in the browser that started ---------------
+# --- the hand-off is finished in the browser that started it ----------------------------------
 
 
 def test_a_handoff_link_sent_to_someone_else_cant_be_finished_by_the_sender(flow):
@@ -583,7 +574,7 @@ def test_a_wrong_proof_ends_the_request(flow):
     assert flow.resume(done).status_code == 400, "a guess kills it; start again"
 
 
-# --- found in review: a refresh stays on the resource the user consented to ------------------
+# --- a refresh stays on the resource the user consented to -----------------------------------
 
 
 def test_a_partner_cant_refresh_into_another_resource(tmp_path):

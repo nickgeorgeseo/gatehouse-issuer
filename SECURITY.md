@@ -247,6 +247,13 @@ without the flag. Every token a dev issuer mints carries `"dev": true`, and
 every validator refuses it unless that validator was started in dev mode
 too. A dev token can't be mistaken for a real one by a production service.
 
+Dev mode also keeps its own state: its generated signing key, its SQLite
+store and the fake provider's key live under `<data_dir>/dev/` (decision
+B50). A production run from the same folder never signs with the dev key or
+refreshes a session the fake provider started; without its own key file it
+refuses to start. A key file or store you name in the config is used as
+named, so don't point a production config at dev's.
+
 ## Logs
 
 No token, ID token, refresh token or client assertion is ever logged, and

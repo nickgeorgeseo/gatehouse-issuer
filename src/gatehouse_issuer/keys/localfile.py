@@ -3,8 +3,8 @@
 The file is written atomically (a temporary file renamed over the old one),
 created with mode 0600, and refused at load when anyone but its owner can
 read it. Treat it like the private key it is: mount it as a secret, or put
-it in a cloud secret manager and mount that. A KMS backend, where the
-private key never leaves the KMS, is phase 2.
+it in a cloud secret manager and mount that. For a key that never leaves a
+KMS, use :mod:`gatehouse_issuer.keys.gcpkms` (``keys.gcp_kms`` in the config).
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from cryptography.hazmat.primitives import serialization
 
@@ -76,35 +76,28 @@ class LocalFileKeyBackend:
         return es256_sign(key, data)
 
     def create(self, *, now: int, activate_at: int) -> KeyRecord:
-        with self._lock:
-            document = self._read()
-            entry = _new_entry(now, activate_at)
-            document["keys"].append(entry)
-            _write(self.path, document)
-            self._load()
-            return next(r for r in self._records if r.kid == entry["kid"])
+        entry = _new_entry(now, activate_at)
+        self._rewrite(lambda keys: [*keys, entry])
+        return next(r for r in self._records if r.kid == entry["kid"])
 
     def revoke(self, kid: str, *, now: int) -> None:
-        self._edit(kid, lambda entry: entry.__setitem__("revoked_at", now))
+        def mark(keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not any(entry["kid"] == kid for entry in keys):
+                raise KeyError(kid)
+            return [{**entry, "revoked_at": now} if entry["kid"] == kid else entry for entry in keys]
+
+        self._rewrite(mark)
 
     def remove(self, kid: str) -> None:
-        with self._lock:
-            document = self._read()
-            document["keys"] = [e for e in document["keys"] if e["kid"] != kid]
-            _write(self.path, document)
-            self._load()
+        self._rewrite(lambda keys: [entry for entry in keys if entry["kid"] != kid])
 
     # --- internals -------------------------------------------------------------------------
 
-    def _edit(self, kid: str, change) -> None:
+    def _rewrite(self, change: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]) -> None:
+        """Read the file, replace its key list with ``change(keys)``, write it back and reload, under the lock."""
         with self._lock:
             document = self._read()
-            for entry in document["keys"]:
-                if entry["kid"] == kid:
-                    change(entry)
-                    break
-            else:
-                raise KeyError(kid)
+            document["keys"] = change(document["keys"])
             _write(self.path, document)
             self._load()
 

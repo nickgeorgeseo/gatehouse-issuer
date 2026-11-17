@@ -1,12 +1,22 @@
 """The issuer server. ``pip install gatehouse-issuer[server]``.
 
-::
+From the command line: ``gatehouse-issuer serve --config issuer.yaml``. In
+your own ASGI app::
 
-    from gatehouse_issuer.server import build_issuer, create_app, load_config
+    from gatehouse_issuer.server import CallableSink, build_issuer, create_app, load_config
 
-    app = create_app(build_issuer(load_config("issuer.yaml")))
+    issuer = build_issuer(
+        load_config("issuer.yaml"),            # dev=True for the fake identity provider
+        audit=CallableSink(my_logger.info),    # default: JSON lines on stdout
+        hooks=[agreement_v3],                  # admission hooks, as well as the config's
+    )
+    app = create_app(issuer)
 
-Or from the command line: ``gatehouse-issuer serve --config issuer.yaml``.
+Every piece :func:`build_issuer` wires from the config can be passed in
+instead: ``store=`` (a :class:`SessionStore` and :class:`AuthorizationStore`,
+see :mod:`.store`), ``upstream=`` (an :class:`Upstream`), ``audit=`` (an
+:class:`AuditSink`). Nothing is a module-level singleton, so one process can
+run several issuers.
 """
 
 from __future__ import annotations
@@ -14,14 +24,14 @@ from __future__ import annotations
 import sys
 from typing import Any, Sequence
 
-from ..keys import KeyRing
+from ..keys import KeyBackend, KeyRing
 from ..keys.localfile import KeyFileError, LocalFileKeyBackend
 from .admission import Admit, Hook, Reject
 from .app import create_app
 from .audit import AuditSink, CallableSink, JsonlSink
 from .config import ConfigError, IssuerConfig, load_config, parse_config
 from .issuer import Issuer
-from .sessions import SqliteSessionStore
+from .store import AuthorizationStore, SessionStore, SqliteStore, SqlStore
 from .upstream import Upstream
 from .upstream.dev import DevUpstream
 from .upstream.firebase import FirebaseUpstream
@@ -29,51 +39,58 @@ from .upstream.oidc import OidcUpstream
 
 __all__ = [
     "Admit",
+    "AuditSink",
+    "AuthorizationStore",
     "CallableSink",
     "ConfigError",
+    "Hook",
     "Issuer",
     "IssuerConfig",
     "JsonlSink",
     "Reject",
+    "SessionStore",
+    "SqliteStore",
+    "Upstream",
     "build_issuer",
     "create_app",
     "key_ring",
     "load_config",
-    "store_for",
     "parse_config",
+    "store_for",
     "upstream_for",
 ]
 
 
-def key_ring(config: IssuerConfig, *, create: bool = False, store: Any = None) -> KeyRing:
-    """The config's key ring. With ``keys.gcp_kms`` the keys are Cloud KMS
-    key versions, their timestamps in ``store`` (B20). Otherwise a key file:
-    generated in dev mode, else it must exist (``gatehouse-issuer keys init``)."""
+def key_ring(config: IssuerConfig, *, store: Any = None) -> KeyRing:
+    """The config's signing keys: Cloud KMS key versions with ``keys.gcp_kms``
+    (their timestamps in ``store``, decision B20), else the key file. In dev
+    mode a missing key file is generated; otherwise it must exist
+    (``gatehouse-issuer keys init``)."""
+    backend: KeyBackend
     if config.kms_key is not None:
-        from ..keys.gcpkms import GcpKmsKeyBackend
+        from ..keys.gcpkms import GcpKmsKeyBackend  # an optional extra
 
         backend = GcpKmsKeyBackend.connect(config.kms_key, records=store if store is not None else store_for(config))
-        return KeyRing(backend, retain_seconds=config.retain_seconds, publish_lead_seconds=config.jwks_cache_seconds)
-    path = config.keys_file
-    if not path.exists():
-        if not (config.dev or create):
-            raise KeyFileError(f"no key file at {path}; run `gatehouse-issuer keys init --config ...` first")
-        backend = LocalFileKeyBackend.initialise(path)
+    elif config.keys_file.exists():
+        backend = LocalFileKeyBackend(config.keys_file)
+    elif config.dev:
+        backend = LocalFileKeyBackend.initialise(config.keys_file)
     else:
-        backend = LocalFileKeyBackend(path)
+        raise KeyFileError(f"no key file at {config.keys_file}; run `gatehouse-issuer keys init --config ...` first")
     return KeyRing(backend, retain_seconds=config.retain_seconds, publish_lead_seconds=config.jwks_cache_seconds)
 
 
-def store_for(config: IssuerConfig) -> Any:
+def store_for(config: IssuerConfig) -> SqlStore:
     """The store the config names: SQLite by default, or Postgres (B20)."""
     if config.postgres_dsn is not None:
-        from .postgres import PostgresStore
+        from .postgres import PostgresStore  # an optional extra
 
         return PostgresStore(config.postgres_dsn, schema=config.store_schema)
-    return SqliteSessionStore(config.sqlite_path)
+    return SqliteStore(config.sqlite_path)
 
 
 def upstream_for(config: IssuerConfig) -> Upstream:
+    """The identity provider the config names: OIDC, Firebase, or the dev fake."""
     settings = config.upstream
     leeway = config.tokens.leeway_seconds
     if settings.kind == "dev":
@@ -92,16 +109,19 @@ def build_issuer(
     audit: AuditSink | None = None,
     hooks: Sequence[Hook] | None = None,
     upstream: Upstream | None = None,
+    store: Any = None,
     **kwargs: Any,
 ) -> Issuer:
-    """Wire an issuer from its config: the local key file, SQLite, the
-    configured upstream and audit sink. Pass ``hooks`` to add admission
-    hooks in code instead of (or as well as) by import path."""
+    """An issuer wired from its config: the signing keys, the store, the
+    upstream and the audit sink it names. Pass any of ``audit``, ``upstream``
+    or ``store`` to use your own instead, and ``hooks`` to add admission
+    hooks in code as well as by import path. Other keyword arguments go to
+    :class:`Issuer` (``clock=``, ``grants=``, ...)."""
     if config.dev:
         sys.stderr.write(
             "gatehouse-issuer: DEV MODE. Tokens are marked dev and refused by validators that aren't in dev mode.\n"
         )
-    store = store_for(config)
+    store = store if store is not None else store_for(config)
     return Issuer(
         config,
         keys=key_ring(config, store=store),

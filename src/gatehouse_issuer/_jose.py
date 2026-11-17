@@ -25,11 +25,18 @@ import json
 import re
 from typing import Any
 
-__all__ = ["MAX_DEPTH", "MAX_SAFE_INTEGER", "Malformed", "ascii_lower", "b64url_decode", "es256_ok", "loads",
-           "loads_object"]
+from cryptography.hazmat.primitives.asymmetric import ec
+from jwt.algorithms import ECAlgorithm
+
+__all__ = ["ES256", "FORBIDDEN_HEADERS", "MAX_DEPTH", "MAX_SAFE_INTEGER", "Malformed", "ascii_lower", "b64url_decode",
+           "b64url_encode", "es256_ok", "loads", "loads_object"]
 
 MAX_SAFE_INTEGER = 2**53 - 1
 MAX_DEPTH = 16
+
+ES256 = "ES256"
+#: Header parameters that would let a JWS name its own key or extensions: refused in everything read here.
+FORBIDDEN_HEADERS = ("crit", "jwk", "jku", "x5u", "x5c")
 
 _B64URL = re.compile(r"[A-Za-z0-9_-]*")
 
@@ -38,11 +45,15 @@ class Malformed(ValueError):
     """The input isn't strict base64url or strict JSON."""
 
 
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
 def b64url_decode(segment: str) -> bytes:
     if not isinstance(segment, str) or not _B64URL.fullmatch(segment) or len(segment) % 4 == 1:
         raise Malformed("not base64url")
     raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
-    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != segment:
+    if b64url_encode(raw) != segment:
         raise Malformed("not canonical base64url")
     return raw
 
@@ -121,12 +132,12 @@ def ascii_lower(text: str) -> str | None:
 def es256_ok(key: Any, signing_input: bytes, signature: bytes) -> bool:
     """ES256 over the raw ``header.payload`` text: exactly 64 bytes of R‖S
     (RFC 7518 §3.4), with a P-256 public key (a ``PyJWK`` or the key itself)."""
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from jwt.algorithms import ECAlgorithm
-
     public = getattr(key, "key", key)
     if len(signature) != 64 or not isinstance(public, ec.EllipticCurvePublicKey):
         return False
     if not isinstance(public.curve, ec.SECP256R1):
         return False
-    return bool(ECAlgorithm(ECAlgorithm.SHA256).verify(signing_input, public, signature))
+    return bool(_ES256_VERIFIER.verify(signing_input, public, signature))
+
+
+_ES256_VERIFIER = ECAlgorithm(ECAlgorithm.SHA256)

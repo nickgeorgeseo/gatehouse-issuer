@@ -22,9 +22,8 @@ by ``Sec-Fetch-Site`` or ``Origin`` and answered with a redirect.
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
+import re
 import secrets
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -33,14 +32,16 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from ...claims import AccessTokenClaims
+from ...claims import ACCESS_TOKEN_TYP, AccessTokenClaims
 from ...csrf import CsrfRefused, check_csrf
-from ...keys import b64url
+from ...keys import ALGORITHM, jws_signing_input
+from ...permsets import PermsRef
+from ..authorize.login import pkce_challenge
 from ..cookies import MAX_COOKIE_TOKEN
 from ..errors import OAuthError
 from ..grants import TokenRequest
 from ..membership import ADMIN_UI_CLIENT, Member
-from . import AdminService, _Caller, _Refused, admin_audience
+from . import AdminService, Caller, Refused, admin_audience
 from .ui_pages import button, code, e, error, page, redirect, table, when
 
 if TYPE_CHECKING:
@@ -53,7 +54,8 @@ REFRESH = "__Secure-gi_admin_rt"
 TRANSACTION = "__Secure-gi_admin_tx"
 TRANSACTION_SECONDS = 600
 MAX_FORM = 32 * 1024
-_SECRET = r"[A-Za-z0-9_-]{43}"
+#: The transaction cookie: the state and the PKCE verifier, each 43 characters of base64url.
+_TRANSACTION = re.compile(r"([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})")
 
 _DONE = {
     "saved": "Saved.",
@@ -62,14 +64,6 @@ _DONE = {
     "sessions": "Every session of this member was revoked.",
     "consents": "Consent revoked.",
 }
-
-
-def _secret() -> str:
-    return secrets.token_urlsafe(32)
-
-
-def _challenge(verifier: str) -> str:
-    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
 def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | None]) -> list[Route]:
@@ -94,27 +88,24 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
         for name in (ACCESS, REFRESH):
             response.delete_cookie(name, path=base, secure=True, httponly=True, samesite="strict")
 
-    def client_ip(request: Request) -> str:
-        return request.client.host if request.client else "unknown"
-
-    async def signed_in(request: Request, response_cookies: list[Callable[[Response], None]]) -> _Caller | None:
+    async def signed_in(request: Request, response_cookies: list[Callable[[Response], None]]) -> Caller | None:
         """The admin behind this browser, refreshing their token if it has
         expired. ``None``: not signed in (any stale cookies get cleared)."""
         token = request.cookies.get(ACCESS)
         if token:
             try:
                 return await service.authenticate(token)
-            except _Refused as exc:
+            except Refused as exc:
                 if exc.status != 401:
                     raise
         refresh = request.cookies.get(REFRESH)
         if refresh:
             form = TokenRequest(params={"grant_type": "refresh_token", "refresh_token": refresh,
-                                        "client_id": ADMIN_UI_CLIENT}, resources=(audience,), client_ip=client_ip(request))
+                                        "client_id": ADMIN_UI_CLIENT}, resources=(audience,))
             try:
                 body = await issuer.token(form)
                 caller = await service.authenticate(body["access_token"])
-            except (OAuthError, _Refused):
+            except (OAuthError, Refused):
                 response_cookies.append(clear)
                 return None
             response_cookies.append(lambda r: set_tokens(r, body))
@@ -123,7 +114,7 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
             response_cookies.append(clear)
         return None
 
-    Handler = Callable[[Request, _Caller], Awaitable[Response]]
+    Handler = Callable[[Request, Caller], Awaitable[Response]]
 
     def view(fn: Handler) -> Callable[[Request], Awaitable[Response]]:
         """A page that needs a signed-in admin."""
@@ -139,7 +130,7 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
                     response = sign_in_page()
                 else:
                     response = await fn(request, caller)
-            except _Refused as exc:
+            except Refused as exc:
                 response = error(exc.description, base=base, status=exc.status)
             for apply in cookies:
                 apply(response)
@@ -147,20 +138,20 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
 
         return endpoint
 
-    def action(fn: Callable[[Request, _Caller, list[tuple[str, str]]], Awaitable[Response]]):
+    def action(fn: Callable[[Request, Caller, list[tuple[str, str]]], Awaitable[Response]]):
         """A form post: same-origin only, then the same as a view."""
 
         async def endpoint(request: Request) -> Response:
             try:
-                check_csrf("POST", {k.lower(): v for k, v in request.headers.items()}, [origin])
+                check_csrf("POST", request.headers, [origin])
             except CsrfRefused as exc:
                 return error(exc.reason, base=base, status=403)
             try:
                 form = await read_form(request)
-            except _Refused as exc:
+            except Refused as exc:
                 return error(exc.description, base=base, status=exc.status)
 
-            async def run(request: Request, caller: _Caller) -> Response:
+            async def run(request: Request, caller: Caller) -> Response:
                 return await fn(request, caller, form)
 
             return await view(run)(request)
@@ -169,22 +160,22 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
 
     async def read_form(request: Request) -> list[tuple[str, str]]:
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
-            raise _Refused(415, "invalid_request", "send the form")
+            raise Refused(415, "invalid_request", "send the form")
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
             if len(body) > MAX_FORM:
-                raise _Refused(413, "invalid_request", "the form is too large")
+                raise Refused(413, "invalid_request", "the form is too large")
         try:
             return urllib.parse.parse_qsl(body.decode("utf-8"), keep_blank_values=True, strict_parsing=bool(body),
                                           max_num_fields=200)
         except (UnicodeDecodeError, ValueError):
-            raise _Refused(400, "invalid_request", "the form doesn't parse") from None
+            raise Refused(400, "invalid_request", "the form doesn't parse") from None
 
     def one(form: list[tuple[str, str]], name: str) -> str | None:
         values = [v for k, v in form if k == name]
         if len(values) > 1:
-            raise _Refused(400, "invalid_request", f"{name} appears more than once")
+            raise Refused(400, "invalid_request", f"{name} appears more than once")
         return values[0] if values else None
 
     def done(request: Request) -> str:
@@ -202,10 +193,10 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
         refused = limit(request)
         if refused is not None:
             return refused
-        state, verifier = _secret(), _secret()
+        state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         query = urllib.parse.urlencode({
             "response_type": "code", "client_id": ADMIN_UI_CLIENT, "redirect_uri": callback, "state": state,
-            "code_challenge": _challenge(verifier), "code_challenge_method": "S256", "resource": audience,
+            "code_challenge": pkce_challenge(verifier), "code_challenge_method": "S256", "resource": audience,
         })
         response = redirect(f"{prefix}/authorize?{query}")
         response.set_cookie(TRANSACTION, f"{state}.{verifier}", max_age=TRANSACTION_SECONDS, path=base, secure=True,
@@ -216,10 +207,9 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
         refused = limit(request)
         if refused is not None:
             return refused
-        import re
 
         pending = request.cookies.get(TRANSACTION, "")
-        match = re.fullmatch(f"({_SECRET})\\.({_SECRET})", pending)
+        match = _TRANSACTION.fullmatch(pending)
         params = request.query_params
         problem = None
         if match is None:
@@ -237,7 +227,7 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
             form = TokenRequest(params={
                 "grant_type": "authorization_code", "code": params["code"], "redirect_uri": callback,
                 "code_verifier": match.group(2), "client_id": ADMIN_UI_CLIENT,
-            }, resources=(audience,), client_ip=client_ip(request))
+            }, resources=(audience,))
             try:
                 body = await issuer.token(form)
             except OAuthError:
@@ -252,11 +242,10 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
         response.delete_cookie(TRANSACTION, path=base, secure=True, httponly=True, samesite="lax")
         return response
 
-    async def sign_out(request: Request, caller: _Caller, form: list[tuple[str, str]]) -> Response:
+    async def sign_out(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
         token = request.cookies.get(REFRESH) or request.cookies.get(ACCESS)
         if token:
-            await issuer.revoke(TokenRequest(params={"token": token, "client_id": ADMIN_UI_CLIENT},
-                                             client_ip=client_ip(request)))
+            await issuer.revoke(TokenRequest(params={"token": token, "client_id": ADMIN_UI_CLIENT}))
         response = page("Signed out", f"<h1>Signed out</h1><p><a href='{e(base)}/sign-in'>Sign in again</a></p>",
                         base=base)
         clear(response)
@@ -264,14 +253,14 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
 
     # --- views ----------------------------------------------------------------------------
 
-    async def home(request: Request, caller: _Caller) -> Response:
+    async def home(request: Request, caller: Caller) -> Response:
         perms = caller.token.perms.to_claim()
         body = (f"<h1>Signed in as {code(caller.sub)}</h1>"
                 f"<p class=muted>Org: {code(caller.org) if caller.org else 'none'}. "
                 "What this token allows here:</p><ul>" + "".join(f"<li>{code(p)}</li>" for p in perms) + "</ul>")
         return page("Admin", body, base=base, who=caller.sub)
 
-    async def members(request: Request, caller: _Caller) -> Response:
+    async def members(request: Request, caller: Caller) -> Response:
         q = request.query_params.get("q", "")
         visible = [m for m in service.list_members(caller)
                    if not q or q.lower() in m.id.lower() or q.lower() in m.upstream_subject.lower()]
@@ -309,14 +298,14 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
                 f"<label>Metadata (JSON) <textarea name=metadata rows=4>{e(metadata)}</textarea></label>"
                 "<button type=submit>Save</button></form>")
 
-    def new_member_form(caller: _Caller) -> str:
+    def new_member_form(caller: Caller) -> str:
         if issuer.members is None:
             return "<p class=muted>Members live in the YAML (config as code); set <code>membership: store</code> to add them here.</p>"
         if not any(caller.perms.allows_action("member", s, "manage") for s in ("org", "any")):
             return ""
         return "<h2>Add a member</h2>" + member_form(f"{base}/members/new", None, with_id=True)
 
-    async def member_page(request: Request, caller: _Caller) -> Response:
+    async def member_page(request: Request, caller: Caller) -> Response:
         member_id = request.path_params["member_id"]
         member = service.get_member(caller, member_id)
         scope = caller.scope_for(member, member_id)
@@ -368,8 +357,8 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
             inline = _size(issuer, member, aud, perms.to_claim(), None, kid)
             ref = None
             if aud in directory.reference_audiences:
-                ref = _size(issuer, member, aud, ["*"], {"sets": list(directory.set_names_for(member.groups)),
-                                                         "v": directory.permission_set_document[0]}, kid)
+                by_reference = PermsRef(directory.set_names_for(member.groups), directory.permission_set_document[0])
+                ref = _size(issuer, member, aud, ["*"], by_reference, kid)
             best = inline if inline <= budget or ref is None else ref
             verdict = "fits" if inline <= budget else ("by reference" if ref is not None and ref <= budget else "too large")
             cookie = "fits" if best <= MAX_COOKIE_TOKEN else "too large"
@@ -380,8 +369,8 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
                 f"a cookie holds {e(MAX_COOKIE_TOKEN)}.</p>{perm_list}"
                 + table(["Audience", "Bytes inline", "By reference", "Bearer", "Cookie"], rows))
 
-    async def policy(request: Request, caller: _Caller) -> Response:
-        caller._need("policy", "any", "read")
+    async def policy(request: Request, caller: Caller) -> Response:
+        caller.need("policy", "any", "read")
         d = issuer.directory
         audiences = table(["Audience", "Sets by reference"],
                           [(code(a), "yes" if a in d.reference_audiences else "no") for a in sorted(d.audiences)])
@@ -410,8 +399,8 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
                 f"<h2>Clients with a metadata document</h2>{metadata}")
         return page("Policy", body, base=base, who=caller.sub)
 
-    async def keys(request: Request, caller: _Caller) -> Response:
-        caller._need("key", "any", "read")
+    async def keys(request: Request, caller: Caller) -> Response:
+        caller.need("key", "any", "read")
         statuses = await issuer.db(issuer.keys.status, issuer.now())
         rows = [(code(s.kid), e(s.state), when(s.activate_at), when(s.retire_at), when(s.unpublish_at)) for s in statuses]
         body = ("<h1>Signing keys</h1><p class=muted>Read-only: keys change through <code>gatehouse-issuer keys</code>.</p>"
@@ -425,7 +414,7 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
         try:
             metadata = json.loads(raw)
         except ValueError:
-            raise _Refused(400, "invalid_request", "metadata must be a JSON object") from None
+            raise Refused(400, "invalid_request", "metadata must be a JSON object") from None
         org = (one(form, "org") or "").strip() or None
         return {"sub_from_upstream": (one(form, "sub_from_upstream") or "").strip(),
                 "groups": [v for k, v in form if k == "group"], "org": org, "metadata": metadata}
@@ -433,34 +422,34 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
     def member_url(member_id: str, done_key: str) -> str:
         return f"{base}/members/{urllib.parse.quote(member_id, safe='')}?done={done_key}"
 
-    async def create_member(request: Request, caller: _Caller, form: list[tuple[str, str]]) -> Response:
+    async def create_member(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
         member_id = (one(form, "id") or "").strip()
         if issuer.directory.member(member_id) is not None:
-            raise _Refused(409, "conflict", "a member with that ID already exists")
+            raise Refused(409, "conflict", "a member with that ID already exists")
         await service.put_member(caller, member_id, member_body(form))
         return redirect(member_url(member_id, "saved"))
 
-    async def save_member(request: Request, caller: _Caller, form: list[tuple[str, str]]) -> Response:
+    async def save_member(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
         member_id = request.path_params["member_id"]
         if issuer.directory.member(member_id) is None:
-            raise _Refused(404, "not_found", "no such member")
+            raise Refused(404, "not_found", "no such member")
         await service.put_member(caller, member_id, member_body(form))
         return redirect(member_url(member_id, "saved"))
 
-    async def delete_member(request: Request, caller: _Caller, form: list[tuple[str, str]]) -> Response:
+    async def delete_member(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
         await service.delete_member(caller, request.path_params["member_id"])
         return redirect(f"{base}/members?done=deleted")
 
-    async def revoke_sessions(request: Request, caller: _Caller, form: list[tuple[str, str]]) -> Response:
+    async def revoke_sessions(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
         member_id = request.path_params["member_id"]
         await service.revoke_member_sessions(caller, member_id)
         return redirect(member_url(member_id, "sessions"))
 
-    async def revoke_session(request: Request, caller: _Caller, form: list[tuple[str, str]]) -> Response:
+    async def revoke_session(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
         member_id = await service.revoke_session(caller, request.path_params["sid"])
         return redirect(member_url(member_id, "revoked"))
 
-    async def revoke_consent(request: Request, caller: _Caller, form: list[tuple[str, str]]) -> Response:
+    async def revoke_consent(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
         member_id = request.path_params["member_id"]
         await service.revoke_consents(caller, member_id, one(form, "client_id") or None)
         return redirect(member_url(member_id, "consents"))
@@ -485,7 +474,7 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
     ]
 
 
-def _size(issuer: Issuer, member: Member, aud: str, perms: list[str], perms_ref: dict[str, Any] | None, kid: str) -> int:
+def _size(issuer: Issuer, member: Member, aud: str, perms: list[str], perms_ref: PermsRef | None, kid: str) -> int:
     """The exact length of a sign-in token for ``member``, encoded as
     ``sign_jwt`` encodes one (a signature is always 86 characters)."""
     now = issuer.now()
@@ -494,6 +483,5 @@ def _size(issuer: Issuer, member: Member, aud: str, perms: list[str], perms_ref:
         jti="j" * 22, client_id="c" * 16, sid="s_" + "s" * 24, perms=perms, org=member.org, dev=issuer.dev,
         perms_ref=perms_ref,
     )
-    header = b64url(json.dumps({"typ": "at+jwt", "alg": "ES256", "kid": kid}, separators=(",", ":")).encode())
-    payload = b64url(json.dumps(claims.to_payload(), separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-    return len(header) + 1 + len(payload) + 1 + 86
+    signing_input = jws_signing_input({"typ": ACCESS_TOKEN_TYP, "alg": ALGORITHM, "kid": kid}, claims.to_payload())
+    return len(signing_input) + 1 + 86

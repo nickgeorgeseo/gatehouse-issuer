@@ -25,15 +25,17 @@ takes the bytes to sign, so a KMS or Vault backend fits the same protocol.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+from .._jose import ES256 as ALGORITHM
+from .._jose import b64url_encode as b64url
 
 __all__ = [
     "ALGORITHM",
@@ -46,11 +48,11 @@ __all__ = [
     "es256_sign",
     "generate_es256",
     "jwk_thumbprint",
+    "jws_signing_input",
     "public_jwk",
+    "raw_signature",
     "sign_jwt",
 ]
-
-ALGORITHM = "ES256"
 
 
 class NoSigningKey(RuntimeError):
@@ -118,7 +120,6 @@ class KeyRing:
     backend: KeyBackend
     retain_seconds: int
     publish_lead_seconds: int
-    _cache: Any = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.retain_seconds <= 0 or self.publish_lead_seconds < 0:
@@ -203,10 +204,6 @@ class KeyRing:
 # --- ES256 helpers ---------------------------------------------------------------
 
 
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
 def generate_es256() -> ec.EllipticCurvePrivateKey:
     return ec.generate_private_key(ec.SECP256R1())
 
@@ -234,20 +231,29 @@ def jwk_thumbprint(jwk: Mapping[str, str]) -> str:
     return b64url(hashlib.sha256(canonical).digest())
 
 
-def es256_sign(private_key: ec.EllipticCurvePrivateKey, data: bytes) -> bytes:
-    r, s = decode_dss_signature(private_key.sign(data, ec.ECDSA(hashes.SHA256())))
+def raw_signature(der: bytes) -> bytes:
+    """An ECDSA P-256 signature as JWS has it: 64 bytes of R‖S, from DER (RFC 7518 §3.4)."""
+    r, s = decode_dss_signature(der)
     return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def es256_sign(private_key: ec.EllipticCurvePrivateKey, data: bytes) -> bytes:
+    return raw_signature(private_key.sign(data, ec.ECDSA(hashes.SHA256())))
+
+
+def jws_signing_input(header: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
+    """``base64url(header) . base64url(payload)``, both compact JSON: what a JWS signature covers."""
+    return (
+        b64url(json.dumps(header, separators=(",", ":")).encode())
+        + "."
+        + b64url(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    )
 
 
 def sign_jwt(header: Mapping[str, Any], payload: Mapping[str, Any], *, ring: KeyRing, now: int) -> str:
     """A compact JWS signed by the ring's current key. ``alg`` and ``kid``
     are set here and can't be overridden by ``header``."""
     key = ring.signer(now)
-    full_header = {**header, "alg": key.alg, "kid": key.kid}
-    signing_input = (
-        b64url(json.dumps(full_header, separators=(",", ":")).encode())
-        + "."
-        + b64url(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-    )
+    signing_input = jws_signing_input({**header, "alg": key.alg, "kid": key.kid}, payload)
     signature = ring.backend.sign(key.kid, signing_input.encode("ascii"))
     return signing_input + "." + b64url(signature)

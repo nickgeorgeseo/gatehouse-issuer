@@ -29,7 +29,6 @@ from ...claims import agent_subject, parse_authorization_details
 from ...permissions import PermissionSet
 from ...validator import InvalidToken
 from ..admission import Reject, run_hooks
-from ..client_auth import AssertionRejected
 from ..errors import OAuthError, access_denied, invalid_client, invalid_grant, invalid_request, unauthorized_client
 from ..membership import RESERVED_CLIENT_IDS, PublicClient
 from ..upstream import UpstreamRejected
@@ -129,20 +128,14 @@ class TokenExchangeGrant:
         if request.get("client_assertion"):
             raise invalid_request("an agent authenticates with its actor_token, not client_assertion")
 
-        try:
-            agent_id = issuer.authenticator.claimed_client(actor_token)
-        except AssertionRejected as exc:
-            raise invalid_client(exc.reason).with_audit(grant="agent_exchange") from None
+        agent_id = issuer.claimed_client(actor_token, {"grant": "agent_exchange"})
         audit: dict[str, Any] = {"grant": "agent_exchange", "client_id": agent_id[:128]}
         agent = directory.agent(agent_id)
         if agent is None:
             raise invalid_client("unknown agent").with_audit(**audit)
         if request.get("client_id") not in (None, agent_id):
             raise invalid_client("client_id doesn't match the actor_token").with_audit(**audit)
-        try:
-            await issuer.authenticator.verify(actor_token, client_id=agent_id, keys=agent.keys)
-        except AssertionRejected as exc:
-            raise invalid_client(exc.reason).with_audit(**audit) from None
+        await issuer.verify_assertion(actor_token, client_id=agent_id, keys=agent.keys, audit=audit)
 
         try:
             subject = await issuer.own_validator(agent.audience).averify(request.require("subject_token"))
@@ -173,7 +166,7 @@ class TokenExchangeGrant:
         perms = subject.perms.intersect(agent.ceiling)
         narrowing = agent.ceiling
         if details:
-            pinned = PermissionSet.parse([p for d in details for p in d.patterns()])
+            pinned = PermissionSet.from_claim([p for d in details for p in d.patterns()])
             perms = perms.intersect(pinned)
             narrowing = narrowing.intersect(pinned)
         basis = None

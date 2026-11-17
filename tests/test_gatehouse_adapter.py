@@ -1,5 +1,6 @@
-"""Step 5: the mcp-gatehouse adapter. Decisions on the record, and deny
-reasons specific enough to explain each refusal in the audit log."""
+"""The mcp-gatehouse adapter: the token verifier and what its auth_settings()
+make the SDK serve (B21), decisions on the record, and deny reasons specific
+enough to explain each refusal in the audit log."""
 
 from __future__ import annotations
 
@@ -9,13 +10,16 @@ from types import MappingProxyType
 import anyio
 import pytest
 from mcp.server.auth.provider import AccessToken, principal_components
+from mcp.server.mcpserver import MCPServer
 from mcp_gatehouse import AccessTier, Allow, AuthorizationRequest, Caller, Deny
 from pydantic import BaseModel
+from starlette.testclient import TestClient
 
 from gatehouse_issuer import ConfigurationError
 from gatehouse_issuer.gatehouse import IssuerTokenVerifier, Visibility, fields_allowed, permits, redact, visible_scope
+from gatehouse_issuer.jwks import StaticKeys
 
-from .conftest import ISSUER, MCP
+from .support import AUD, ISS
 
 
 class Order(BaseModel):
@@ -33,11 +37,11 @@ STRANGERS = Order(id="4420", owner="dana", org_id="globex", status="packed", tot
 
 
 def request(perms, record=None, *, action="call", org="acme", subject="alice", **claims):
-    full = {"iss": ISSUER, "sub": subject, "perms": perms, "perms_v": 1, "client_id": "web", **claims}
+    full = {"iss": ISS, "sub": subject, "perms": perms, "perms_v": 1, "client_id": "web", **claims}
     if org is not None:
         full["org"] = org
     return AuthorizationRequest(
-        caller=Caller(client_id=full["client_id"], subject=subject, issuer=ISSUER),
+        caller=Caller(client_id=full["client_id"], subject=subject, issuer=ISS),
         tool="t",
         tier=AccessTier.WRITE,
         action=action,
@@ -60,22 +64,22 @@ def reason(decision):
 
 
 def test_the_verifier_fills_the_sdk_access_token(minter):
-    verifier = IssuerTokenVerifier(ISSUER, MCP, keys=minter.keys)
+    verifier = IssuerTokenVerifier(ISS, AUD, keys=minter.keys)
     token = minter.token(scope="orders:read", org="acme", act={"sub": "agent:support-bot"}, client_id="support-bot")
     access = anyio.run(verifier.verify_token, token)
     assert isinstance(access, AccessToken)
     assert access.client_id == "support-bot"
     assert access.subject == "alice"
     assert access.scopes == ["orders:read"]
-    assert access.resource == MCP
+    assert access.resource == AUD
     assert access.claims["act"] == {"sub": "agent:support-bot"}
     assert access.claims["perms"] == ["order.own.read"]
     # mcp-gatehouse names the caller from exactly these.
-    assert principal_components(access) == ("support-bot", ISSUER, "alice")
+    assert principal_components(access) == ("support-bot", ISS, "alice")
 
 
 def test_the_verifier_refuses_with_none_and_logs_the_reason(minter, caplog):
-    verifier = IssuerTokenVerifier(ISSUER, MCP, keys=minter.keys)
+    verifier = IssuerTokenVerifier(ISS, AUD, keys=minter.keys)
     token = minter.token(aud="https://api.example.com")
     with caplog.at_level("INFO", logger="gatehouse_issuer"):
         assert anyio.run(verifier.verify_token, token) is None
@@ -86,14 +90,32 @@ def test_the_verifier_refuses_with_none_and_logs_the_reason(minter, caplog):
 @pytest.mark.parametrize("audience", ["", "  ", None])
 def test_a_verifier_without_an_audience_refuses_to_start(audience):
     with pytest.raises(ConfigurationError):
-        IssuerTokenVerifier(ISSUER, audience)
+        IssuerTokenVerifier(ISS, audience)
 
 
 def test_auth_settings_switch_on_the_sdks_audience_check(minter):
-    settings = IssuerTokenVerifier(ISSUER, MCP, keys=minter.keys).auth_settings()
-    assert str(settings.issuer_url).rstrip("/") == ISSUER
-    assert str(settings.resource_server_url).rstrip("/") == MCP
+    settings = IssuerTokenVerifier(ISS, AUD, keys=minter.keys).auth_settings()
+    assert str(settings.issuer_url).rstrip("/") == ISS
+    assert str(settings.resource_server_url).rstrip("/") == AUD
     assert settings.validate_token_resource is True
+
+
+def test_protected_resource_metadata_from_auth_settings():
+    """What B21 relies on: the SDK serves RFC 9728 metadata from
+    auth_settings(), with the issuer and the scopes, and points every 401
+    at it."""
+    verifier = IssuerTokenVerifier("https://auth.example.com", "https://mcp.example.com/mcp",
+                                   keys=StaticKeys({"keys": []}))
+    mcp = MCPServer("t", token_verifier=verifier, auth=verifier.auth_settings(scopes=["orders:read"]))
+    http = TestClient(mcp.streamable_http_app(), base_url="https://mcp.example.com")
+    doc = http.get("/.well-known/oauth-protected-resource/mcp").json()
+    assert doc["resource"] == "https://mcp.example.com/mcp"
+    assert doc["authorization_servers"] == ["https://auth.example.com"]
+    assert doc["scopes_supported"] == ["orders:read"] and doc["bearer_methods_supported"] == ["header"]
+    r = http.post("/mcp", json={})
+    assert r.status_code == 401
+    assert 'resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"' in \
+        r.headers["www-authenticate"]
 
 
 # --- permits() on a record -----------------------------------------------------------------------
@@ -297,6 +319,11 @@ def test_visible_scope_with_no_grant_raises():
         visible_scope("order")(request(["invoice.own.read"]))
 
 
+def test_visible_scope_with_malformed_perms_raises_permission_error_too():
+    with pytest.raises(PermissionError, match="malformed perms"):
+        visible_scope("order")(request(None))
+
+
 # --- fields ----------------------------------------------------------------------------------------
 
 
@@ -328,7 +355,7 @@ def test_fields_allowed_reads_the_current_sdk_token(minter):
     from mcp.server.auth.middleware.auth_context import auth_context_var
     from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 
-    verifier = IssuerTokenVerifier(ISSUER, MCP, keys=minter.keys)
+    verifier = IssuerTokenVerifier(ISS, AUD, keys=minter.keys)
     access = anyio.run(verifier.verify_token, minter.token(perms=["order.own.read", "-order.own.read.cost"]))
     reset = auth_context_var.set(AuthenticatedUser(access))
     try:

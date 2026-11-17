@@ -61,6 +61,10 @@ def redirect(location: str, *, status: int = 303) -> Response:
     return RedirectResponse(location, status_code=status, headers=dict(_HEADERS))
 
 
+#: The answer to a sign-in link that's expired, already used, or not from this browser.
+EXPIRED = "This sign-in has expired or was already used. Start again from your app."
+
+
 def error(message: str, *, status: int = 400) -> HTMLResponse:
     """For what can't go back to the client: an unknown client, a redirect
     URI that isn't registered, an expired request."""

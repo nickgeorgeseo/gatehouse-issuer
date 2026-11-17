@@ -491,3 +491,15 @@ Defaults the RFCs set for phase 3, named on 2026-11-16 so they can be objected t
 - The revocation list carries `since`, where it begins (the longest token lifetime plus the issuer's leeway ago), and a strict-mode validator refuses a token issued before it. Added after the security review (2026-11-17): without it, a validator with more leeway than the issuer's, or a clock behind it, could accept a revoked token once the revocation left the list. Rejected: widening the window by the validators' largest leeway, which still leaves clock skew uncovered.
 - A JWKS key's coordinates must be less than P-256's field prime, as WebCrypto requires (security review, 2026-11-17).
 - Permission-set documents are served with `Cache-Control: public, max-age=31536000, immutable` (RFC 8246), since a version never changes.
+
+## Maintenance decisions
+
+Decided by Nick on 2026-11-17, during a pass for modularity and simplicity before 0.1.0, and as binding as the tables above. The numbering continues from B49.
+
+| # | Question | Decision |
+|---|---|---|
+| B50 | Dev-mode state outside dev mode | Dev mode keeps its default key file and SQLite store under `<data_dir>/dev/`. Found by a walkthrough: after `serve --dev`, a production config in the same folder signed with the key dev mode generated and refreshed sessions the fake identity provider had started, and the refreshed tokens carried no `dev` mark. A key file or store named explicitly in the config is used as named. Rejected: marking dev-generated keys and refusing them outside dev; a warning in the docs only. |
+| B51 | The store's names and module | `server/store.py` holds the store protocols, the records, the shared SQL and `SqliteStore` (formerly `SqliteSessionStore` in `server/sessions.py`, though it held every table). `PostgresStore` stays in `server/postgres.py`. A store is one object, and `member_store` is that object. Rejected: renaming the class only; keeping the names. |
+| B52 | SQLite and Postgres SQL | Written once, in `SqlStore`: each backend supplies its connections, schema and migrations, and three dialect words (`FOR UPDATE`, `MAX`/`GREATEST`, the members-table lock). Queries use forms both run (no `RETURNING`). `sessions()` orders by `created_at, sid` in both. Rejected: sharing only the row converters and constants. |
+| B53 | Small public-API cleanups | `PermissionSet.parse` (an alias of `from_claim`) and `hash_refresh_token` (of `hash_secret`) go. `TokenRequest.client_ip`, never filled at `/token`, goes. A `RevocationList` given no keys checks its signature with the keys of the validator it's given to, so the two share one JWKS cache. The JavaScript package drops the unused `Permissions` interface and the `Malformed` export. |
+

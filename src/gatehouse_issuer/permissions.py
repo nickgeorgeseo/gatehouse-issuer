@@ -30,16 +30,16 @@ __all__ = [
 #: The language version a token's ``perms_v`` claim names.
 PERMS_VERSION = 1
 
+Scope = Literal["own", "org", "any"]
+
 #: Request scopes, narrowest first. ``any`` ⊇ ``org`` ⊇ ``own``.
-SCOPES: tuple[str, ...] = ("own", "org", "any")
+SCOPES: tuple[Scope, ...] = ("own", "org", "any")
 _RANK = {"own": 0, "org": 1, "any": 2, "*": 2}
 
 # ASCII only, matched in full: no re.IGNORECASE, no Unicode classes, and
 # fullmatch so a trailing newline can't slip past "$".
 _NAME = re.compile(r"[a-z0-9_]+", re.ASCII)
 _STAR = "*"
-
-Scope = Literal["own", "org", "any"]
 
 
 class MalformedPermission(ValueError):
@@ -168,18 +168,22 @@ def _scope_rank(scope: str) -> int:
     return _RANK[scope]
 
 
-def _name(value: str, what: str) -> str:
-    if not isinstance(value, str) or _NAME.fullmatch(value) is None:
+def is_name(value: Any) -> bool:
+    """Whether ``value`` can be a resource, action or field segment: ``[a-z0-9_]+``."""
+    return isinstance(value, str) and _NAME.fullmatch(value) is not None
+
+
+def _require_name(value: str, what: str) -> None:
+    if not is_name(value):
         raise MalformedRequest(f"the request {what} must be [a-z0-9_]+, not {_shown(value)}")
-    return value
 
 
 class PermissionSet:
     """A parsed ``perms`` claim: grants and denials, wildcards intact.
 
-    Build one with :meth:`from_claim` from a token, or :meth:`parse` from a
-    list you trust to be a list. Either raises :class:`MalformedPermission`
-    on the first entry that doesn't parse, and the set is never built.
+    Build one with :meth:`from_claim`, from a token's ``perms`` or any list of
+    pattern strings. It raises :class:`MalformedPermission` on the first entry
+    that doesn't parse, and the set is never built.
     """
 
     __slots__ = ("_grants", "_denials")
@@ -189,7 +193,7 @@ class PermissionSet:
         denials: list[Pattern] = []
         for pattern in patterns:
             if not isinstance(pattern, Pattern):
-                raise TypeError("PermissionSet takes Pattern objects; use PermissionSet.parse for strings")
+                raise TypeError("PermissionSet takes Pattern objects; use PermissionSet.from_claim for strings")
             (denials if pattern.deny else grants).append(pattern)
         self._grants = tuple(grants)
         self._denials = tuple(denials)
@@ -200,8 +204,6 @@ class PermissionSet:
         if not isinstance(value, (list, tuple)):
             raise MalformedPermission(f"perms must be an array, not {type(value).__name__}")
         return cls(Pattern.parse(entry) for entry in value)
-
-    parse = from_claim
 
     @property
     def grants(self) -> tuple[Pattern, ...]:
@@ -232,15 +234,15 @@ class PermissionSet:
 
     def decide_action(self, resource: str, scope: str, action: str) -> Decision:
         """An action request (spec 4.2): only patterns covering every field count."""
-        _name(resource, "resource")
-        _name(action, "action")
+        _require_name(resource, "resource")
+        _require_name(action, "action")
         return self._decide(resource, _scope_rank(scope), action, None)
 
     def decide_field(self, resource: str, scope: str, action: str, field: str) -> Decision:
         """A field request (spec 4.1)."""
-        _name(resource, "resource")
-        _name(action, "action")
-        _name(field, "field")
+        _require_name(resource, "resource")
+        _require_name(action, "action")
+        _require_name(field, "field")
         return self._decide(resource, _scope_rank(scope), action, field)
 
     def _decide(self, resource: str, rank: int, action: str, field: str | None) -> Decision:
@@ -265,7 +267,7 @@ class PermissionSet:
     def allows_field(self, resource: str, scope: str, action: str, field: str) -> bool:
         return self.decide_field(resource, scope, action, field).allowed
 
-    def scopes_for(self, resource: str, action: str) -> tuple[str, ...]:
+    def scopes_for(self, resource: str, action: str) -> tuple[Scope, ...]:
         """The request scopes at which the action is allowed, narrowest first."""
         return tuple(scope for scope in SCOPES if self.allows_action(resource, scope, action))
 

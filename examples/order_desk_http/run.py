@@ -17,69 +17,35 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
-import socket
 import sys
-import tempfile
-import threading
-import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
 import anyio
-import uvicorn
-import yaml
 
 from gatehouse_issuer.client import TokenClient
 from gatehouse_issuer.keys import generate_es256, jwk_thumbprint, public_jwk
 from gatehouse_issuer.server import build_issuer, create_app, load_config
 from gatehouse_issuer.server.audit import JsonlSink
 
+from ..support import Background, free_port, make_workdir, print_gatehouse_log, quiet_sdk_loggers, read_jsonl, write_config
 from .agent import SupportBot
 from .server import build_server
 
 HERE = Path(__file__).parent
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def write_issuer_config(workdir: Path, issuer_port: int, mcp_port: int, agent_key: Any) -> Path:
+    """The example's issuer.yaml, with the agent's public key. Its private key stays with the agent."""
 
+    def add_agent_key(raw: dict[str, Any]) -> None:
+        raw["agents"]["support-bot"]["jwk"] = {
+            **public_jwk(agent_key), "kid": jwk_thumbprint(public_jwk(agent_key)), "alg": "ES256", "use": "sig",
+        }
 
-class Background:
-    """A uvicorn server on a thread, for the length of the demo."""
-
-    def __init__(self, app: Any, port: int) -> None:
-        config = uvicorn.Config(app, host="127.0.0.1", port=port, access_log=False, log_level="warning", lifespan="on")
-        self.server = uvicorn.Server(config)
-        self.thread = threading.Thread(target=self.server.run, daemon=True)
-
-    def __enter__(self) -> Background:
-        self.thread.start()
-        deadline = time.monotonic() + 10
-        while not self.server.started:
-            if time.monotonic() > deadline or not self.thread.is_alive():
-                raise RuntimeError("a demo server didn't start")
-            time.sleep(0.02)
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self.server.should_exit = True
-        self.thread.join(timeout=10)
-
-
-def write_config(workdir: Path, issuer_port: int, mcp_port: int, agent_key: Any) -> Path:
-    text = (HERE / "issuer.yaml").read_text()
-    text = text.replace("127.0.0.1:8000", f"127.0.0.1:{issuer_port}").replace("127.0.0.1:8001", f"127.0.0.1:{mcp_port}")
-    raw = yaml.safe_load(text)
-    raw["agents"]["support-bot"]["jwk"] = {
-        **public_jwk(agent_key), "kid": jwk_thumbprint(public_jwk(agent_key)), "alg": "ES256", "use": "sig",
-    }
-    path = workdir / "issuer.yaml"
-    path.write_text(yaml.safe_dump(raw, sort_keys=False))
-    return path
+    return write_config(HERE / "issuer.yaml", workdir, issuer_port, mcp_port, edit=add_agent_key)
 
 
 def make_approver(mode: str) -> Callable[..., bool]:
@@ -106,7 +72,7 @@ def run(*, workdir: Path, approve: str = "ask", issuer_port: int | None = None, 
     agent_audience = "http://127.0.0.1:8100"
 
     agent_key = generate_es256()
-    config = load_config(write_config(workdir, issuer_port, mcp_port, agent_key), dev=True)
+    config = load_config(write_issuer_config(workdir, issuer_port, mcp_port, agent_key), dev=True)
     issuer = build_issuer(config, audit=JsonlSink(workdir / "issuer-audit.jsonl"))
     gatehouse_log = workdir / "gatehouse-audit.jsonl"
     mcp = build_server(issuer=issuer_url, resource=mcp_url, audit_path=str(gatehouse_log), approver=make_approver(approve))
@@ -130,8 +96,8 @@ def run(*, workdir: Path, approve: str = "ask", issuer_port: int | None = None, 
         bot = SupportBot(issuer_url, mcp_url, agent_key)
         steps = anyio.run(bot.handle, user.access_token)
 
-    gatehouse_lines = [json.loads(line) for line in gatehouse_log.read_text().splitlines()]
-    issuer_lines = [json.loads(line) for line in (workdir / "issuer-audit.jsonl").read_text().splitlines()]
+    gatehouse_lines = read_jsonl(gatehouse_log)
+    issuer_lines = read_jsonl(workdir / "issuer-audit.jsonl")
     if not quiet:
         report(steps, forwarded_status, gatehouse_lines, issuer_lines)
     return {"steps": steps, "forwarded_status": forwarded_status, "gatehouse": gatehouse_lines, "issuer": issuer_lines}
@@ -146,11 +112,7 @@ def report(steps, forwarded_status, gatehouse_lines, issuer_lines) -> None:
         text = " ".join(step.text.split())
         print(f"  {step.tool}({json.dumps(step.arguments)}){pin}: {mark}: {text[:110]}")
 
-    print("\nThe order desk's audit log (mcp-gatehouse), one line per call:")
-    for line in gatehouse_lines:
-        caller = line.get("caller", {})
-        reason = f"  {line['reason']}" if "reason" in line else ""
-        print(f"  {line['tool']:<13} {line['outcome']:<7} for {caller.get('subject')!r} via {caller.get('client_id')!r}{reason}")
+    print_gatehouse_log("\nThe order desk's audit log (mcp-gatehouse), one line per call:", gatehouse_lines)
 
     print("\nThe issuer's audit log:")
     for line in issuer_lines:
@@ -169,17 +131,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="who approves the cancel: a person at this terminal (ask), or a stand-in")
     parser.add_argument("--workdir", help="where the config, keys and audit logs go (default: a temp dir)")
     args = parser.parse_args(argv)
-    # The SDK and its HTTP client log every request at INFO; the demo prints its own story.
-    logging.basicConfig(level=logging.WARNING)
-    for name in ("mcp", "httpx2", "httpx"):
-        logging.getLogger(name).setLevel(logging.ERROR)
-    if args.workdir:
-        workdir = Path(args.workdir)
-        workdir.mkdir(parents=True, exist_ok=True)
-    else:
-        workdir = Path(tempfile.mkdtemp(prefix="gatehouse-issuer-demo-"))
-    print(f"working in {workdir}", file=sys.stderr)
-    run(workdir=workdir, approve=args.approve)
+    quiet_sdk_loggers()
+    run(workdir=make_workdir(args.workdir, "gatehouse-issuer-demo-"), approve=args.approve)
     return 0
 
 

@@ -20,7 +20,9 @@ from typing import Any, Callable
 import jwt
 from jwt import exceptions as jwt_errors
 
-from ...jwks import JWKSCache, KeySource, KeyUnavailable, UnknownKey, _fetch, _to_thread, check_fetch_url
+from ..._http import Fetch, check_fetch_url, to_thread
+from ..._http import fetch as fetch_url
+from ...jwks import JWKSCache, KeySource, KeyUnavailable, UnknownKey
 from . import UpstreamIdentity, UpstreamRejected
 
 __all__ = ["OidcUpstream"]
@@ -50,7 +52,7 @@ class OidcUpstream:
         keys: KeySource | None = None,
         leeway: int = 30,
         clock: Callable[[], float] = time.time,
-        fetch: Callable[[str, float, int], bytes] | None = None,
+        fetch: Fetch | None = None,
     ) -> None:
         bad = set(algorithms) - set(ASYMMETRIC)
         if bad or not algorithms:
@@ -60,7 +62,7 @@ class OidcUpstream:
         self.algorithms = tuple(algorithms)
         self.leeway = leeway
         self._clock = clock
-        self._fetch = fetch or _fetch
+        self._fetch = fetch or fetch_url
         self._keys = keys
         self._jwks_url = jwks_url
         self._lock = threading.Lock()
@@ -98,7 +100,7 @@ class OidcUpstream:
         typ = header.get("typ")
         if isinstance(typ, str) and typ.lower() in ("at+jwt", "application/at+jwt"):
             raise UpstreamRejected("an access token is not an ID token")
-        keys = self._keys or await _to_thread(self._discover)
+        keys = self._keys or await to_thread(self._discover)
         try:
             key = await keys.aget(header.get("kid"))
         except UnknownKey:

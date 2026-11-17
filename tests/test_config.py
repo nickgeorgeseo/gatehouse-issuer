@@ -1,5 +1,5 @@
-"""Step 4: config parsing fails closed, reloads keep the last good
-directory, and dev mode is marked and contained."""
+"""Config parsing fails closed, reloads keep the last good directory, and
+dev mode is marked and contained."""
 
 from __future__ import annotations
 
@@ -183,6 +183,21 @@ def test_dev_mode_generates_keys_and_marks_every_token(raw, tmp_path):
         TokenValidator("http://localhost:8001", AGENT_AUD, keys=keys, dev=False).verify(body["access_token"])
     assert TokenValidator("http://localhost:8001", AGENT_AUD, keys=keys, dev=True).verify(body["access_token"]).dev
     assert all(e.get("dev") is True for e in audit)
+
+
+def test_dev_mode_keeps_its_keys_and_sessions_apart(raw, tmp_path):
+    """What dev mode generated (its signing key, sessions the fake provider
+    started) is never what a production run in the same folder uses."""
+    path = dev_config(tmp_path, raw)
+    dev = load_config(path, dev=True)
+    assert dev.data_dir == tmp_path / ".gatehouse-issuer" / "dev"
+    assert dev.keys_file.parent == dev.sqlite_path.parent == dev.upstream.key_file.parent == dev.data_dir
+    build_issuer(dev, audit=CallableSink(lambda r: None))
+    production = parse(raw, tmp_path)
+    assert production.keys_file == tmp_path / ".gatehouse-issuer" / "keys.json"
+    assert production.sqlite_path == tmp_path / ".gatehouse-issuer" / "issuer.db"
+    with pytest.raises(KeyFileError, match="keys init"):
+        build_issuer(production, audit=CallableSink(lambda r: None))
 
 
 def test_outside_dev_mode_a_missing_key_file_refuses_to_start(raw, tmp_path):

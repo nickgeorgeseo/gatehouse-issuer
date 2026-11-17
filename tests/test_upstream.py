@@ -1,4 +1,4 @@
-"""Step 4: the OIDC upstream, the Firebase preset and discovery."""
+"""The OIDC upstream, the Firebase preset and discovery."""
 
 from __future__ import annotations
 

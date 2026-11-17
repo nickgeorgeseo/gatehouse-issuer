@@ -28,15 +28,17 @@ An access token is a JWT signed ES256, with header ``typ: at+jwt``
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from .permissions import PERMS_VERSION
+from .permsets import PermsRef
 
 __all__ = [
     "ACCESS_TOKEN_TYP",
     "AuthorizationDetail",
     "KNOWN_CLAIMS",
+    "MAX_LEEWAY",
     "MAX_TOKEN_BYTES",
     "REQUIRED_CLAIMS",
     "AccessTokenClaims",
@@ -53,6 +55,9 @@ KNOWN_CLAIMS = frozenset(REQUIRED_CLAIMS + OPTIONAL_CLAIMS)
 #: The issuance size budget (design G11). A token over it is refused when
 #: minted, with a clear error, rather than cut short by some proxy later.
 MAX_TOKEN_BYTES = 8192
+
+#: The most clock skew a validator may allow on ``exp``, ``nbf`` and ``iat``.
+MAX_LEEWAY = 300
 
 _NAME = re.compile(r"[a-z0-9_]+", re.ASCII)
 _DETAIL_KEYS = frozenset({"type", "identifier", "actions"})
@@ -155,8 +160,8 @@ class AccessTokenClaims:
     act: Mapping[str, str] | None = None
     authorization_details: tuple[AuthorizationDetail, ...] | None = None
     dev: bool = False
-    nbf: int | None = field(default=None)
-    perms_ref: Mapping[str, Any] | None = None
+    nbf: int | None = None
+    perms_ref: PermsRef | None = None
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -177,7 +182,7 @@ class AccessTokenClaims:
         payload["perms"] = list(self.perms)
         payload["perms_v"] = PERMS_VERSION
         if self.perms_ref is not None:
-            payload["perms_ref"] = {"sets": list(self.perms_ref["sets"]), "v": self.perms_ref["v"]}
+            payload["perms_ref"] = self.perms_ref.to_claim()
         if self.act is not None:
             payload["act"] = dict(self.act)
         if self.authorization_details:

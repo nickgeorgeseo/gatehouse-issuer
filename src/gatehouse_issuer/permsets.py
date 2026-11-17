@@ -23,7 +23,6 @@ The document is public, like the JWKS (B37), at
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import http.client
 import json
@@ -31,13 +30,14 @@ import re
 import threading
 import time
 import urllib.error
-import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
 
-from ._jose import Malformed, loads_object
+from ._http import Fetch, check_fetch_url, check_positive, issuer_url, to_thread
+from ._http import fetch as fetch_url
+from ._jose import Malformed, b64url_decode, b64url_encode, loads_object
 from .permissions import PERMS_VERSION, MalformedPermission, PermissionSet
 
 __all__ = [
@@ -58,8 +58,6 @@ _VERSION = re.compile(r"[A-Za-z0-9_-]{43}")
 _MAX_SETS = 256
 _MAX_NAME = 128
 _MAX_DOCUMENT = 512 * 1024
-
-Fetcher = Callable[[str, float, int], bytes]
 
 
 class SetsUnavailable(Exception):
@@ -95,16 +93,16 @@ def parse_perms_ref(value: Any) -> PermsRef:
     return PermsRef(tuple(sets), version)
 
 
+def is_version(text: str) -> bool:
+    """Whether ``text`` has a version's shape: 43 characters of base64url."""
+    return bool(_VERSION.fullmatch(text))
+
+
 def _canonical(version: str) -> bool:
     try:
-        raw = base64.urlsafe_b64decode(version + "=")
-    except ValueError:  # pragma: no cover - the pattern already rules this out
+        return len(b64url_decode(version)) == 32
+    except Malformed:
         return False
-    return len(raw) == 32 and _b64(raw) == version
-
-
-def _b64(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def encode_document(sets: Mapping[str, PermissionSet]) -> bytes:
@@ -114,7 +112,7 @@ def encode_document(sets: Mapping[str, PermissionSet]) -> bytes:
 
 
 def document_version(body: bytes) -> str:
-    return _b64(hashlib.sha256(body).digest())
+    return b64url_encode(hashlib.sha256(body).digest())
 
 
 def parse_document(body: bytes, version: str) -> Mapping[str, PermissionSet]:
@@ -182,19 +180,6 @@ class StaticPermissionSets:
         return self.get(version)
 
 
-def _fetch(url: str, timeout: float, max_bytes: int) -> bytes:
-    from .jwks import _OPENER
-
-    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "gatehouse-issuer"})
-    with _OPENER.open(request, timeout=timeout) as response:
-        if response.status != 200:
-            raise OSError(f"permission-set fetch returned {response.status}")
-        body = response.read(max_bytes + 1)
-    if len(body) > max_bytes:
-        raise OSError("permission-set document too large")
-    return body
-
-
 class PermissionSetCache:
     """Documents fetched from ``<issuer>/permission-sets/<v>`` and kept: a
     version never changes, so a good one is kept until it's the least
@@ -210,29 +195,27 @@ class PermissionSetCache:
         max_bytes: int = _MAX_DOCUMENT,
         max_entries: int = 64,
         retry_seconds: float = 5,
-        fetch: Fetcher | None = None,
+        fetch: Fetch | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        from .jwks import check_fetch_url, check_positive
-
         for name, value, zero in (("timeout", timeout, False), ("max_bytes", max_bytes, False),
                                   ("max_entries", max_entries, False), ("retry_seconds", retry_seconds, True)):
             check_positive(name, value, zero=zero)
-        self.base_url = check_fetch_url(base_url or issuer.rstrip("/") + PERMISSION_SETS_PATH)
+        self.base_url = check_fetch_url(base_url or issuer_url(issuer, PERMISSION_SETS_PATH))
         if not self.base_url.endswith("/"):
             self.base_url += "/"
         self._timeout = timeout
         self._max_bytes = max_bytes
         self._max_entries = max_entries
         self._retry = retry_seconds
-        self._fetch = fetch or _fetch
+        self._fetch = fetch or fetch_url
         self._clock = clock
         self._lock = threading.Lock()
         self._sets: OrderedDict[str, Mapping[str, PermissionSet]] = OrderedDict()
         self._failed: dict[str, float] = {}
 
     def get(self, version: str) -> Mapping[str, PermissionSet]:
-        if not _VERSION.fullmatch(version):
+        if not is_version(version):
             raise SetsUnavailable("not a version")
         with self._lock:
             if version in self._sets:
@@ -260,6 +243,4 @@ class PermissionSetCache:
         return sets
 
     async def aget(self, version: str) -> Mapping[str, PermissionSet]:
-        from .jwks import _to_thread
-
-        return await _to_thread(self.get, version)
+        return await to_thread(self.get, version)

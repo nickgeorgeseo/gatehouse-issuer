@@ -1,45 +1,34 @@
-"""Step B of phase 3: the revocation list, strict mode without a key (B32 to B35)."""
+"""The revocation list: strict mode without a key (B32 to B35)."""
 
 from __future__ import annotations
 
-import base64
-import json
 import threading
 import time
 
 import anyio
 import pytest
 
-from gatehouse_issuer import ConfigurationError, InvalidToken, RevocationList, TokenValidator
+from gatehouse_issuer import ConfigurationError, InvalidToken, RevocationList
 from gatehouse_issuer.jwks import StaticKeys
-from gatehouse_issuer.keys import b64url, sign_jwt
+from gatehouse_issuer.keys import b64url, generate_es256, sign_jwt
 from gatehouse_issuer.revocations import REVOCATIONS_TYP, Refused, parse_revocation_list
 from gatehouse_issuer.server import ConfigError, parse_config
 
-from .conftest import ISSUER as V_ISSUER
-from .conftest import MCP as V_MCP
 from .server_support import API, ISSUER, MCP, Harness, base_config
-
-
-class Clock:
-    def __init__(self, now: float | None = None) -> None:
-        self.now = time.time() if now is None else now
-
-    def __call__(self) -> float:
-        return self.now
+from .support import ISS, Clock, claims_of
 
 
 def signed_list(minter, *, iat=None, since=None, sids=None, clients=None, header=None, **extra):
     now = int(time.time()) if iat is None else iat
     begins = (now if isinstance(now, int) else int(time.time())) - 330
-    payload = {"iss": V_ISSUER, "iat": now, "since": begins if since is None else since,
+    payload = {"iss": ISS, "iat": now, "since": begins if since is None else since,
                "sids": [] if sids is None else sids, "clients": {} if clients is None else clients, **extra}
     payload = {k: v for k, v in payload.items() if v is not ...}
     return sign_jwt({"typ": REVOCATIONS_TYP, **(header or {})}, payload, ring=minter.ring, now=int(time.time()))
 
 
 def parse(minter, text, now=None):
-    return parse_revocation_list(text, issuer=V_ISSUER, keys=minter.keys, now=int(time.time()) if now is None else now)
+    return parse_revocation_list(text, issuer=ISS, keys=minter.keys, now=int(time.time()) if now is None else now)
 
 
 # --- the list's format --------------------------------------------------------------------------
@@ -66,7 +55,7 @@ def test_a_good_list_parses(minter):
     lambda m: signed_list(m, since="0"),
     lambda m: signed_list(m, header={"jku": "https://evil.example.com"}),
     lambda m: signed_list(m).rsplit(".", 1)[0] + "." + b64url(b"\0" * 64),
-    lambda m: m.raw({"alg": "none", "typ": REVOCATIONS_TYP, "kid": "x"}, {"iss": V_ISSUER}),
+    lambda m: m.raw({"alg": "none", "typ": REVOCATIONS_TYP, "kid": "x"}, {"iss": ISS}),
     lambda m: "not.a.list",
     lambda m: "é.é.é",
 ])
@@ -82,7 +71,7 @@ def test_an_access_token_is_never_a_list(minter):
 
 def test_a_list_is_never_an_access_token(minter):
     with pytest.raises(InvalidToken) as info:
-        TokenValidator(V_ISSUER, V_MCP, keys=minter.keys).verify(signed_list(minter))
+        minter.validator().verify(signed_list(minter))
     assert info.value.reason == "not an access token (typ)"
 
 
@@ -109,7 +98,7 @@ class Served:
 def strict(minter, clock=None, **kwargs):
     clock = clock or Clock()
     served = Served(minter, clock)
-    rl = RevocationList(V_ISSUER, keys=minter.keys, fetch=served, clock=clock, **kwargs)
+    rl = RevocationList(ISS, keys=minter.keys, fetch=served, clock=clock, **kwargs)
     return rl, served, clock
 
 
@@ -152,7 +141,7 @@ def test_no_list_yet_and_the_issuer_down_refuses(minter):
 @pytest.mark.parametrize("kwargs", [{"max_stale": 0}, {"max_stale": 61}, {"poll_seconds": 30}, {"poll_seconds": 0}])
 def test_the_list_must_stay_fresh(minter, kwargs):
     with pytest.raises(ValueError):
-        RevocationList(V_ISSUER, keys=minter.keys, **kwargs)
+        RevocationList(ISS, keys=minter.keys, **kwargs)
 
 
 def test_the_list_is_fetched_over_https_only(minter):
@@ -173,7 +162,7 @@ def test_while_one_thread_fetches_the_others_use_the_list_in_hand(minter):
         first[0] = False
         return served(url, timeout, max_bytes)
 
-    rl = RevocationList(V_ISSUER, keys=minter.keys, fetch=slow, clock=clock)
+    rl = RevocationList(ISS, keys=minter.keys, fetch=slow, clock=clock)
     rl.current()
     clock.now += 6
     worker = threading.Thread(target=rl.current)
@@ -191,7 +180,7 @@ def test_while_one_thread_fetches_the_others_use_the_list_in_hand(minter):
 
 def test_a_revoked_session_is_refused(minter):
     rl, served, _ = strict(minter)
-    v = TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, revocations=rl)
+    v = minter.validator(revocations=rl)
     token = minter.token()
     assert v.verify(token)
     served.sids = ["s-1"]
@@ -205,7 +194,7 @@ def test_a_removed_clients_older_tokens_are_refused_and_newer_ones_pass(minter):
     rl, served, _ = strict(minter)
     now = int(time.time())
     served.clients = {"web": now}
-    v = TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, revocations=rl)
+    v = minter.validator(revocations=rl)
     with pytest.raises(InvalidToken) as info:
         v.verify(minter.token(iat=now))
     assert info.value.reason == "client removed"
@@ -218,7 +207,7 @@ def test_a_token_older_than_the_list_is_refused(minter):
     rl, served, clock = strict(minter)
     now = int(clock.now)
     served.since = now - 330
-    v = TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, revocations=rl, leeway=300, clock=clock)
+    v = minter.validator(revocations=rl, leeway=300, clock=clock)
     old = minter.token(iat=now - 400, nbf=now - 400, exp=now - 100)  # expired 100 s ago: inside 300 s of leeway
     with pytest.raises(InvalidToken) as info:
         v.verify(old)
@@ -229,7 +218,7 @@ def test_a_token_older_than_the_list_is_refused(minter):
 def test_async_check(minter):
     rl, served, _ = strict(minter)
     served.sids = ["s-1"]
-    v = TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, revocations=rl)
+    v = minter.validator(revocations=rl)
     with pytest.raises(InvalidToken) as info:
         anyio.run(v.averify, minter.token())
     assert info.value.reason == "session revoked"
@@ -237,8 +226,7 @@ def test_async_check(minter):
 
 def test_another_issuers_list_is_a_configuration_error(minter):
     with pytest.raises(ConfigurationError):
-        TokenValidator(V_ISSUER, V_MCP, keys=minter.keys,
-                       revocations=RevocationList("https://other.example.com", keys=minter.keys))
+        minter.validator(revocations=RevocationList("https://other.example.com", keys=minter.keys))
 
 
 # --- the issuer ---------------------------------------------------------------------------------
@@ -249,27 +237,20 @@ def h(tmp_path):
     return Harness(tmp_path, overrides={"revocations": {"enabled": True}})
 
 
-def claims_of(token):
-    payload = token.split(".")[1]
-    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-
-
 def listed(h):
-    h.issuer._revocation_list = None  # past the 5 s reuse, for the test
+    h.issuer.reconciler.forget()  # past the 5 s reuse, for the test
     r = h.http.get("/revocations")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("application/jwt")
     assert r.headers["cache-control"] == "no-store"
-    keys = StaticKeys(h.http.get("/.well-known/jwks.json").json())
-    return parse_revocation_list(r.text, issuer=ISSUER, keys=keys, now=int(time.time()))
+    return parse_revocation_list(r.text, issuer=ISSUER, keys=h.published_keys(), now=int(time.time()))
 
 
 def through(h):
     def fetch(url, timeout, max_bytes):
-        h.issuer._revocation_list = None
+        h.issuer.reconciler.forget()
         return h.http.get("/revocations").content
-    return RevocationList(ISSUER, keys=StaticKeys(h.http.get("/.well-known/jwks.json").json()), fetch=fetch,
-                          poll_seconds=0.001, max_stale=30)
+    return RevocationList(ISSUER, keys=h.published_keys(), fetch=fetch, poll_seconds=0.001, max_stale=30)
 
 
 def test_the_list_is_off_by_default(tmp_path):
@@ -277,8 +258,7 @@ def test_the_list_is_off_by_default(tmp_path):
 
 
 def test_the_section_is_checked(tmp_path):
-    raw = base_config(*(__import__("gatehouse_issuer.keys", fromlist=["generate_es256"]).generate_es256()
-                        for _ in range(2)))
+    raw = base_config(generate_es256(), generate_es256())
     raw["revocations"] = {"enabled": "yes"}
     with pytest.raises(ConfigError, match="true or false"):
         parse_config(raw, base_dir=tmp_path)
@@ -324,9 +304,9 @@ def test_old_revocations_drop_off_the_list(tmp_path):
     h.post("/revoke", {"token": body["refresh_token"], "client_id": "web"})
     assert sid in listed(h).sids
     clock.now += 331  # access lifetime 300 s plus 30 s leeway: no token from it can be live
-    h.issuer._revocation_list = None
+    h.issuer.reconciler.forget()
     r = h.http.get("/revocations")
-    keys = StaticKeys(h.http.get("/.well-known/jwks.json").json())
+    keys = h.published_keys()
     assert sid not in parse_revocation_list(r.text, issuer=ISSUER, keys=keys, now=int(clock.now)).sids
 
 
@@ -388,7 +368,7 @@ def test_a_metadata_client_the_policy_no_longer_accepts_has_its_sessions_revoked
     session = h.issuer.sessions.create_session(
         member_id="alice", client_id="https://app.example.com/client.json", audience=MCP, scope="", upstream_claims={},
         now=now, expires_at=now + 3600)
-    h.issuer._reconciled = None  # as after a reload
+    h.issuer.reconciler.forget()  # as after a reload
     assert session.sid in listed(h).sids
     assert any(e["reason"] == "client_metadata no longer accepts this client" for e in h.events("session_revoked"))
 
@@ -407,3 +387,13 @@ def test_the_list_needs_a_signing_key(tmp_path):
         h.issuer.keys.revoke(record.kid, int(time.time()))
     r = h.http.get("/revocations")
     assert r.status_code == 503
+
+
+def test_a_list_with_no_keys_of_its_own_uses_the_validators(minter):
+    revocations = RevocationList(ISS)
+    validator = minter.validator(revocations=revocations)
+    assert revocations.keys is validator.keys, "one key source, so one JWKS cache"
+    given = StaticKeys({"keys": []})
+    separate = RevocationList(ISS, keys=given)
+    minter.validator(revocations=separate)
+    assert separate.keys is given, "keys given to the list are kept"

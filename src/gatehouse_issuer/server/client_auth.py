@@ -16,9 +16,9 @@ impersonate the client. Services send the JWT as ``client_assertion``
 (``client_credentials``); agents send it as the ``actor_token`` of a token
 exchange.
 
-:class:`ClientAuthenticator` is the protocol, so phase 2 can add methods
-(``client_secret_basic`` for clients that can't hold a key, mTLS) next to
-this one.
+:class:`ClientAuthenticator` is the protocol another method
+(``client_secret_basic`` for clients that can't hold a key, mTLS) would
+implement next to this one.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from jwt import exceptions as jwt_errors
 
 from ..jwks import KeySource, KeyUnavailable, UnknownKey
 from .membership import CLIENT_ASSERTION_ALGS
-from .sessions import SessionStore
+from .store import SessionStore
 
 __all__ = ["ASSERTION_TYPE", "AssertionRejected", "ClientAuthenticator", "PrivateKeyJwtAuthenticator", "VerifiedAssertion"]
 

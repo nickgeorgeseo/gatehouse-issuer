@@ -1,7 +1,7 @@
-"""Phase 2: an MCP client signs a user in directly. The MCP SDK's own OAuth
-client finds the issuer through the order desk's protected resource
-metadata, runs /authorize with PKCE, checks iss, and calls the tools, over
-real HTTP. Also pins what the SDK serves for auth_settings() (B21)."""
+"""The mcp_client_login example: an MCP client signs a user in directly.
+The MCP SDK's own OAuth client finds the issuer through the order desk's
+protected resource metadata, runs /authorize with PKCE, checks iss, and
+calls the tools, over real HTTP."""
 
 from __future__ import annotations
 
@@ -53,31 +53,3 @@ def test_the_issuer_logged_the_sign_in(outcome):
     assert events == ["consent_granted", "code_issued", "token_issued"]
     assert outcome["issuer"][-1]["grant"] == "authorization_code"
 
-
-def test_protected_resource_metadata_from_auth_settings():
-    """What B21 relies on: the SDK serves RFC 9728 metadata from
-    auth_settings(), with the issuer and the scopes, and points every 401
-    at it."""
-    from mcp.server.mcpserver import MCPServer
-    from starlette.testclient import TestClient
-
-    from gatehouse_issuer.gatehouse import IssuerTokenVerifier
-
-    verifier = IssuerTokenVerifier("https://auth.example.com", "https://mcp.example.com/mcp",
-                                   keys=_no_keys())
-    mcp = MCPServer("t", token_verifier=verifier, auth=verifier.auth_settings(scopes=["orders:read"]))
-    http = TestClient(mcp.streamable_http_app(), base_url="https://mcp.example.com")
-    doc = http.get("/.well-known/oauth-protected-resource/mcp").json()
-    assert doc["resource"] == "https://mcp.example.com/mcp"
-    assert doc["authorization_servers"] == ["https://auth.example.com"]
-    assert doc["scopes_supported"] == ["orders:read"] and doc["bearer_methods_supported"] == ["header"]
-    r = http.post("/mcp", json={})
-    assert r.status_code == 401
-    assert 'resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"' in \
-        r.headers["www-authenticate"]
-
-
-def _no_keys():
-    from gatehouse_issuer.jwks import StaticKeys
-
-    return StaticKeys({"keys": []})

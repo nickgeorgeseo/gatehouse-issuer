@@ -96,7 +96,7 @@ JWKS = {
 
 
 def document(sets: dict[str, list[str]]) -> tuple[str, str]:
-    body = encode_document({name: PermissionSet.parse(p) for name, p in sets.items()})
+    body = encode_document({name: PermissionSet.from_claim(p) for name, p in sets.items()})
     return document_version(body), body.decode("utf-8")
 
 
