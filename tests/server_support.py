@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import secrets
 import time
 from pathlib import Path
@@ -29,6 +30,9 @@ MCP = "https://mcp.example.com"
 API = "https://api.example.com"
 IDP = "https://idp.example.com"
 IDP_CLIENT = "web-idp"
+
+#: Set to a DSN (password in PGPASSWORD) to run the server tests on Postgres.
+POSTGRES = os.environ.get("GATEHOUSE_ISSUER_TEST_POSTGRES") or None
 
 EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 ID_TOKEN = "urn:ietf:params:oauth:token-type:id_token"
@@ -104,6 +108,9 @@ class Harness:
         self.raw = base_config(self.agent_key, self.service_key)
         for key, value in (overrides or {}).items():
             self.raw[key] = value
+        if POSTGRES and "store" not in self.raw:
+            # The whole server suite runs on Postgres too: one fresh schema per harness.
+            self.raw["store"] = {"postgres": POSTGRES, "schema": "t_" + secrets.token_hex(8)}
         self.config_path = tmp / "issuer.yaml"
         self.write_config(self.raw)
         self.config = load_config(self.config_path, dev=dev)

@@ -24,6 +24,7 @@ from __future__ import annotations
 import importlib
 import ipaddress
 import os
+import re
 import sys
 import threading
 import time
@@ -158,6 +159,9 @@ class IssuerConfig:
     dev: bool
     source: Path | None = None
     cookies: CookieSettings = CookieSettings()
+    postgres_dsn: str | None = None
+    """``store.postgres``: the store is Postgres, not SQLite (B20)."""
+    store_schema: str | None = None
 
     @property
     def token_endpoint(self) -> str:
@@ -364,7 +368,23 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         raise ConfigError("keys.jwks_cache_seconds must be between 60 and 3600")
 
     store = _mapping(raw.get("store"), "store")
-    _only(store, {"sqlite"}, "store")
+    _only(store, {"sqlite", "postgres", "schema"}, "store")
+    postgres = store.get("postgres")
+    if postgres is not None:
+        from .postgres import dsn_has_password
+
+        if "sqlite" in store:
+            raise ConfigError("store: give sqlite or postgres, not both")
+        if not isinstance(postgres, str) or not postgres:
+            raise ConfigError("store.postgres must be a Postgres connection string")
+        if dsn_has_password(postgres):
+            raise ConfigError("store.postgres: keep the password out of the config; use PGPASSWORD, ~/.pgpass or IAM")
+    schema = store.get("schema")
+    if schema is not None:
+        if postgres is None:
+            raise ConfigError("store.schema is for the Postgres store")
+        if not isinstance(schema, str) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
+            raise ConfigError("store.schema must be a lower-case SQL identifier")
 
     t = _mapping(raw.get("tokens"), "tokens")
     _only(t, TokenSettings.__dataclass_fields__, "tokens")
@@ -419,6 +439,8 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         dev=dev,
         source=source,
         cookies=_cookies(raw.get("cookies"), issuer, directory, dev),
+        postgres_dsn=postgres,
+        store_schema=schema,
     )
 
 

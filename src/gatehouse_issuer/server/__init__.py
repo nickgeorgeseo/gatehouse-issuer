@@ -39,6 +39,7 @@ __all__ = [
     "create_app",
     "key_ring",
     "load_config",
+    "store_for",
     "parse_config",
     "upstream_for",
 ]
@@ -55,6 +56,15 @@ def key_ring(config: IssuerConfig, *, create: bool = False) -> KeyRing:
     else:
         backend = LocalFileKeyBackend(path)
     return KeyRing(backend, retain_seconds=config.retain_seconds, publish_lead_seconds=config.jwks_cache_seconds)
+
+
+def store_for(config: IssuerConfig) -> Any:
+    """The store the config names: SQLite by default, or Postgres (B20)."""
+    if config.postgres_dsn is not None:
+        from .postgres import PostgresStore
+
+        return PostgresStore(config.postgres_dsn, schema=config.store_schema)
+    return SqliteSessionStore(config.sqlite_path)
 
 
 def upstream_for(config: IssuerConfig) -> Upstream:
@@ -88,7 +98,7 @@ def build_issuer(
     return Issuer(
         config,
         keys=key_ring(config),
-        sessions=SqliteSessionStore(config.sqlite_path),
+        sessions=store_for(config),
         upstream=upstream or upstream_for(config),
         audit=audit or JsonlSink(config.audit_jsonl),
         hooks=list(config.admission) + list(hooks or []),

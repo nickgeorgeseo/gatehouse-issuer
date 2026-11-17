@@ -257,6 +257,11 @@ CREATE TABLE IF NOT EXISTS members (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS members_org ON members (org);
+CREATE TABLE IF NOT EXISTS signing_keys (
+    kid TEXT PRIMARY KEY,
+    record TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS consents (
     member_id TEXT NOT NULL,
     client_id TEXT NOT NULL,
@@ -484,6 +489,28 @@ class SqliteSessionStore:
     def ping(self) -> None:
         with self._lock:
             self._db.execute("SELECT 1").fetchone()
+
+    @property
+    def member_store(self) -> SqliteMemberStore:
+        """Members in this file, for ``membership: store`` (B19)."""
+        return SqliteMemberStore(self)
+
+    # --- signing-key records, for a KMS key backend (B20) -------------------------------
+
+    def key_records(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute("SELECT record FROM signing_keys ORDER BY created_at, kid").fetchall()
+        return [json.loads(r["record"]) for r in rows]
+
+    def put_key_record(self, kid: str, record: Mapping[str, Any], *, created_at: int) -> None:
+        with self._tx() as db:
+            db.execute("INSERT INTO signing_keys (kid, record, created_at) VALUES (?, ?, ?)"
+                       " ON CONFLICT (kid) DO UPDATE SET record = excluded.record",
+                       (kid, json.dumps(dict(record)), created_at))
+
+    def delete_key_record(self, kid: str) -> None:
+        with self._tx() as db:
+            db.execute("DELETE FROM signing_keys WHERE kid = ?", (kid,))
 
     # --- AuthorizationStore ------------------------------------------------------------
 

@@ -107,11 +107,11 @@ def cmd_keys(args: argparse.Namespace) -> int:
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
+    from . import store_for
     from .audit import JsonlSink, event
-    from .sessions import SqliteSessionStore
 
     config = _config(args)
-    store = SqliteSessionStore(config.sqlite_path)
+    store = store_for(config)
     audit = JsonlSink(config.audit_jsonl)
     now = int(time.time())
     if args.action == "list":
@@ -141,15 +141,15 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 def cmd_members(args: argparse.Namespace) -> int:
     """With ``membership: store``: seed the store from a YAML members list,
     checked exactly as the config's own members: would be (B19)."""
+    from . import store_for
     from .config import _read_yaml
     from .membership import parse_directory
-    from .sessions import SqliteMemberStore, SqliteSessionStore
 
     config = _config(args)
     if not config.directory.members_in_store:
         print("members live in the config (membership: yaml); edit members: there", file=sys.stderr)
         return 2
-    store = SqliteMemberStore(SqliteSessionStore(config.sqlite_path))
+    store = store_for(config).member_store
     if args.action == "list":
         for m in store.members():
             print(f"{m.id}  upstream={m.upstream_subject}  groups={','.join(m.groups) or '-'}  org={m.org or '-'}")

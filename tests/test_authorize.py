@@ -109,19 +109,25 @@ def test_a_second_scope_widens_only_up_to_the_clients_ceiling(flow):
     assert not perms.allows("order.own.cancel"), "orders:write would allow it, the client's ceiling doesn't"
 
 
-def test_refresh_keeps_the_ceilings_the_act_and_the_clients_lifetime(flow):
+def test_refresh_keeps_the_ceilings_and_the_act(flow):
     body = flow.tokens()
     sid = flow.h.validator(MCP).verify(body["access_token"]).claims["sid"]
-    session = flow.h.issuer.sessions.session(sid)
-    assert session.origin == "authorization_code"
+    assert flow.h.issuer.sessions.session(sid).origin == "authorization_code"
     r = flow.h.refresh(body["refresh_token"], client_id="partner", resource=MCP)
     assert r.status_code == 200, r.text
     token = flow.h.validator(MCP).verify(r.json()["access_token"])
     assert token.act == {"sub": "client:partner"} and not token.perms.allows("order.own.cancel")
-    row = flow.h.issuer.sessions._db.execute(
-        "SELECT expires_at - created_at AS life FROM refresh_tokens WHERE sid = ? ORDER BY created_at DESC LIMIT 1",
-        (sid,)).fetchone()
-    assert row["life"] == 7200, "the partner's refresh_idle_seconds (B17)"
+
+
+def test_refresh_uses_the_clients_own_idle_lifetime(tmp_path):
+    clock = Clock()
+    f = make_flow(tmp_path, clock=clock)
+    body = f.tokens()
+    clock.now += 3601  # past the issuer's 1-hour idle default
+    r = f.h.refresh(body["refresh_token"], client_id="partner")
+    assert r.status_code == 200, "the partner's refresh_idle_seconds is 7200 (B17)"
+    clock.now += 7201
+    assert f.h.refresh(r.json()["refresh_token"], client_id="partner").status_code == 400
 
 
 def test_consent_is_remembered(flow):

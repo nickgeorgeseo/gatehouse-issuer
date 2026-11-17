@@ -92,11 +92,9 @@ class Issuer:
         self._own_keys: KeySource = _RingKeys(keys, clock)
         self.authorizations: AuthorizationStore = authorizations or sessions  # type: ignore[assignment]
         if members is None and config.directory.members_in_store:
-            from .sessions import SqliteMemberStore, SqliteSessionStore
-
-            if not isinstance(sessions, SqliteSessionStore):
+            members = getattr(sessions, "member_store", None)
+            if members is None:
                 raise ValueError("membership: store needs a member store for this session store; pass members=")
-            members = SqliteMemberStore(sessions)
         self.members = members
         """Where members live with ``membership: store`` (B19); else ``None``."""
         self.documents = documents or MetadataDocuments(clock=clock)

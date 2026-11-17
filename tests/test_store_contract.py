@@ -1,0 +1,198 @@
+"""Phase 2: what the store must do, on SQLite and on Postgres (B20). The
+Postgres half runs when GATEHOUSE_ISSUER_TEST_POSTGRES names a database
+(password in PGPASSWORD); CI's postgres job sets it, and then the whole
+server suite runs on Postgres as well (tests/server_support.py)."""
+
+from __future__ import annotations
+
+import secrets
+import threading
+import time
+
+import pytest
+
+from gatehouse_issuer.server import ConfigError, parse_config
+from gatehouse_issuer.server.membership import Member
+from gatehouse_issuer.server.sessions import SqliteSessionStore
+
+from .server_support import POSTGRES, base_config
+
+
+def make_postgres():
+    from gatehouse_issuer.server.postgres import PostgresStore
+
+    return PostgresStore(POSTGRES, schema="c_" + secrets.token_hex(6), max_size=20)
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def store(request, tmp_path):
+    if request.param == "postgres":
+        if not POSTGRES:
+            pytest.skip("set GATEHOUSE_ISSUER_TEST_POSTGRES to run the Postgres store")
+        s = make_postgres()
+    else:
+        s = SqliteSessionStore(tmp_path / "s.db")
+    yield s
+    s.close()
+
+
+NOW = int(time.time())
+
+
+def session(store, member="alice", client="web"):
+    return store.create_session(member_id=member, client_id=client, audience="https://api.example.com", scope="",
+                                upstream_claims={"iss": "x", "sub": "y"}, now=NOW, expires_at=NOW + 3600)
+
+
+def test_refresh_rotation_and_reuse(store):
+    s = session(store)
+    first = store.issue_refresh(s.sid, "web", now=NOW, idle_seconds=600)
+    rotated = store.rotate_refresh(first, "web", now=NOW + 1, idle_seconds=600, grace_seconds=5)
+    assert rotated.status == "rotated" and rotated.refresh_token != first
+    assert store.rotate_refresh(first, "web", now=NOW + 2, idle_seconds=600, grace_seconds=5).status == "sibling"
+    assert store.rotate_refresh(first, "web", now=NOW + 20, idle_seconds=600, grace_seconds=5).status == "reused"
+    assert not store.session(s.sid).live(NOW + 21)
+    assert store.rotate_refresh(rotated.refresh_token, "web", now=NOW + 22, idle_seconds=600,
+                                grace_seconds=5).status == "revoked"
+    assert store.rotate_refresh("gir_nope", "web", now=NOW, idle_seconds=600, grace_seconds=5).status == "unknown"
+
+
+def test_a_refresh_token_belongs_to_its_client_and_expires(store):
+    s = session(store)
+    token = store.issue_refresh(s.sid, "web", now=NOW, idle_seconds=60)
+    assert store.rotate_refresh(token, "spa", now=NOW, idle_seconds=60, grace_seconds=5).status == "wrong_client"
+    assert store.rotate_refresh(token, "web", now=NOW + 61, idle_seconds=60, grace_seconds=5).status == "expired"
+    assert store.session_for_refresh(token)[1] == "web"
+
+
+def test_sessions_and_revocation(store):
+    a, b = session(store), session(store)
+    session(store, member="dana")
+    assert {x.sid for x in store.sessions(member_id="alice", now=NOW)} == {a.sid, b.sid}
+    assert store.revoke_session(a.sid, "test", now=NOW) and not store.revoke_session(a.sid, "test", now=NOW)
+    assert store.revoke_member("alice", "test", now=NOW) == [b.sid]
+    assert store.sessions(member_id="alice", now=NOW) == []
+    assert len(store.sessions(member_id="alice", now=NOW, include_dead=True)) == 2
+    assert store.session("s_nope") is None
+
+
+def test_an_assertion_is_spent_once(store):
+    assert store.spend_assertion("bot", "j1", expires_at=NOW + 60, now=NOW)
+    assert not store.spend_assertion("bot", "j1", expires_at=NOW + 60, now=NOW)
+    assert store.spend_assertion("other", "j1", expires_at=NOW + 60, now=NOW)
+
+
+def test_pending_requests_codes_and_consents(store):
+    handle = store.create_pending(binding="b", request={"client_id": "c"}, upstream={"nonce": "n"}, state="st",
+                                  now=NOW, expires_at=NOW + 600)
+    assert store.pending(handle).request == {"client_id": "c"} and store.pending_by_state("st").handle == handle
+    assert store.attach_identity(handle, {"upstream": {"sub": "s"}}, now=NOW)
+    assert not store.attach_identity(handle, {"upstream": {"sub": "other"}}, now=NOW)
+    assert store.finish_pending(handle, now=NOW) and not store.finish_pending(handle, now=NOW)
+    code = store.issue_code({"client_id": "c"}, now=NOW, expires_at=NOW + 60)
+    assert store.redeem_code(code, now=NOW).grant == {"client_id": "c"}
+    assert store.redeem_code(code, now=NOW).status == "reused"
+    assert store.bind_code_session(code, "s_1") is False
+    store.remember_consent(member_id="m", client_id="c", resource="r", scope="b a", now=NOW, expires_at=NOW + 60)
+    store.remember_consent(member_id="m", client_id="c", resource="r", scope="a b", now=NOW, expires_at=NOW + 90)
+    assert store.consented(member_id="m", client_id="c", resource="r", scope="a", now=NOW)
+    assert [c.expires_at for c in store.consents(member_id="m", now=NOW)] == [NOW + 90]
+    assert store.revoke_consents("m", "c") == 1
+
+
+def test_members(store):
+    members = store.member_store
+    assert members.put_member(Member("alice", "fb-alice", ("buyers",), "acme"), now=NOW) is True
+    assert members.put_member(Member("alice", "fb-alice", ("buyers", "x"), "acme"), now=NOW) is False
+    with pytest.raises(ValueError, match="another member"):
+        members.put_member(Member("bob", "fb-alice", (), None), now=NOW)
+    assert members.member_by_upstream("fb-alice").groups == ("buyers", "x")
+    assert [m.id for m in members.members(org="acme")] == ["alice"] and members.count() == 1
+    assert members.delete_member("alice") and members.member("alice") is None
+
+
+def test_key_records(store):
+    store.put_key_record("k1", {"kid": "k1", "state": "a"}, created_at=NOW)
+    store.put_key_record("k2", {"kid": "k2"}, created_at=NOW + 1)
+    store.put_key_record("k1", {"kid": "k1", "state": "b"}, created_at=NOW)
+    assert store.key_records() == [{"kid": "k1", "state": "b"}, {"kid": "k2"}]
+    store.delete_key_record("k1")
+    assert [r["kid"] for r in store.key_records()] == ["k2"]
+
+
+# --- what only a shared database shows -------------------------------------------------------
+
+
+def hammer(n, fn):
+    barrier, results = threading.Barrier(n), []
+
+    def run():
+        barrier.wait()
+        results.append(fn())
+
+    threads = [threading.Thread(target=run) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+def test_racing_rotations_rotate_once(store):
+    s = session(store)
+    token = store.issue_refresh(s.sid, "web", now=NOW, idle_seconds=600)
+    statuses = [r.status for r in hammer(12, lambda: store.rotate_refresh(token, "web", now=NOW, idle_seconds=600,
+                                                                           grace_seconds=5))]
+    assert statuses.count("rotated") == 1 and statuses.count("sibling") == 11
+
+
+def test_racing_redemptions_redeem_once(store):
+    code = store.issue_code({"client_id": "c"}, now=NOW, expires_at=NOW + 60)
+    statuses = [r.status for r in hammer(12, lambda: store.redeem_code(code, now=NOW))]
+    assert statuses.count("ok") == 1 and statuses.count("reused") == 11
+
+
+def test_racing_assertions_spend_once(store):
+    assert sum(hammer(12, lambda: store.spend_assertion("bot", "jti", expires_at=NOW + 60, now=NOW))) == 1
+
+
+@pytest.mark.skipif(not POSTGRES, reason="set GATEHOUSE_ISSUER_TEST_POSTGRES")
+def test_replicas_starting_together_share_one_schema():
+    from gatehouse_issuer.server.postgres import PostgresStore
+
+    schema = "r_" + secrets.token_hex(6)
+    stores = hammer(6, lambda: PostgresStore(POSTGRES, schema=schema, max_size=2))
+    a, b = stores[0], stores[1]
+    s = session(a)
+    assert b.session(s.sid).member_id == "alice"
+    for x in stores:
+        x.close()
+
+
+# --- config ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("store_config,match", [
+    ({"postgres": "postgresql://issuer:hunter2@db/issuer"}, "password out of the config"),
+    ({"postgres": "host=db user=issuer password=hunter2"}, "password out of the config"),
+    ({"postgres": "postgresql://issuer@db/issuer?password=x"}, "password out of the config"),
+    ({"postgres": "postgresql://db/issuer", "sqlite": "x.db"}, "not both"),
+    ({"sqlite": "x.db", "schema": "s"}, "for the Postgres store"),
+    ({"postgres": "postgresql://db/issuer", "schema": "Bad-Name"}, "SQL identifier"),
+])
+def test_store_config(tmp_path, store_config, match):
+    from gatehouse_issuer.keys import generate_es256
+
+    raw = base_config(generate_es256(), generate_es256())
+    raw["store"] = store_config
+    with pytest.raises(ConfigError, match=match):
+        parse_config(raw, base_dir=tmp_path)
+
+
+def test_a_postgres_store_config_parses(tmp_path):
+    from gatehouse_issuer.keys import generate_es256
+
+    raw = base_config(generate_es256(), generate_es256())
+    raw["store"] = {"postgres": "postgresql://issuer@db.internal/issuer", "schema": "issuer"}
+    config = parse_config(raw, base_dir=tmp_path)
+    assert config.postgres_dsn == "postgresql://issuer@db.internal/issuer" and config.store_schema == "issuer"
