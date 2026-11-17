@@ -72,6 +72,7 @@ class Issuer:
         authorizations: AuthorizationStore | None = None,
         documents: MetadataDocuments | None = None,
         login: Any = "auto",
+        members: Any = None,
     ) -> None:
         self.config = config
         self.keys = keys
@@ -90,6 +91,14 @@ class Issuer:
         )
         self._own_keys: KeySource = _RingKeys(keys, clock)
         self.authorizations: AuthorizationStore = authorizations or sessions  # type: ignore[assignment]
+        if members is None and config.directory.members_in_store:
+            from .sessions import SqliteMemberStore, SqliteSessionStore
+
+            if not isinstance(sessions, SqliteSessionStore):
+                raise ValueError("membership: store needs a member store for this session store; pass members=")
+            members = SqliteMemberStore(sessions)
+        self.members = members
+        """Where members live with ``membership: store`` (B19); else ``None``."""
         self.documents = documents or MetadataDocuments(clock=clock)
         self.grants: dict[str, GrantHandler] = {}
         for grant in default_grants() if grants is None else grants:
@@ -112,7 +121,12 @@ class Issuer:
 
     @property
     def directory(self) -> Directory:
-        return self._directory.directory()
+        directory = self._directory.directory()
+        if self.members is not None:
+            from .membership import StoreDirectory
+
+            return StoreDirectory(directory, self.members)  # type: ignore[return-value]
+        return directory
 
     def now(self) -> int:
         return int(self._clock())

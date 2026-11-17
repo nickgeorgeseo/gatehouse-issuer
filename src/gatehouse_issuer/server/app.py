@@ -10,6 +10,7 @@
 ``GET  /healthz``                             liveness and readiness
 ``GET  /authorize`` and its sign-in steps     with ``upstream.login`` set
 ``POST /cookie/sign-in|refresh|sign-out``     with ``cookies.clients`` set
+``/admin/...``                                with ``<issuer>/admin`` in ``audiences``
 =========================================== =============================
 
 Request bodies are form-encoded, capped at 64 KB, and every parameter may
@@ -167,6 +168,12 @@ def create_app(issuer: Issuer) -> Starlette:
         from .authorize import AuthorizeEndpoint
 
         routes.extend(AuthorizeEndpoint(issuer, issuer.login, limit=limit_ip).routes())
+    from .admin import admin_enabled
+
+    if admin_enabled(issuer):
+        from .admin import admin_routes
+
+        routes.extend(admin_routes(issuer))
     if issuer.config.cookies.enabled:
         from .cookies import cookie_routes
 

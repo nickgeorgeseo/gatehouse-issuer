@@ -53,6 +53,7 @@ __all__ = [
 
 DIRECTORY_KEYS = (
     "audiences", "clients", "agents", "groups", "permission_sets", "members", "scopes", "client_metadata", "authorize",
+    "membership",
 )
 TOP_KEYS = (
     "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",

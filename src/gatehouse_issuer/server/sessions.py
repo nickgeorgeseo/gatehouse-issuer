@@ -41,6 +41,7 @@ __all__ = [
     "RotateResult",
     "Session",
     "SessionStore",
+    "SqliteMemberStore",
     "SqliteSessionStore",
     "hash_refresh_token",
     "hash_secret",
@@ -247,6 +248,15 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     sid TEXT,
     reuse_attempted INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS members (
+    id TEXT PRIMARY KEY,
+    upstream_subject TEXT NOT NULL UNIQUE,
+    groups TEXT NOT NULL,
+    org TEXT,
+    metadata TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS members_org ON members (org);
 CREATE TABLE IF NOT EXISTS consents (
     member_id TEXT NOT NULL,
     client_id TEXT NOT NULL,
@@ -608,6 +618,67 @@ class SqliteSessionStore:
             else:
                 cursor = db.execute("DELETE FROM consents WHERE member_id = ? AND client_id = ?", (member_id, client_id))
             return cursor.rowcount
+
+
+class SqliteMemberStore:
+    """Members in the store (``membership: store``, decision B19), in the
+    session store's SQLite file. Policy (groups, permission sets, clients)
+    stays in the YAML; only who is who lives here."""
+
+    def __init__(self, sessions: SqliteSessionStore) -> None:
+        self._s = sessions
+
+    @staticmethod
+    def _member(row: sqlite3.Row | None) -> Any:
+        from types import MappingProxyType
+
+        from .membership import Member
+
+        if row is None:
+            return None
+        return Member(row["id"], row["upstream_subject"], tuple(json.loads(row["groups"])), row["org"],
+                      MappingProxyType(json.loads(row["metadata"])))
+
+    def member(self, member_id: str) -> Any:
+        with self._s._lock:
+            return self._member(self._s._db.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone())
+
+    def member_by_upstream(self, upstream_subject: str) -> Any:
+        with self._s._lock:
+            return self._member(self._s._db.execute(
+                "SELECT * FROM members WHERE upstream_subject = ?", (upstream_subject,)).fetchone())
+
+    def members(self, *, org: str | None = None) -> list[Any]:
+        query, args = "SELECT * FROM members", []
+        if org is not None:
+            query, args = query + " WHERE org = ?", [org]
+        with self._s._lock:
+            return [self._member(r) for r in self._s._db.execute(query + " ORDER BY id", args)]
+
+    def count(self) -> int:
+        with self._s._lock:
+            return self._s._db.execute("SELECT COUNT(*) AS n FROM members").fetchone()["n"]
+
+    def put_member(self, member: Any, *, now: int) -> bool:
+        """Create or replace. True if it was created. ``ValueError`` if its
+        upstream subject already belongs to another member."""
+        with self._s._tx() as db:
+            clash = db.execute("SELECT id FROM members WHERE upstream_subject = ? AND id != ?",
+                               (member.upstream_subject, member.id)).fetchone()
+            if clash is not None:
+                raise ValueError("that upstream subject already belongs to another member")
+            existed = db.execute("SELECT 1 FROM members WHERE id = ?", (member.id,)).fetchone() is not None
+            db.execute(
+                "INSERT OR REPLACE INTO members (id, upstream_subject, groups, org, metadata, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (member.id, member.upstream_subject, json.dumps(list(member.groups)), member.org,
+                 json.dumps(dict(member.metadata)), now),
+            )
+            return not existed
+
+    def delete_member(self, member_id: str) -> bool:
+        with self._s._tx() as db:
+            return db.execute("DELETE FROM members WHERE id = ?", (member_id,)).rowcount == 1
 
 
 def _scope_key(scope: str) -> str:

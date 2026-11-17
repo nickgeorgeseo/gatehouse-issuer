@@ -38,6 +38,8 @@ __all__ = [
     "MembershipStore",
     "MetadataPolicy",
     "PublicClient",
+    "StoreDirectory",
+    "WritableMembershipStore",
     "ServiceClient",
     "parse_directory",
 ]
@@ -184,6 +186,24 @@ class MembershipStore(Protocol):
 
 
 @runtime_checkable
+class WritableMembershipStore(Protocol):
+    """Members kept in a store instead of the YAML (``membership: store``),
+    for the admin API (decision B19)."""
+
+    def member(self, member_id: str) -> Member | None: ...
+
+    def member_by_upstream(self, upstream_subject: str) -> Member | None: ...
+
+    def members(self, *, org: str | None = None) -> list[Member]: ...
+
+    def count(self) -> int: ...
+
+    def put_member(self, member: Member, *, now: int) -> bool: ...
+
+    def delete_member(self, member_id: str) -> bool: ...
+
+
+@runtime_checkable
 class ClientRegistry(Protocol):
     def client(self, client_id: str) -> Client | None: ...
 
@@ -202,6 +222,10 @@ class Directory:
     members: Mapping[str, Member]
     _by_upstream: Mapping[str, Member] = field(repr=False)
     scope_ceilings: Mapping[str, PermissionSet] = field(default_factory=lambda: MappingProxyType({}))
+    assignable: frozenset[str] = frozenset()
+    """Groups the admin API may put members in (B19). Others: YAML only."""
+    members_in_store: bool = False
+    """``membership: store``: the YAML holds no members (B19)."""
     """OAuth scope → the most a token granted that scope may hold (B15)."""
     client_metadata: MetadataPolicy = MetadataPolicy()
     authorize: AuthorizeSettings = AuthorizeSettings()
@@ -364,7 +388,17 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         for name, patterns in _mapping(raw.get("permission_sets"), "permission_sets").items()
     }
     groups: dict[str, tuple[str, ...]] = {}
+    assignable: set[str] = set()
     for name, sets in _mapping(raw.get("groups"), "groups").items():
+        if isinstance(sets, dict):
+            # The long form: {sets: [...], assignable: true}.
+            _only(sets, {"sets", "assignable"}, f"groups.{name}")
+            flag = sets.get("assignable", False)
+            if not isinstance(flag, bool):
+                raise ConfigError(f"groups.{name}.assignable must be true or false")
+            if flag:
+                assignable.add(name)
+            sets = sets.get("sets")
         names = _strings(sets, f"groups.{name}")
         for s in names:
             if s not in permission_sets:
@@ -443,6 +477,15 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
     if type(consent_days) is not int or not 0 <= consent_days <= 365:
         raise ConfigError("authorize.consent_days must be a whole number of days between 0 and 365")
 
+    membership = raw.get("membership", "yaml")
+    if membership not in ("yaml", "store"):
+        raise ConfigError("membership must be yaml (members: in this file) or store (the admin API's store)")
+    if membership == "store" and raw.get("members"):
+        raise ConfigError(
+            "membership: store keeps members in the store, so members: must be empty here; "
+            "seed the store with gatehouse-issuer members import"
+        )
+
     members: dict[str, Member] = {}
     by_upstream: dict[str, Member] = {}
     raw_members = raw.get("members") or []
@@ -478,9 +521,33 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         members=MappingProxyType(members),
         _by_upstream=MappingProxyType(by_upstream),
         scope_ceilings=MappingProxyType(scope_ceilings),
+        assignable=frozenset(assignable),
+        members_in_store=membership == "store",
         client_metadata=client_metadata,
         authorize=AuthorizeSettings(default_scopes, consent_days),
     )
+
+
+class StoreDirectory:
+    """A directory whose members come from a store, and everything else from
+    the YAML snapshot. Unknown groups on a stored member grant nothing."""
+
+    def __init__(self, base: Directory, store: WritableMembershipStore) -> None:
+        self._base = base
+        self.store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+    def member(self, member_id: str) -> Member | None:
+        return self.store.member(member_id)
+
+    def member_by_upstream(self, upstream_subject: str) -> Member | None:
+        return self.store.member_by_upstream(upstream_subject)
+
+    @property
+    def members(self) -> Mapping[str, Member]:
+        return MappingProxyType({m.id: m for m in self.store.members()})
 
 
 def _public_client(

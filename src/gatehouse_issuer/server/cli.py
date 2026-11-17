@@ -9,6 +9,7 @@
     gatehouse-issuer sessions list [--member ID] --config issuer.yaml
     gatehouse-issuer sessions revoke SID --config issuer.yaml
     gatehouse-issuer sessions revoke-member ID --config issuer.yaml
+    gatehouse-issuer members import FILE|list --config issuer.yaml   (membership: store)
     gatehouse-issuer client-key NAME --out NAME.pem
     gatehouse-issuer dev id-token UPSTREAM_SUB [--claim k=v ...] --config issuer.yaml --dev
 """
@@ -137,6 +138,36 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_members(args: argparse.Namespace) -> int:
+    """With ``membership: store``: seed the store from a YAML members list,
+    checked exactly as the config's own members: would be (B19)."""
+    from .config import _read_yaml
+    from .membership import parse_directory
+    from .sessions import SqliteMemberStore, SqliteSessionStore
+
+    config = _config(args)
+    if not config.directory.members_in_store:
+        print("members live in the config (membership: yaml); edit members: there", file=sys.stderr)
+        return 2
+    store = SqliteMemberStore(SqliteSessionStore(config.sqlite_path))
+    if args.action == "list":
+        for m in store.members():
+            print(f"{m.id}  upstream={m.upstream_subject}  groups={','.join(m.groups) or '-'}  org={m.org or '-'}")
+        return 0
+    if not args.file:
+        print("members import needs a YAML file with a members: list", file=sys.stderr)
+        return 2
+    raw = dict(_read_yaml(config.source)) if config.source else {}
+    found = _read_yaml(Path(args.file))
+    raw["membership"] = "yaml"
+    raw["members"] = found.get("members") if isinstance(found, dict) else found
+    members = parse_directory(raw, issuer=config.issuer).members
+    now = int(time.time())
+    created = sum(store.put_member(m, now=now) for m in members.values())
+    print(f"imported {len(members)} member(s): {created} new, {len(members) - created} replaced")
+    return 0
+
+
 def cmd_client_key(args: argparse.Namespace) -> int:
     from cryptography.hazmat.primitives import serialization
 
@@ -215,6 +246,11 @@ def main(argv: list[str] | None = None) -> int:
     sessions.add_argument("target", nargs="?", help="a session ID, or a member ID")
     sessions.set_defaults(fn=cmd_sessions)
 
+    members = with_config(sub.add_parser("members", help="members in the store (membership: store)"))
+    members.add_argument("action", choices=["import", "list"])
+    members.add_argument("file", nargs="?", help="for import: a YAML file with a members: list")
+    members.set_defaults(fn=cmd_members)
+
     client_key = sub.add_parser("client-key", help="make a key pair for an agent or service client")
     client_key.add_argument("name")
     client_key.add_argument("--out", required=True)
@@ -233,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return args.fn(args)
-    except (ConfigError, KeyFileError, RuntimeError, KeyError) as exc:
+    except (ConfigError, KeyFileError, RuntimeError, KeyError, ValueError) as exc:
         print(f"gatehouse-issuer: {exc}", file=sys.stderr)
         return 1
 
