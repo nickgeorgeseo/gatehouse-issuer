@@ -1,6 +1,6 @@
 # Open-source token issuer for mcp-gatehouse: design review
 
-**Status:** Design draft, 2026-11-16. Open questions decided the same day (see [Decisions](#decisions)). Nothing is built yet.
+**Status:** Design, 2026-11-16. Open questions decided the same day (see [Decisions](#decisions)). Phases 1 and 2 are built; see the [CHANGELOG](../CHANGELOG.md).
 **Name:** `gatehouse-issuer` (MIT, Python). Check that the name is free on PyPI and GitHub before the first commit.
 **Based on:** `my_auth`, a private system built around Feb/Mar 2026, written down here from memory.
 

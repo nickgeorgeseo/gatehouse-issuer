@@ -11,6 +11,7 @@ offline, from a public JWKS: none of them holds a key that could mint one.
 pip install "gatehouse-issuer[server]"      # the issuer
 pip install gatehouse-issuer                # a validator, for any Python service
 pip install "gatehouse-issuer[gatehouse]"   # the mcp-gatehouse adapter
+pip install "gatehouse-issuer[server,postgres,gcp-kms]"   # the issuer on Postgres, keys in Cloud KMS
 ```
 
 mcp-gatehouse decides on the record, inside your MCP server: is this order
@@ -29,12 +30,19 @@ come from:
   permissions cut down to the agent's ceiling, and optionally pinned to one
   record with `authorization_details` (RFC 9396). The agent never forwards
   the user's token.
+- **An MCP client signs a user in directly**: Claude Code, Cursor, or the
+  MCP SDK's own OAuth client, at `/authorize` with PKCE. It finds the
+  issuer through the MCP server's protected resource metadata, the user
+  signs in upstream and sees a consent page, and the token it gets holds
+  only what its scopes allow, with `act` naming the client.
 - **Services call services** with `client_credentials` and a key of their own.
 
 Only standards on the wire: a JWT (RFC 9068), a JWKS, OAuth metadata (RFC
-8414), token exchange (RFC 8693), resource indicators (RFC 8707),
-`private_key_jwt` (RFC 7523), revocation (RFC 7009). Any JWT library can
-validate the tokens.
+8414), the authorization code flow with PKCE (OAuth 2.1, RFC 7636),
+authorization-response `iss` (RFC 9207), Client ID Metadata Documents,
+token exchange (RFC 8693), resource indicators (RFC 8707),
+`private_key_jwt` (RFC 7523), revocation (RFC 7009) and introspection (RFC
+7662). Any JWT library can validate the tokens.
 
 ## Five-minute quickstart
 
@@ -199,6 +207,83 @@ a pair and prints the JWK for the config.
 In a policy, `permits(..., agents=False)` refuses agent tokens outright, for
 the actions a user must take themselves.
 
+## MCP clients sign in directly
+
+The MCP spec has a client find the authorization server through the MCP
+server's protected resource metadata (RFC 9728), then sign the user in
+with the authorization code flow and PKCE. `IssuerTokenVerifier.auth_settings()`
+already makes the MCP SDK serve that metadata, pointing at the issuer;
+give it the scopes the server needs:
+
+```python
+mcp = MCPServer("orders", token_verifier=verifier, auth=verifier.auth_settings(scopes=["orders:read"]))
+```
+
+On the issuer, say how users sign in upstream, what each OAuth scope may
+grant, and which clients may sign in:
+
+```yaml
+upstream:
+  oidc: https://login.example.com
+  client_id: web-frontend
+  login:                                  # /authorize sends users here
+    client_id: gatehouse-issuer           # the issuer's own client at the provider
+    private_key_file: upstream-login.pem  # private_key_jwt; or client_secret_file
+scopes:                                   # a scope is a ceiling on the token's permissions
+  orders:read: ["order.own.read"]
+  orders:write: ["order.own.note"]
+clients:
+  desk-cli:
+    type: public
+    name: Order desk CLI
+    audiences: [https://mcp.example.com/mcp]
+    scopes: [orders:read, orders:write]
+    redirect_uris: [http://127.0.0.1/callback]   # loopback: any port
+client_metadata:                          # clients that bring a Client ID Metadata Document
+  audiences: [https://mcp.example.com/mcp]       # off until you list one
+```
+
+With Firebase, `/authorize` hands off to a sign-in page you host
+(`login: {handoff: https://app.example.com/issuer-login.html}`);
+[`examples/firebase_login`](examples/firebase_login) is that page.
+
+What the client's token holds:
+
+- **A client that isn't first-party** (an MCP client, or a partner's app)
+  gets the user's permissions cut down to the ceilings of the scopes the
+  user consented to, and to the client's own `ceiling` if it has one, plus
+  `act: {"sub": "client:<client_id>"}`. So `permits(..., agents=False)`
+  refuses it what only the user may do, as it refuses an agent. The user
+  sees a consent page naming the client, where it returns to, and what its
+  tokens could do; the answer is remembered for 30 days.
+- **Your own front end** (`first_party: true`) gets what the sign-in
+  exchange gives: the user's full permissions, no consent page, no `act`.
+
+[`examples/mcp_client_login`](examples/mcp_client_login) runs it end to
+end with the MCP SDK's own OAuth client:
+
+```bash
+python -m examples.mcp_client_login.run
+```
+
+```
+The MCP SDK's client opened /authorize with:
+  client_id              desk-cli
+  resource               http://127.0.0.1:53320/mcp
+  scope                  orders:read
+  code_challenge_method  S256
+
+The order desk's audit log (mcp-gatehouse):
+  list_orders   ok      for 'alice' via 'desk-cli'
+  lookup_order  ok      for 'alice' via 'desk-cli'
+  add_note      denied  for 'alice' via 'desk-cli'  policy: no grant for order.own.note
+  cancel_order  denied  for 'alice' via 'desk-cli'  policy: no grant for order.own.cancel
+```
+
+`gatehouse-issuer check-resource https://mcp.example.com/mcp` checks that
+the server's metadata and the issuer agree: the resource, the issuer, the
+audience, PKCE, and a ceiling for every scope.
+
 ## Permissions
 
 `[-]resource.scope.action[.field]`, for example `order.own.read`,
@@ -281,7 +366,47 @@ is in [SECURITY.md](SECURITY.md#revocation-latency).
 
 **Membership** lives in the YAML (config as code), and the issuer re-reads
 it when the file changes. A broken edit keeps the last good directory and
-says so.
+says so. With `membership: store`, members live in the store instead, for
+apps where people sign up: seed it with `gatehouse-issuer members import
+people.yaml`, then manage it with the admin API. Groups, permission sets
+and clients stay in the YAML either way.
+
+**Postgres.** `store: {postgres: postgresql://issuer@db.internal/issuer}`
+(the password comes from `PGPASSWORD`, `~/.pgpass` or IAM, never the
+config) shares sessions, codes, consents and members across replicas.
+
+**Keys in Cloud KMS.** `keys: {gcp_kms: projects/P/locations/L/keyRings/R/cryptoKeys/K}`,
+a CryptoKey that is `ASYMMETRIC_SIGN` with `EC_SIGN_P256_SHA256`. The
+private key never leaves KMS; `keys init`, `rotate`, `revoke` and `prune`
+work as with a key file.
+
+**Strict mode**, for a validator that can't wait up to five minutes for a
+revocation: give it an `Introspector` and it asks the issuer (RFC 7662)
+after its own checks. It holds a key for that, as a `type: service`
+client with `introspects: [its audience]`, and fails closed:
+
+```python
+from gatehouse_issuer import Introspector
+
+strict = Introspector("https://auth.example.com", client_id="orders-mcp", private_key=load_private_key("orders-mcp.pem"))
+verifier = IssuerTokenVerifier("https://auth.example.com", "https://mcp.example.com/mcp", introspect=strict)
+```
+
+**Cookie mode**, for a browser front end that shouldn't hold tokens in
+JavaScript. Route the issuer and your services under one host, list the
+front end in `cookies.clients`, and use `/cookie/sign-in`,
+`/cookie/refresh` and `/cookie/sign-out` instead of `/token`. The access
+token travels in an `HttpOnly` `__Host-` cookie; the refresh token in a
+`__Secure-` cookie only the issuer's `/cookie` path sees. Services wrap
+their ASGI app in `gatehouse_issuer.csrf.CookieBearer`, which refuses a
+cross-site write before turning the cookie into a bearer token.
+
+**The admin API.** Add `https://auth.example.com/admin` to `audiences` and
+call `/admin/members`, `/admin/sessions` and `/admin/consents` with an
+access token for it. What a caller may do is a permission like any other:
+`member.org.manage` lets an org admin manage the members of their own
+org, and nobody else's. Members can be put only in groups marked
+`assignable: true`.
 
 ## Configuration
 
@@ -292,11 +417,17 @@ Everything has a secure default; this is the full list.
 | `issuer` | required | the public URL; https (http only to localhost, or with `--dev`) |
 | `upstream` | required | `firebase: <project>`, `oidc: <url>` + `client_id`, or `dev: true` |
 | `upstream.session_claims` | `[]` | upstream claims stored with the session, for admission hooks |
+| `upstream.login` | off | how `/authorize` signs users in: `{private_key_file \| client_secret_file, client_id, scopes}` for OIDC, `{handoff: <url>}` for a page you host; the dev form with `--dev` |
+| `scopes` | | OAuth scope → its permission ceiling |
+| `client_metadata` | off | `audiences` (required to turn it on), `scopes`, `allow_hosts`, `tokens` for clients with a metadata document |
+| `authorize.default_scopes` | `[]` | used when a client that isn't first-party asks for none |
+| `authorize.consent_days` | 30 | how long a consent is remembered; 0 asks every time |
 | `admission` | `[]` | hooks, as `module:function` |
 | `audiences` | required | every service and MCP server tokens may be for |
-| `clients` | | `type: public` (sign-in, refresh) or `type: service` (`client_credentials`, with `jwk`/`jwks`/`jwks_url`, `groups`, `org`) |
+| `clients` | | `type: public` (sign-in, refresh; with `redirect_uris`, `/authorize`, plus `first_party`, `name`, `ceiling`, `tokens`) or `type: service` (`client_credentials`, with `jwk`/`jwks`/`jwks_url`, `groups`, `org`, `introspects`) |
 | `agents` | | `audience`, `resources`, `ceiling`, `scopes`, and the agent's public key |
-| `groups`, `permission_sets`, `members` | | who may do what; members have `id`, `sub_from_upstream`, `groups`, `org`, `metadata` |
+| `groups`, `permission_sets`, `members` | | who may do what; members have `id`, `sub_from_upstream`, `groups`, `org`, `metadata`; a group is a list of sets, or `{sets: [...], assignable: true}` |
+| `membership` | `yaml` | `store` keeps members in the store, for the admin API |
 | `tokens.access_seconds` | 300 | access-token lifetime |
 | `tokens.agent_seconds` | 300 | agent-token lifetime (never past the user's token) |
 | `tokens.refresh_idle_seconds` | 3600 | a session ends this long after its last refresh |
@@ -305,8 +436,11 @@ Everything has a secure default; this is the full list.
 | `tokens.leeway_seconds` | 30 | clock skew |
 | `tokens.max_bytes` | 8192 | the size budget; a bigger token is refused at issuance |
 | `keys.file` | `<data_dir>/keys.json` | |
+| `keys.gcp_kms` | | a Cloud KMS CryptoKey instead of the key file |
 | `keys.jwks_cache_seconds` | 300 | JWKS `Cache-Control`, and the rotation lead time |
 | `store.sqlite` | `<data_dir>/issuer.db` | |
+| `store.postgres`, `store.schema` | | Postgres instead (no password in the DSN) |
+| `cookies.clients`, `cookies.origins` | off | cookie mode's front ends, and the origins accepted without `Sec-Fetch-Site` |
 | `data_dir` | `.gatehouse-issuer` beside the config, or `$GATEHOUSE_ISSUER_DATA_DIR` | |
 | `audit.jsonl` | `-` (stdout) | |
 | `rate_limits.per_ip`, `.per_client` | 60 and 120 a minute | token buckets, per process |
@@ -320,16 +454,19 @@ Everything has a secure default; this is the full list.
 | `GET /.well-known/jwks.json` | public keys |
 | `POST /token` | token exchange (sign-in, agents), `refresh_token`, `client_credentials` |
 | `POST /revoke` | RFC 7009: a refresh or access token ends its session |
+| `POST /introspect` | RFC 7662, for strict-mode validators |
+| `GET /authorize` | the authorization code flow, with `upstream.login` set; also `/authorize/callback`, `/authorize/complete`, `/authorize/continue`, `/authorize/consent`, `/authorize/dev` |
+| `POST /cookie/sign-in`, `/cookie/refresh`, `/cookie/sign-out` | cookie mode |
+| `/admin/members`, `/admin/sessions`, `/admin/consents` | the admin API, with `<issuer>/admin` in `audiences` |
 | `GET /healthz` | signing key, store and directory |
 
-## Not in phase 1
+## Not yet
 
-Direct sign-in from MCP clients (`/authorize` with PKCE, client
-registration), an admin API, cookie mode for browsers, KMS key backends,
-Postgres. The seams are there: grants register by `grant_type`, client
-authentication is a protocol, keys, membership, sessions and upstreams are
-each a protocol with one implementation, and nothing is a module-level
-singleton.
+Phase 3 in [the design](docs/design.md): a JavaScript or TypeScript
+validator, revocations pushed to validators, an admin UI, and a fallback
+for permission sets too large for a token. Dynamic client registration
+isn't planned (the MCP spec deprecated it); AWS KMS and Vault Transit fit
+the `KeyBackend` protocol when they're wanted.
 
 ## Who built this
 

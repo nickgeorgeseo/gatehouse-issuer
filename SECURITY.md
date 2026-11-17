@@ -54,13 +54,73 @@ validator can also forge.
 - **`client_credentials`:** a `private_key_jwt` assertion, checked the same way.
 - **Every grant:** the `resource` is one the client (or agent) may have,
   scopes are only ones it may have, and the token fits the 8 KB budget.
+- **`authorization_code`:** the code exists, is unused and under 60 s old,
+  and was issued to this client for this `redirect_uri` and `resource`;
+  the PKCE `code_verifier` hashes to its challenge (S256 only); the member
+  still exists. A code used twice revokes the session its first use
+  started.
+
+**At `/authorize`**, before the user sees anything:
+
+- The client is a registered public client with redirect URIs, or one whose
+  Client ID Metadata Document checks out (below), and the `redirect_uri` is
+  one of its own: https compared exactly, loopback compared on everything but
+  the port. Until both are known good, an error is a page on the issuer,
+  never a redirect anywhere.
+- `response_type=code`, PKCE with S256, exactly one `resource` the client
+  may reach, and scopes it may ask for. A client that isn't first-party must
+  end up with at least one scope.
+- The pending request is bound to the browser that started it with a
+  `__Host-` cookie, lives ten minutes, and is used once. The consent form
+  and the dev form must be posted from the issuer's own pages
+  (`Sec-Fetch-Site: same-origin`, or the issuer's `Origin`). The hand-off
+  page's post must carry that page's `Origin`.
+- Sign-in at an OIDC provider uses the issuer's own PKCE, `state` and
+  `nonce`, and checks `iss` on the callback (RFC 9207). The ID token gets
+  the sign-in checks above, plus its `nonce`.
+- Every answer to the client carries `state` untouched and `iss`. Pages
+  can't be framed, run no JavaScript, and are never cached.
+
+**Client ID Metadata Documents** are fetched from a URL the client chose,
+so the fetch is guarded: https only; DNS resolved by the issuer and every
+address public (no private, loopback, link-local, shared, reserved or
+multicast address, IPv4-mapped and NAT64 forms included); the connection
+pinned to the address that was checked, so DNS can't be rebound between
+the check and the connection; TLS verified; no redirects; 5 seconds and 5 KB at
+most; JSON only. The document's `client_id` must be its own URL, its
+redirect URIs must pass the rules above, and it may not carry a client
+secret.
+
+**At `/introspect`:** the caller is a service client with `private_key_jwt`
+and sees only tokens for the audiences it `introspects`. A token is active
+only if this issuer signed it, it hasn't expired (no leeway: the issuer is
+the authority), its session is live, and its member, client and agent
+still exist.
+
+**At `/cookie/*` and in `CookieBearer`:** a request that can change
+anything needs `Sec-Fetch-Site: same-origin`, or an `Origin` on the list.
+A request with neither header is refused.
+
+**At `/admin/*`:** an access token for `<issuer>/admin` whose session is
+still live, with no `act` (no agent and no third-party client). The
+permission is checked against the member the request is about, so `org`
+reaches only the caller's own org. A member can be put only in groups
+marked `assignable`, and policy is never written there.
 
 ## What's trusted
 
 | Trusted | What the issuer relies on | When that isn't acceptable |
 |---|---|---|
 | **The upstream identity provider** | Whoever it says signed in, signed in. The issuer adds no passwords and no MFA. | Choose a provider whose sign-in you trust, enforce MFA there, and use admission hooks for the rules your app adds. |
-| **A user's upstream ID token** | A public client has no secret, so anyone who holds a user's valid ID token can exchange it for a token pair, as any registered public client. The ID token is the credential. | Keep ID tokens short-lived at the provider. Phase 2's authorization code flow with PKCE binds sign-in to the client that started it. |
+| **A user's upstream ID token** | A public client has no secret, so anyone who holds a user's valid ID token can exchange it for a token pair, as any registered public client. The ID token is the credential. | Keep ID tokens short-lived at the provider. Use `/authorize`, where PKCE binds sign-in to the client that started it. |
+| **The issuer's own credential at the provider** | `upstream.login`'s private key or client secret lets the issuer swap the provider's codes. Whoever holds it can act as the issuer at the provider. | Prefer `private_key_jwt`. Keep the file mode 0600 (others' access is refused), and register exactly `<issuer>/authorize/callback` as its redirect URI. |
+| **A client's metadata document** | A metadata-document client is whoever controls that URL. Its name and redirect URIs are what its document says. | The consent page shows the document's host and where the client returns to, and warns when every redirect URI is loopback (anything on the user's machine could claim one). Narrow `client_metadata.allow_hosts`, `audiences` and `scopes`. |
+| **The hand-off sign-in page** | With Firebase, your page signs the user in and posts the ID token back. The issuer checks the token fully, but trusts the page to post to the issuer and nowhere else. | Use `examples/firebase_login`'s rules: the issuer URL fixed in the page, never taken from the link; `no-referrer`; a top-level form post. |
+| **The user's consent** | A user who allows a client lets it act for them within its scopes. The issuer shows who the client is; the user decides. | Keep scope ceilings narrow, give each client a `ceiling`, and let services refuse `act` tokens for what only the user may do (`permits(..., agents=False)`). |
+| **Cookie mode's one host** | The access cookie is sent to every path on the host, so every service there sees it. | Route only services that validate it under that host, and wrap each in `CookieBearer` (or the same `check_csrf`). |
+| **A strict-mode validator's key** | A validator with an `Introspector` signs `private_key_jwt` assertions, so it holds a key, which plain validators don't. Whoever holds the key can ask about tokens for its audiences. | Only where strict mode is worth it; keep `introspects` to that validator's own audience. |
+| **The store's credentials** | Whoever can write to the store (the SQLite file, or the Postgres database) can end sessions, add members (with `membership: store`), and change key timestamps (with KMS keys). | Give the issuer's database user only its schema. The DSN never holds the password; libpq's `PGPASSWORD`, `~/.pgpass` or IAM does. |
+| **Cloud KMS IAM** | With `keys.gcp_kms`, whoever may sign with the CryptoKey can mint tokens. | Give the serving account `cloudkms.signerVerifier` and `publicKeyViewer` on that one key only; run `keys init`, `rotate`, `revoke` and `prune` as an operator with `cloudkms.admin`. |
 | **The config file** | Members, groups, permission sets, clients, agents and ceilings are exactly what it says, and admission hooks are the code it names. Whoever can edit it can grant anything. | Keep it in version control with review, mount it read-only, and give the issuer's host no wider access than it needs. |
 | **The key file and its host** | The private signing key is in `keys.json` (mode 0600, refused if others can read it). Whoever reads it can mint any token. | Mount it as a secret. A KMS backend, where the key never leaves the KMS, is phase 2; the `KeyBackend` protocol is the seam. |
 | **An agent's or service's private key** | Whoever holds it can act as that client, within its ceiling or groups. | Keep it in the agent's own secret store, rotate it by changing the JWK in the config, and keep ceilings narrow. |
@@ -82,11 +142,12 @@ token already issued. What revocation does, and how long until it bites:
 | An admission rule changes (a new agreement version) | At the session's next refresh, which revokes it | At most one access-token lifetime |
 | A refresh token is reused after the grace window | At once: the whole session is revoked | At most 330 s |
 | Revoke a signing key (`keys revoke --kid=KID`) | At once: it leaves the JWKS | Accepted by validators until they refetch the JWKS: at most `keys.jwks_cache_seconds` (300 s) |
+| Any of the above, at a strict-mode validator (`introspect=`) | At once | Refused at that validator within its `cache_seconds` (10 s by default, at most 60) |
 
 An agent token lives no longer than the user's token it came from, and at
-most `tokens.agent_seconds` (300 s). There's no strict mode in phase 1
-(validators checking a revoked-session list); it's planned, behind
-introspection.
+most `tokens.agent_seconds` (300 s). A validator that can't wait can run
+in strict mode, asking the issuer about each token (RFC 7662); pushing
+revocations to validators is phase 3.
 
 ## Refresh tokens
 
@@ -139,9 +200,12 @@ too. A dev token can't be mistaken for a real one by a production service.
 
 ## Logs
 
-No token, ID token, refresh token or client assertion is ever logged. Audit
-events are built from a fixed list of fields (`jti`, `sid`, `sub`,
-`client_id`, `act`, `aud`, scopes, reasons). Refusal messages never echo
+No token, ID token, refresh token or client assertion is ever logged, and
+nor are authorization codes, PKCE verifiers, `state`, `nonce` or pending
+request handles. Codes, refresh tokens, browser bindings and upstream
+`state` are stored only as SHA-256 hashes. Audit events are built from a
+fixed list of fields (`jti`, `sid`, `sub`, `client_id`, `act`, `aud`,
+scopes, reasons). Refusal messages never echo
 token material. `/token` refuses parameters in the URL, so a token can't
 land in an access log, and the server runs with uvicorn's access log off.
 `sub` is a member ID you chose, and `sid`/`jti` are random, but the audit
