@@ -569,6 +569,73 @@ def build() -> None:
     refuse("order-unavailable-before-unknown-set", ref(v=V_UNPUBLISHED, sets=("ghost",)), "permission sets unavailable",
            "Without the document, no set can be known.")
 
+    # --- the revocation list (section 4.6) --------------------------------------------------------------------------
+    def revocations(iat: int = NOW, sids: Any = ("s-other",), clients: Any = None, h: Any = None, **payload: Any) -> str:
+        body = {"iss": ISSUER, "iat": iat, "sids": list(sids) if isinstance(sids, tuple) else sids,
+                "clients": {"other": NOW} if clients is None else clients, **payload}
+        body = {k: v for k, v in body.items() if v is not ...}
+        head = {"alg": "ES256", "typ": "revocations+jwt", "kid": KIDS["main"], **(h or {})}
+        return token(head, body)
+
+    def strict(text: Any, **more: Any) -> dict[str, Any]:
+        return {"revocation_list": text, **more}
+
+    accept("accept-revocations-not-listed", token(), "Neither the session nor the client is listed.",
+           validator=strict(revocations()))
+    refuse("revocations-session", token(), "session revoked", "The token's session is listed.",
+           validator=strict(revocations(sids=("s-other", "s-1"))))
+    refuse("revocations-client", token(), "client removed", "The token's client was removed when it was issued.",
+           validator=strict(revocations(clients={"web": NOW - 10})))
+    refuse("revocations-client-after", token(), "client removed", "Removed after the token was issued.",
+           validator=strict(revocations(clients={"web": NOW})))
+    accept("accept-revocations-client-back", token(), "Removed before the token was issued: it was put back since.",
+           validator=strict(revocations(clients={"web": NOW - 11})))
+    accept("accept-revocations-30-seconds-old", token(), "A list 30 s old is still usable.",
+           validator=strict(revocations(iat=NOW - 30)))
+    refuse("revocations-31-seconds-old", token(), "revocation list unavailable", "A list 31 s old is too stale.",
+           validator=strict(revocations(iat=NOW - 31)))
+    refuse("revocations-max-stale", token(), "revocation list unavailable", "Older than a configured max_stale.",
+           validator=strict(revocations(iat=NOW - 11), revocation_max_stale=10))
+    accept("accept-revocations-iat-inside-leeway", token(), "A list from 30 s ahead is inside the leeway.",
+           validator=strict(revocations(iat=NOW + 30)))
+    refuse("revocations-iat-past-leeway", token(), "revocation list unavailable",
+           "A list from 31 s ahead doesn't check out.", validator=strict(revocations(iat=NOW + 31)))
+    refuse("revocations-none", token(), "revocation list unavailable", "The issuer couldn't be reached.",
+           validator=strict(None))
+    for name, text in (
+        ("typ-access-token", revocations(h={"typ": "at+jwt"})),
+        ("typ-case", revocations(h={"typ": "Revocations+JWT"})),
+        ("alg-none", revocations(h={"alg": "none"})),
+        ("forbidden-header", revocations(h={"jku": "https://evil.example"})),
+        ("unknown-kid", revocations(h={"kid": "nope"})),
+        ("other-issuer", revocations(iss="https://evil.example.com")),
+        ("extra-member", revocations(x=1)),
+        ("missing-clients", revocations(clients=...)),
+        ("duplicate-sids", revocations(sids=("s-1", "s-1"))),
+        ("empty-sid", revocations(sids=("",))),
+        ("sids-string", revocations(sids="s-1")),
+        ("clients-array", revocations(clients=["web"])),
+        ("clients-string-time", revocations(clients={"web": str(NOW)})),
+        ("float-iat", revocations(iat=NOW + 0.5)),
+        ("an-access-token", token()),
+        ("not-base64url", "+" + revocations()[1:]),
+        ("garbage", "not a list"),
+    ):
+        refuse(f"revocations-{name}", token(), "revocation list unavailable",
+               f"A list that doesn't check out ({name.replace('-', ' ')}) is one never received.",
+               validator=strict(text))
+    signed_elsewhere = revocations()
+    h_, b_, _ = signed_elsewhere.split(".")
+    refuse("revocations-bad-signature", token(), "revocation list unavailable",
+           "A list not signed by the issuer's key.",
+           validator=strict(f"{h_}.{b_}." + b64url(es256_sign(OTHER, f"{h_}.{b_}".encode()))))
+    refuse("order-session-before-client", token(), "session revoked", "The session is checked before the client.",
+           validator=strict(revocations(sids=("s-1",), clients={"web": NOW})))
+    refuse("order-dev-before-revocations", token(c=claims(dev=True)), "dev-mode token refused outside dev mode",
+           "The list is consulted only for a token every other check accepts.", validator=strict(None))
+    refuse("order-permission-sets-before-revocations", ref(v=V_UNPUBLISHED), "permission sets unavailable",
+           "Permission sets are resolved before the list is consulted.", validator=strict(None))
+
 
 def main() -> None:
     build()

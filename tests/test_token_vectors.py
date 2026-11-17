@@ -14,6 +14,7 @@ import pytest
 from gatehouse_issuer import InvalidToken, TokenValidator
 from gatehouse_issuer.jwks import StaticKeys
 from gatehouse_issuer.permsets import StaticPermissionSets
+from gatehouse_issuer.revocations import RevocationList
 
 SPEC = Path(__file__).parent.parent / "spec"
 VECTORS = json.loads((SPEC / "token-vectors.json").read_text(encoding="utf-8"))
@@ -37,6 +38,20 @@ def _spec_reasons():
 REASONS = _spec_reasons()
 
 
+def _revocations(settings):
+    if "revocation_list" not in settings:
+        return None
+    text = settings["revocation_list"]
+
+    def fetch(url, timeout, max_bytes):
+        if text is None:
+            raise OSError("the issuer couldn't be reached")
+        return text.encode("utf-8")
+
+    return RevocationList(settings["issuer"], keys=StaticKeys(VECTORS["jwks"]), fetch=fetch,
+                          clock=lambda: settings["now"], max_stale=settings.get("revocation_max_stale", 30))
+
+
 def _validator(case):
     settings = {**VECTORS["validator"], **case.get("validator", {})}
     return TokenValidator(
@@ -48,6 +63,7 @@ def _validator(case):
         max_token_bytes=settings["max_token_bytes"],
         clock=lambda: settings["now"],
         permission_sets=StaticPermissionSets(VECTORS["permission_sets"]),
+        revocations=_revocations(settings),
     )
 
 

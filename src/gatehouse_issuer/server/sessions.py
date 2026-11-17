@@ -193,6 +193,22 @@ class PermissionSetStore(Protocol):
     def permission_sets(self, version: str) -> bytes | None: ...
 
 
+@runtime_checkable
+class RevocationStore(Protocol):
+    """What the revocation list is built from (decisions B32 to B34)."""
+
+    def revoked_since(self, since: int) -> list[str]:
+        """Every session revoked at or after ``since``."""
+
+    def reconcile_principals(self, present: Mapping[str, str], *, now: int, prune_before: int) -> None:
+        """Record which clients and agents (ID → ``client`` or ``agent``)
+        the config names now: one it named before and doesn't now is marked
+        removed at ``now``. Removals older than ``prune_before`` are dropped."""
+
+    def removed_principals(self, since: int) -> dict[str, int]:
+        """Clients and agents removed at or after ``since``, and when."""
+
+
 def hash_refresh_token(token: str) -> str:
     # A 256-bit random secret needs no slow hash: there's nothing to guess.
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -291,6 +307,13 @@ CREATE TABLE IF NOT EXISTS permission_set_documents (
     version TEXT PRIMARY KEY,
     body BLOB NOT NULL,
     last_used_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_revoked ON sessions (revoked_at);
+CREATE TABLE IF NOT EXISTS principals (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    present_at INTEGER NOT NULL,
+    removed_at INTEGER
 );
 """
 
@@ -520,6 +543,33 @@ class SqliteSessionStore:
         with self._lock:
             row = self._db.execute("SELECT body FROM permission_set_documents WHERE version = ?", (version,)).fetchone()
         return None if row is None else bytes(row["body"])
+
+    def revoked_since(self, since: int) -> list[str]:
+        with self._lock:
+            rows = self._db.execute("SELECT sid FROM sessions WHERE revoked_at >= ? ORDER BY sid", (since,)).fetchall()
+        return [r["sid"] for r in rows]
+
+    def reconcile_principals(self, present: Mapping[str, str], *, now: int, prune_before: int) -> None:
+        with self._tx() as db:
+            for pid, kind in present.items():
+                db.execute(
+                    "INSERT INTO principals (id, kind, present_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, "
+                    "present_at = MAX(present_at, excluded.present_at)",
+                    (pid, kind, now),
+                )
+            known = [r["id"] for r in db.execute(
+                "SELECT id FROM principals WHERE removed_at IS NULL OR removed_at < present_at")]
+            for pid in known:
+                if pid not in present:
+                    db.execute("UPDATE principals SET removed_at = ? WHERE id = ?", (now, pid))
+            db.execute("DELETE FROM principals WHERE removed_at IS NOT NULL AND removed_at >= present_at "
+                       "AND removed_at < ?", (prune_before,))
+
+    def removed_principals(self, since: int) -> dict[str, int]:
+        with self._lock:
+            rows = self._db.execute("SELECT id, removed_at FROM principals WHERE removed_at >= ?", (since,)).fetchall()
+        return {r["id"]: r["removed_at"] for r in rows}
 
     def ping(self) -> None:
         with self._lock:

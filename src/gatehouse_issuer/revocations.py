@@ -1,0 +1,229 @@
+"""Strict mode by revocation list (decisions B32 to B35).
+
+Offline validation can't see a revoked session until the token expires (at
+most five minutes). A validator that can't wait passes a
+:class:`RevocationList`, which polls the issuer's signed list of what was
+revoked recently and refuses any token on it::
+
+    from gatehouse_issuer import RevocationList, TokenValidator
+
+    validator = TokenValidator("https://auth.example.com", "https://mcp.example.com",
+                               revocations=RevocationList("https://auth.example.com"))
+
+Unlike introspection, the validator holds no key: the list is public and
+signed with the issuer's own key, checked against the JWKS. It names:
+
+- every session revoked within the longest token lifetime plus leeway
+  (``/revoke``, the CLI, the admin API, reuse detection, a removed member);
+- every client and agent removed from the config in that time, with when,
+  so a token issued to one before then is refused.
+
+It fails closed: once the newest good list is older than ``max_stale``
+seconds (30 by default, 60 at most), every token is refused until the
+issuer answers again. ``spec/tokens.md`` section 4.6 is the format.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
+
+from ._jose import Malformed, b64url_decode, es256_ok, loads_object
+from .jwks import JWKSCache, KeySource, KeyUnavailable, UnknownKey, check_fetch_url
+
+__all__ = ["REVOCATIONS_PATH", "REVOCATIONS_TYP", "Refused", "RevocationList", "Revocations", "parse_revocation_list"]
+
+REVOCATIONS_PATH = "/revocations"
+REVOCATIONS_TYP = "revocations+jwt"
+_FORBIDDEN_HEADERS = ("crit", "jwk", "jku", "x5u", "x5c")
+_MAX_LIST = 2 * 1024 * 1024
+_MAX_STALE = 60
+
+Fetcher = Callable[[str, float, int], bytes]
+
+
+class Refused(Exception):
+    """A token the list refuses, or a list too stale to trust. ``reason``
+    is one of spec/tokens.md section 4.2's."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Revocations:
+    """One list that checked out."""
+
+    issued_at: int
+    sids: frozenset[str]
+    clients: Mapping[str, int]
+    """Client or agent ID → when it was removed."""
+
+
+def parse_revocation_list(text: str, *, issuer: str, keys: KeySource, now: int, leeway: int = 30) -> Revocations:
+    """Check a list as spec/tokens.md section 4.6 says. Anything that
+    doesn't check out raises ``ValueError``: the caller treats it as a list
+    it never got."""
+    if not isinstance(text, str) or not text.isascii() or text.count(".") != 2:
+        raise ValueError("not a compact JWS")
+    head, body, sig = text.split(".")
+    try:
+        header = loads_object(b64url_decode(head))
+        signature = b64url_decode(sig)
+        payload_bytes = b64url_decode(body)
+    except Malformed:
+        raise ValueError("not strict base64url or JSON") from None
+    if header.get("alg") != "ES256" or header.get("typ") != REVOCATIONS_TYP:
+        raise ValueError("not a revocation list")
+    if any(name in header for name in _FORBIDDEN_HEADERS):
+        raise ValueError("forbidden header parameter")
+    kid = header.get("kid")
+    if not isinstance(kid, str) or not kid:
+        raise ValueError("no kid")
+    try:
+        key = keys.get(kid)
+    except (UnknownKey, KeyUnavailable):
+        raise ValueError("unknown kid") from None
+    if not es256_ok(key, f"{head}.{body}".encode("ascii"), signature):
+        raise ValueError("bad signature")
+    try:
+        claims = loads_object(payload_bytes)
+    except Malformed:
+        raise ValueError("not strict JSON") from None
+    if set(claims) != {"iss", "iat", "sids", "clients"} or claims["iss"] != issuer:
+        raise ValueError("not this issuer's list")
+    iat, sids, clients = claims["iat"], claims["sids"], claims["clients"]
+    if type(iat) is not int or iat > now + leeway:
+        raise ValueError("issued in the future")
+    if not isinstance(sids, list) or not all(isinstance(s, str) and s for s in sids) or len(set(sids)) != len(sids):
+        raise ValueError("sids is an array of distinct session IDs")
+    if not isinstance(clients, dict) or not all(isinstance(c, str) and c and type(at) is int
+                                                 for c, at in clients.items()):
+        raise ValueError("clients maps IDs to when they were removed")
+    return Revocations(iat, frozenset(sids), dict(clients))
+
+
+def _fetch(url: str, timeout: float, max_bytes: int) -> bytes:
+    from .jwks import _OPENER
+
+    request = urllib.request.Request(url, headers={"Accept": "application/jwt", "User-Agent": "gatehouse-issuer"})
+    with _OPENER.open(request, timeout=timeout) as response:
+        if response.status != 200:
+            raise OSError(f"revocation list fetch returned {response.status}")
+        body = response.read(max_bytes + 1)
+    if len(body) > max_bytes:
+        raise OSError("revocation list too large")
+    return body
+
+
+class RevocationList:
+    """The issuer's revocation list, polled. One instance per issuer; it can
+    be shared by every validator of that issuer. Safe across threads.
+
+    A list is fetched when the one in hand is older than ``poll_seconds``
+    (lazily, during a check, like the JWKS cache), by one thread at a time
+    while the one in hand is still fresh enough to use."""
+
+    def __init__(
+        self,
+        issuer: str,
+        *,
+        keys: KeySource | None = None,
+        url: str | None = None,
+        max_stale: float = 30,
+        poll_seconds: float = 5,
+        leeway: int = 30,
+        timeout: float = 5,
+        max_bytes: int = _MAX_LIST,
+        fetch: Fetcher | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if not 0 < max_stale <= _MAX_STALE:
+            raise ValueError(f"max_stale must be more than 0 and at most {_MAX_STALE} seconds: a list older than that "
+                             "defeats strict mode")
+        if not 0 < poll_seconds < max_stale:
+            raise ValueError("poll_seconds must be more than 0 and less than max_stale")
+        self.issuer = issuer
+        self.url = check_fetch_url(url or issuer.rstrip("/") + REVOCATIONS_PATH)
+        self.keys: KeySource = keys or JWKSCache(issuer.rstrip("/") + "/.well-known/jwks.json", strict=True)
+        self._max_stale = max_stale
+        self._poll = poll_seconds
+        self._leeway = leeway
+        self._timeout = timeout
+        self._max_bytes = max_bytes
+        self._fetch = fetch or _fetch
+        self._clock = clock
+        self._cond = threading.Condition()
+        self._current: Revocations | None = None
+        self._last_attempt: float | None = None
+        self._fetching = False
+
+    def _usable(self, now: float) -> bool:
+        return self._current is not None and now - self._current.issued_at <= self._max_stale
+
+    def _refresh(self) -> None:
+        now = self._clock()
+        try:
+            text = self._fetch(self.url, self._timeout, self._max_bytes).decode("ascii")
+            fresh = parse_revocation_list(text.strip(), issuer=self.issuer, keys=self.keys, now=int(now),
+                                          leeway=self._leeway)
+        except (OSError, ValueError, urllib.error.URLError):
+            return
+        with self._cond:
+            if self._current is None or fresh.issued_at >= self._current.issued_at:
+                self._current = fresh
+
+    def current(self) -> Revocations:
+        """The newest good list, fetching one when it's due: every
+        ``poll_seconds`` while the list in hand is usable, at most once a
+        second while it isn't. While one thread fetches, the others carry on
+        with the list in hand, or wait for the fetch if it's too old to use.
+        Raises :class:`Refused` when there's no list fresh enough to trust."""
+        with self._cond:
+            while True:
+                now = self._clock()
+                usable = self._usable(now)
+                if self._fetching:
+                    if usable:
+                        return self._current  # type: ignore[return-value]
+                    self._cond.wait(self._timeout + 1)
+                    continue
+                since = None if self._last_attempt is None else now - self._last_attempt
+                if since is not None and since < (self._poll if usable else 1.0):
+                    if usable:
+                        return self._current  # type: ignore[return-value]
+                    raise Refused("revocation list unavailable")
+                self._fetching = True
+                self._last_attempt = now
+                break
+        try:
+            self._refresh()
+        finally:
+            with self._cond:
+                self._fetching = False
+                self._cond.notify_all()
+        with self._cond:
+            if self._usable(self._clock()):
+                return self._current  # type: ignore[return-value]
+        raise Refused("revocation list unavailable")
+
+    def check(self, verified: Any) -> None:
+        """Refuse ``verified`` (a :class:`~gatehouse_issuer.VerifiedToken`)
+        if the list names its session, or its client as removed since it
+        was issued."""
+        revocations = self.current()
+        if verified.session_id in revocations.sids:
+            raise Refused("session revoked")
+        removed = revocations.clients.get(verified.client_id)
+        if removed is not None and verified.claims["iat"] <= removed:
+            raise Refused("client removed")
+
+    async def acheck(self, verified: Any) -> None:
+        from .jwks import _to_thread
+
+        await _to_thread(self.check, verified)

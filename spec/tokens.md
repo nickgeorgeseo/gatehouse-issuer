@@ -108,6 +108,7 @@ A validator is configured with:
 | `leeway` | 30 | whole seconds, from 0 to 300 |
 | `dev` | false | accept tokens marked `"dev": true` |
 | `max_token_bytes` | 16384 | |
+| revocation list | off | strict mode without a key (section 4.6), with `max_stale` (30 s, more than 0 and at most 60) and `poll_seconds` (5 s, less than `max_stale`) |
 
 A setting that breaks its rule is a configuration error: the validator
 doesn't start.
@@ -154,6 +155,9 @@ value taken from it.
 | 31 | `dev` is absent, or the validator is in dev mode | `dev-mode token refused outside dev mode` |
 | 32 | With `perms_ref`: the document for its `v` can be had, and checks out (section 4.5) | `permission sets unavailable` |
 | 33 | With `perms_ref`: the document has every set the token names | `unknown permission set` |
+| 34 | With a revocation list (section 4.6): the validator holds one that checked out and is no older than `max_stale` | `revocation list unavailable` |
+| 35 | With a revocation list: it doesn't name the token's `sid` | `session revoked` |
+| 36 | With a revocation list: it doesn't name the token's `client_id` as removed at or after the token's `iat` | `client removed` |
 
 ### 4.3 What a verified token gives
 
@@ -222,6 +226,44 @@ A version is the hash of its document, so a document that checked out
 never changes: a validator keeps it as long as it likes. A fetch that
 failed is not retried for the same version for 5 seconds.
 
+### 4.6 The revocation list
+
+A validator in strict mode (design decisions B32 to B35) polls the issuer's
+list of what was revoked recently, and refuses any token on it. The list is
+public and signed with the issuer's own key, so the validator holds no
+secret.
+
+**Fetching.** From `<issuer>/revocations`, fetched like the JWKS (https
+only, plain http to a loopback host for development, no redirects), at
+most 2 MiB. While the validator holds a usable list it fetches a new one
+every `poll_seconds`; while it doesn't, at most once a second.
+
+**The list** is a JWS in compact serialisation. It checks out only if all
+of these hold; a list that doesn't is treated as one never received:
+
+1. it is ASCII with exactly two `.`, and each segment is strict base64url
+   (section 2); the header and payload are strict JSON objects;
+2. the header's `alg` is `ES256`, its `typ` is exactly `revocations+jwt`,
+   its `kid` is a non-empty string, and it has none of `crit`, `jwk`,
+   `jku`, `x5u`, `x5c`;
+3. the signature is a valid ES256 signature, as in check 11, by the
+   issuer's key with that `kid` (section 3);
+4. the payload has exactly these members: `iss`, equal to the configured
+   issuer; `iat`, an integer no later than `now` + 30; `sids`, an array of
+   distinct non-empty strings; and `clients`, an object whose every member
+   is a non-empty string naming an integer.
+
+**Using it.** A list is usable while `now` − `iat` ≤ `max_stale`; of two
+lists that checked out, the one with the later `iat` is kept. A token is
+refused if its `sid` is in `sids`, or if `clients` names its `client_id`
+with a time at or after the token's `iat`: a client or agent removed from
+the issuer's config, whose tokens from before then are refused, while
+tokens issued after it was put back are not.
+
+The issuer lists every session revoked, and every client and agent
+removed, within the longest token lifetime plus leeway, since nothing
+older can refuse a live token.
+
 ## 5. Test vectors
 
 [`token-vectors.json`](token-vectors.json) is an object with:
@@ -232,6 +274,11 @@ failed is not retried for the same version for 5 seconds.
 | `jwks` | the key set every case is checked against, including entries section 3 says to skip |
 | `validator` | the settings every case uses, unless the case overrides some: `issuer`, `audience`, `leeway`, `dev`, `max_token_bytes`, and `now`, the clock |
 | `permission_sets` | the documents a validator can fetch, by version: each is the document's exact text, and a document that doesn't check out is one the validator can't use |
+
+A case's `validator` may also set `revocation_list`: the text the issuer's
+`/revocations` returns for the case, or `null` for a fetch that fails. The
+validator is then in strict mode (section 4.6), with `max_stale` 30 unless
+the case sets `revocation_max_stale`, and its first poll happens at `now`.
 | `cases` | the cases |
 
 Each case has:

@@ -90,6 +90,10 @@ CREATE TABLE IF NOT EXISTS signing_keys (
 CREATE TABLE IF NOT EXISTS permission_set_documents (
     version TEXT PRIMARY KEY, body BYTEA NOT NULL, last_used_at BIGINT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS sessions_revoked ON sessions (revoked_at);
+CREATE TABLE IF NOT EXISTS principals (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, present_at BIGINT NOT NULL, removed_at BIGINT
+);
 """
 #: Earlier schemas this one is a superset of: its tables are all created IF NOT EXISTS.
 _UPGRADES_FROM = ("2",)
@@ -315,6 +319,33 @@ class PostgresStore:
     def permission_sets(self, version: str) -> bytes | None:
         row = self._one("SELECT body FROM permission_set_documents WHERE version = %s", (version,))
         return None if row is None else bytes(row["body"])
+
+    def revoked_since(self, since: int) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT sid FROM sessions WHERE revoked_at >= %s ORDER BY sid", (since,)).fetchall()
+        return [r["sid"] for r in rows]
+
+    def reconcile_principals(self, present: Mapping[str, str], *, now: int, prune_before: int) -> None:
+        with self._tx() as conn:
+            for pid, kind in present.items():
+                conn.execute(
+                    "INSERT INTO principals (id, kind, present_at) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, "
+                    "present_at = GREATEST(principals.present_at, EXCLUDED.present_at)",
+                    (pid, kind, now),
+                )
+            known = [r["id"] for r in conn.execute(
+                "SELECT id FROM principals WHERE removed_at IS NULL OR removed_at < present_at").fetchall()]
+            for pid in known:
+                if pid not in present:
+                    conn.execute("UPDATE principals SET removed_at = %s WHERE id = %s", (now, pid))
+            conn.execute("DELETE FROM principals WHERE removed_at IS NOT NULL AND removed_at >= present_at "
+                         "AND removed_at < %s", (prune_before,))
+
+    def removed_principals(self, since: int) -> dict[str, int]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT id, removed_at FROM principals WHERE removed_at >= %s", (since,)).fetchall()
+        return {r["id"]: r["removed_at"] for r in rows}
 
     def ping(self) -> None:
         self._one("SELECT 1 AS ok")

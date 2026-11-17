@@ -46,6 +46,7 @@ __all__ = [
     "IssuerConfig",
     "LoginSettings",
     "RateLimits",
+    "RevocationSettings",
     "TokenSettings",
     "UpstreamSettings",
     "load_config",
@@ -58,7 +59,7 @@ DIRECTORY_KEYS = (
 )
 TOP_KEYS = (
     "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",
-    "rate_limits", "trusted_proxies", "cookies", *DIRECTORY_KEYS,
+    "rate_limits", "trusted_proxies", "cookies", "revocations", *DIRECTORY_KEYS,
 )
 
 
@@ -136,6 +137,14 @@ class CookieSettings:
 
 
 @dataclass(frozen=True)
+class RevocationSettings:
+    """The revocation list at ``/revocations`` (decisions B32 to B35), for
+    validators in strict mode. Off by default."""
+
+    enabled: bool = False
+
+
+@dataclass(frozen=True)
 class RateLimits:
     per_ip: Limit = Limit(per_minute=60, burst=30)
     per_client: Limit = Limit(per_minute=120, burst=60)
@@ -159,6 +168,7 @@ class IssuerConfig:
     dev: bool
     source: Path | None = None
     cookies: CookieSettings = CookieSettings()
+    revocations: RevocationSettings = RevocationSettings()
     kms_key: str | None = None
     """``keys.gcp_kms``: signing keys are Cloud KMS key versions (B20)."""
     postgres_dsn: str | None = None
@@ -305,6 +315,15 @@ def _origin_of(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}".lower()
 
 
+def _revocations(raw: Any) -> RevocationSettings:
+    section = _mapping(raw, "revocations")
+    _only(section, {"enabled"}, "revocations")
+    enabled = section.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("revocations.enabled must be true or false")
+    return RevocationSettings(enabled)
+
+
 def _cookies(raw: Any, issuer: str, directory: Directory, dev: bool) -> CookieSettings:
     from .membership import PublicClient
 
@@ -449,6 +468,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         dev=dev,
         source=source,
         cookies=_cookies(raw.get("cookies"), issuer, directory, dev),
+        revocations=_revocations(raw.get("revocations")),
         postgres_dsn=postgres,
         store_schema=schema,
         kms_key=kms_key,

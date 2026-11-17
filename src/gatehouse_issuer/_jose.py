@@ -25,7 +25,8 @@ import json
 import re
 from typing import Any
 
-__all__ = ["MAX_DEPTH", "MAX_SAFE_INTEGER", "Malformed", "ascii_lower", "b64url_decode", "loads", "loads_object"]
+__all__ = ["MAX_DEPTH", "MAX_SAFE_INTEGER", "Malformed", "ascii_lower", "b64url_decode", "es256_ok", "loads",
+           "loads_object"]
 
 MAX_SAFE_INTEGER = 2**53 - 1
 MAX_DEPTH = 16
@@ -115,3 +116,17 @@ def ascii_lower(text: str) -> str | None:
     """``text`` lower-cased if it's ASCII, else None: header values such as
     ``typ`` compare case-insensitively in ASCII only (RFC 7515 §4.1.9)."""
     return text.lower() if text.isascii() else None
+
+
+def es256_ok(key: Any, signing_input: bytes, signature: bytes) -> bool:
+    """ES256 over the raw ``header.payload`` text: exactly 64 bytes of R‖S
+    (RFC 7518 §3.4), with a P-256 public key (a ``PyJWK`` or the key itself)."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from jwt.algorithms import ECAlgorithm
+
+    public = getattr(key, "key", key)
+    if len(signature) != 64 or not isinstance(public, ec.EllipticCurvePublicKey):
+        return False
+    if not isinstance(public.curve, ec.SECP256R1):
+        return False
+    return bool(ECAlgorithm(ECAlgorithm.SHA256).verify(signing_input, public, signature))

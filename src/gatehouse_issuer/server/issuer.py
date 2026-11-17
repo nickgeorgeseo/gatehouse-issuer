@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import secrets
 import sys
+import threading
 import time
 import urllib.parse
 from typing import Any, Callable, Iterable, Mapping, Sequence, Union
@@ -106,6 +107,10 @@ class Issuer:
         self.documents = documents or MetadataDocuments(clock=clock)
         self._touched: dict[str, int] = {}
         """Permission-set versions this process wrote to the store, and when (B37)."""
+        self._reconciled: Any = None
+        """The directory snapshot the store was last reconciled with (B34)."""
+        self._reconcile_lock = threading.Lock()
+        self._revocation_list: tuple[int, str] | None = None
         self.grants: dict[str, GrantHandler] = {}
         for grant in default_grants() if grants is None else grants:
             self.register_grant(grant)
@@ -403,6 +408,9 @@ class Issuer:
     # --- the endpoints ---------------------------------------------------------------------------
 
     async def token(self, request: TokenRequest) -> dict[str, Any]:
+        from .revocations import reconcile
+
+        await reconcile(self)
         grant_type = request.get("grant_type")
         try:
             if grant_type is None:

@@ -131,6 +131,32 @@ def test_permission_set_documents(store):
     assert store.permission_sets("nope") is None
 
 
+def test_revoked_sessions_since(store):
+    """Phase 3 (B32): what the revocation list is built from."""
+    a, b = session(store), session(store)
+    store.revoke_session(a.sid, "test", now=NOW - 100)
+    store.revoke_session(b.sid, "test", now=NOW)
+    assert store.revoked_since(NOW - 50) == [b.sid]
+    assert sorted(store.revoked_since(NOW - 100)) == sorted([a.sid, b.sid])
+
+
+def test_removed_clients_and_agents(store):
+    """Phase 3 (B34): removed, put back, removed again, and dropped."""
+    store.reconcile_principals({"web": "client", "bot": "agent"}, now=NOW, prune_before=0)
+    assert store.removed_principals(0) == {}
+    store.reconcile_principals({"web": "client"}, now=NOW + 10, prune_before=0)
+    assert store.removed_principals(0) == {"bot": NOW + 10}
+    store.reconcile_principals({"web": "client"}, now=NOW + 20, prune_before=0)
+    assert store.removed_principals(0) == {"bot": NOW + 10}, "still removed, at the same time"
+    store.reconcile_principals({"web": "client", "bot": "agent"}, now=NOW + 30, prune_before=0)
+    assert store.removed_principals(0) == {"bot": NOW + 10}, "back, but tokens from before stay refused"
+    store.reconcile_principals({"web": "client"}, now=NOW + 40, prune_before=0)
+    assert store.removed_principals(0) == {"bot": NOW + 40}, "removed again: the newer time counts"
+    assert store.removed_principals(NOW + 41) == {}
+    store.reconcile_principals({"web": "client"}, now=NOW + 1000, prune_before=NOW + 500)
+    assert store.removed_principals(0) == {}, "dropped once no token from before can be live"
+
+
 # --- what only a shared database shows -------------------------------------------------------
 
 

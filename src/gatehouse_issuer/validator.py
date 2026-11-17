@@ -32,10 +32,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
-from cryptography.hazmat.primitives.asymmetric import ec
-from jwt.algorithms import ECAlgorithm
-
-from ._jose import Malformed, ascii_lower, b64url_decode, loads_object
+from ._jose import Malformed, ascii_lower, b64url_decode, es256_ok, loads_object
 from .claims import (
     ACCESS_TOKEN_TYP,
     KNOWN_CLAIMS,
@@ -50,7 +47,6 @@ from .permsets import PermissionSetCache, PermissionSetSource, PermsRef, SetsUna
 __all__ = ["ConfigurationError", "InvalidToken", "TokenValidator", "VerifiedToken"]
 
 ALGORITHM = "ES256"
-_ES256 = ECAlgorithm(ECAlgorithm.SHA256)
 _FORBIDDEN_HEADERS = ("crit", "jwk", "jku", "x5u", "x5c")
 _TYPS = (ACCESS_TOKEN_TYP, "application/" + ACCESS_TOKEN_TYP)
 _MAX_LEEWAY = 300
@@ -137,6 +133,7 @@ class TokenValidator:
         clock: Callable[[], float] = time.time,
         introspect: Any = None,
         permission_sets: PermissionSetSource | None = None,
+        revocations: Any = None,
     ) -> None:
         """``introspect``: an :class:`~gatehouse_issuer.Introspector` for
         strict mode, where the issuer also confirms each token is still live
@@ -145,9 +142,18 @@ class TokenValidator:
         ``permission_sets``: where to get the sets a token names in
         ``perms_ref`` (B37). By default they're fetched from the issuer's
         ``/permission-sets/<v>`` the first time a version is seen, checked
-        against the version's hash, and kept."""
+        against the version's hash, and kept.
+
+        ``revocations``: a :class:`~gatehouse_issuer.RevocationList` for
+        strict mode without a key (B32 to B35): tokens whose session was
+        revoked, or whose client was removed, are refused within seconds.
+        Off by default. It may be combined with ``introspect``, and is
+        checked first."""
         self.issuer = _check_issuer(issuer, dev=dev)
         self.introspect = introspect
+        if revocations is not None and getattr(revocations, "issuer", self.issuer).rstrip("/") != self.issuer.rstrip("/"):
+            raise ConfigurationError("the revocation list is another issuer's")
+        self.revocations = revocations
         self.audiences = _check_audiences(audience)
         if not isinstance(leeway, int) or not 0 <= leeway <= _MAX_LEEWAY:
             raise ConfigurationError(f"leeway must be whole seconds between 0 and {_MAX_LEEWAY}")
@@ -177,6 +183,13 @@ class TokenValidator:
             except SetsUnavailable:
                 raise InvalidToken("permission sets unavailable") from None
             verified = self._resolved(verified, sets)
+        if self.revocations is not None:
+            from .revocations import Refused
+
+            try:
+                self.revocations.check(verified)
+            except Refused as exc:
+                raise InvalidToken(exc.reason) from None
         self._strict(token, verified)
         return verified
 
@@ -227,6 +240,13 @@ class TokenValidator:
             except SetsUnavailable:
                 raise InvalidToken("permission sets unavailable") from None
             verified = self._resolved(verified, sets)
+        if self.revocations is not None:
+            from .revocations import Refused
+
+            try:
+                await self.revocations.acheck(verified)
+            except Refused as exc:
+                raise InvalidToken(exc.reason) from None
         if self.introspect is not None:
             from .jwks import _to_thread
 
@@ -266,7 +286,7 @@ class TokenValidator:
             signature = b64url_decode(signature_segment)
         except Malformed:
             raise InvalidToken("bad signature") from None
-        if not _signature_ok(key, signing_input.encode("ascii"), signature):
+        if not es256_ok(key, signing_input.encode("ascii"), signature):
             raise InvalidToken("bad signature")
         try:
             claims = loads_object(b64url_decode(signing_input.split(".")[1]))
@@ -358,17 +378,6 @@ class TokenValidator:
             dev="dev" in claims,
             perms_ref=perms_ref,
         )
-
-
-def _signature_ok(key: Any, signing_input: bytes, signature: bytes) -> bool:
-    """ES256 over the raw ``header.payload`` text: exactly 64 bytes of R‖S
-    (RFC 7518 §3.4), with a P-256 public key."""
-    public = getattr(key, "key", key)
-    if len(signature) != 64 or not isinstance(public, ec.EllipticCurvePublicKey):
-        return False
-    if not isinstance(public.curve, ec.SECP256R1):
-        return False
-    return bool(_ES256.verify(signing_input, public, signature))
 
 
 def _freeze(value: Any) -> Any:
