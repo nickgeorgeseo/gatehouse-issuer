@@ -7,6 +7,7 @@ and the mcp-gatehouse adapter is ``gatehouse_issuer.gatehouse``
 """
 
 from .claims import ACCESS_TOKEN_TYP, AuthorizationDetail
+from .introspection import Introspector
 from .jwks import JWKSCache, StaticKeys
 from .permissions import (
     PERMS_VERSION,
@@ -25,6 +26,7 @@ __all__ = [
     "PERMS_VERSION",
     "AuthorizationDetail",
     "ConfigurationError",
+    "Introspector",
     "InvalidToken",
     "JWKSCache",
     "MalformedPermission",

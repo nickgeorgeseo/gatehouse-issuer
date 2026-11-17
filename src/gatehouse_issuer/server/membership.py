@@ -111,6 +111,9 @@ class ServiceClient:
     groups: tuple[str, ...]
     org: str | None
     keys: KeySource = field(repr=False, compare=False)
+    introspects: frozenset[str] = frozenset()
+    """The audiences whose tokens it may introspect (RFC 7662): the
+    resources this client serves. Empty: it may introspect nothing."""
 
 
 @dataclass(frozen=True)
@@ -392,18 +395,21 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
                   where)
             clients[client_id] = _public_client(client_id, entry, where, audiences, scope_ceilings)
         elif kind == "service":
-            _only(entry, {"type", "audiences", "scopes", "groups", "org", "jwk", "jwks", "jwks_url"}, where)
+            _only(entry, {"type", "audiences", "scopes", "groups", "org", "jwk", "jwks", "jwks_url", "introspects"},
+                  where)
             org = entry.get("org")
             if org is not None and (not isinstance(org, str) or not org):
                 raise ConfigError(f"{where}.org must be a non-empty string")
+            introspects = _audience_list(entry.get("introspects"), f"{where}.introspects", audiences)
             clients[client_id] = ServiceClient(
                 client_id, _audience_list(entry.get("audiences"), f"{where}.audiences", audiences),
                 _scopes(entry.get("scopes"), f"{where}.scopes"), group_list(entry.get("groups"), f"{where}.groups"),
-                org, _keys(entry, where),
+                org, _keys(entry, where), introspects,
             )
         else:
             raise ConfigError(f"{where}.type must be public or service")
-        if not clients[client_id].audiences:
+        made = clients[client_id]
+        if not made.audiences and not (isinstance(made, ServiceClient) and made.introspects):
             raise ConfigError(f"{where}.audiences: list the audiences this client may get tokens for")
 
     agents: dict[str, Agent] = {}

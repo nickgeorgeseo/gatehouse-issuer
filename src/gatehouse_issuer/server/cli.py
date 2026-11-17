@@ -4,6 +4,7 @@
 
     gatehouse-issuer serve --config issuer.yaml [--dev] [--host 0.0.0.0] [--port 8000]
     gatehouse-issuer check --config issuer.yaml
+    gatehouse-issuer check-resource MCP_SERVER_URL --config issuer.yaml
     gatehouse-issuer keys init|list|rotate [--now]|revoke --kid=KID|prune --config issuer.yaml
     gatehouse-issuer sessions list [--member ID] --config issuer.yaml
     gatehouse-issuer sessions revoke SID --config issuer.yaml
@@ -55,6 +56,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"  upstream: {config.upstream.kind}  audiences: {len(d.audiences)}  clients: {len(d.clients)}  "
           f"agents: {len(d.agents)}  members: {len(d.members)}  permission sets: {len(d.permission_sets)}")
     return 0
+
+
+def cmd_check_resource(args: argparse.Namespace) -> int:
+    from .resource_check import check_resource
+
+    findings = check_resource(args.url, _config(args))
+    marks = {"ok": "ok     ", "warning": "warning", "problem": "PROBLEM"}
+    for finding in findings:
+        print(f"{marks[finding.level]}  {finding.message}")
+    return 1 if any(f.level == "problem" for f in findings) else 0
 
 
 def cmd_keys(args: argparse.Namespace) -> int:
@@ -186,6 +197,11 @@ def main(argv: list[str] | None = None) -> int:
     serve.set_defaults(fn=cmd_serve)
 
     with_config(sub.add_parser("check", help="load and validate the config")).set_defaults(fn=cmd_check)
+
+    check_resource = with_config(sub.add_parser(
+        "check-resource", help="check an MCP server's protected resource metadata against this issuer"))
+    check_resource.add_argument("url", help="the MCP server's resource URL, e.g. https://mcp.example.com/mcp")
+    check_resource.set_defaults(fn=cmd_check_resource)
 
     keys = with_config(sub.add_parser("keys", help="signing keys"))
     keys.add_argument("action", choices=["init", "list", "rotate", "revoke", "prune"])

@@ -6,6 +6,7 @@
 ``GET  /.well-known/jwks.json``               public keys
 ``POST /token``                               the grants
 ``POST /revoke``                              RFC 7009
+``POST /introspect``                          RFC 7662, for strict-mode validators
 ``GET  /healthz``                             liveness and readiness
 ``GET  /authorize`` and its sign-in steps     with ``upstream.login`` set
 =========================================== =============================
@@ -109,6 +110,8 @@ def create_app(issuer: Issuer) -> Starlette:
                 return _error(refusal)
             if endpoint == "token":
                 return _json(await issuer.token(form), headers=_NO_STORE)
+            if endpoint == "introspect":
+                return _json(await issuer.introspect(form), headers=_NO_STORE)
             await issuer.revoke(form)
             return Response(status_code=200, headers={**_NO_STORE, **_SECURITY})
         except OAuthError as exc:
@@ -122,6 +125,9 @@ def create_app(issuer: Issuer) -> Starlette:
 
     async def revoke(request: Request) -> Response:
         return await run(request, "revoke")
+
+    async def introspect(request: Request) -> Response:
+        return await run(request, "introspect")
 
     async def metadata(request: Request) -> Response:
         return _json(issuer.metadata(), headers={"Cache-Control": "public, max-age=300"})
@@ -153,6 +159,7 @@ def create_app(issuer: Issuer) -> Starlette:
         Route("/.well-known/jwks.json", jwks, methods=["GET"]),
         Route("/token", token, methods=["POST"]),
         Route("/revoke", revoke, methods=["POST"]),
+        Route("/introspect", introspect, methods=["POST"]),
         Route("/healthz", healthz, methods=["GET"]),
     ]
     if issuer.login is not None:

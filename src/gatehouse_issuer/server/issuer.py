@@ -26,7 +26,7 @@ from .config import ConfigSource, IssuerConfig
 from .errors import OAuthError, invalid_client, invalid_request, invalid_scope, invalid_target, unauthorized_client
 from .grants import ACCESS_TOKEN_TYPE, GrantHandler, TokenRequest, default_grants
 from .clients.cimd import DocumentRejected, MetadataClient, MetadataDocuments, is_client_id_url
-from .membership import ClientTokens, Directory, Member, PublicClient
+from .membership import ClientTokens, Directory, Member, PublicClient, ServiceClient
 from .sessions import AuthorizationStore, SessionStore
 from .upstream import Upstream
 
@@ -390,6 +390,69 @@ class Issuer:
             raise invalid_client(exc.reason) from None
         return client_id
 
+    async def introspect(self, request: TokenRequest) -> dict[str, Any]:
+        """RFC 7662, for strict mode (decision B22). The caller is a service
+        client authenticated with ``private_key_jwt``, and sees only tokens
+        for the audiences it ``introspects`` (RFC 7662 §4). A token is
+        active when this issuer signed it, it hasn't expired, its session
+        is live, and its member (or service client) and its client still
+        exist. Anything else is ``{"active": false}``, with no reason."""
+        try:
+            caller = await self._introspection_client(request)
+        except OAuthError as exc:
+            self.record("introspection_refused", outcome="refused", reason=f"{exc.error}: {exc.audit_reason}",
+                        client_id=exc.audit_fields.get("client_id"))
+            raise
+        inactive: dict[str, Any] = {"active": False}
+        claims = self._own_access_token(request.require("token"))
+        if claims is None or claims.get("aud") not in caller.introspects:
+            return inactive
+        now = self.now()
+        exp, nbf = claims.get("exp"), claims.get("nbf", 0)
+        if not isinstance(exp, int) or exp <= now or not isinstance(nbf, int) or nbf > now + self.config.tokens.leeway_seconds:
+            return inactive
+        directory = self.directory
+        client_id = claims.get("client_id")
+        session = await self.db(self.sessions.session, claims["sid"])
+        if session is None:
+            # client_credentials tokens have no stored session: the client itself must still exist.
+            if not (claims.get("sub") == client_id and isinstance(directory.client(client_id), ServiceClient)):
+                return inactive
+        else:
+            if not session.live(now) or directory.member(claims.get("sub", "")) is None:
+                return inactive
+            act = claims.get("act")
+            agent = act.get("sub", "") if isinstance(act, dict) else ""
+            if agent.startswith("agent:") and directory.agent(agent[len("agent:"):]) is None:
+                return inactive
+            if not is_client_id_url(client_id) and directory.client(client_id) is None and directory.agent(client_id) is None:
+                return inactive
+        body = {"active": True, "token_type": "Bearer"}
+        for name in ("iss", "sub", "aud", "exp", "iat", "nbf", "jti", "client_id", "sid", "scope", "org", "act",
+                     "perms", "perms_v", "authorization_details"):
+            if name in claims:
+                body[name] = claims[name]
+        return body
+
+    async def _introspection_client(self, request: TokenRequest) -> ServiceClient:
+        audit: dict[str, Any] = {}
+        if request.get("client_assertion_type") != ASSERTION_TYPE or request.get("client_assertion") is None:
+            raise invalid_client("introspection needs a private_key_jwt client assertion")
+        assertion = request.require("client_assertion")
+        try:
+            client_id = self.authenticator.claimed_client(assertion)
+            audit["client_id"] = client_id[:128]
+            client = self.directory.client(client_id)
+            if not isinstance(client, ServiceClient):
+                raise AssertionRejected("unknown client, or not a service client")
+            await self.authenticator.verify(assertion, client_id=client_id, keys=client.keys)
+        except AssertionRejected as exc:
+            raise invalid_client(exc.reason).with_audit(**audit) from None
+        if not client.introspects:
+            raise unauthorized_client("this client may not introspect tokens (no introspects: in its config)").with_audit(
+                **audit)
+        return client
+
     def _own_access_token(self, token: str) -> dict[str, Any] | None:
         """A token this issuer signed, expired or not, for any audience; else None."""
         try:
@@ -429,6 +492,9 @@ class Issuer:
             "token_endpoint": self.config.token_endpoint,
             "jwks_uri": base + "/.well-known/jwks.json",
             "revocation_endpoint": base + "/revoke",
+            "introspection_endpoint": base + "/introspect",
+            "introspection_endpoint_auth_methods_supported": ["private_key_jwt"],
+            "introspection_endpoint_auth_signing_alg_values_supported": ["ES256", "RS256"],
             "response_types_supported": [],
             "grant_types_supported": sorted(self.grants),
             "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],

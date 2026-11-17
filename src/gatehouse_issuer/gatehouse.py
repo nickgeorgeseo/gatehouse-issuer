@@ -93,11 +93,12 @@ class IssuerTokenVerifier:
         leeway: int = 30,
         dev: bool = False,
         validator: TokenValidator | None = None,
+        introspect: Any = None,
     ) -> None:
         if not isinstance(audience, str) or not audience.strip():
             raise ConfigurationError("IssuerTokenVerifier needs audience: this MCP server's own resource URL")
         self.validator = validator or TokenValidator(
-            issuer, audience, keys=keys, jwks_url=jwks_url, leeway=leeway, dev=dev
+            issuer, audience, keys=keys, jwks_url=jwks_url, leeway=leeway, dev=dev, introspect=introspect
         )
         self.issuer = issuer
         self.audience = audience
