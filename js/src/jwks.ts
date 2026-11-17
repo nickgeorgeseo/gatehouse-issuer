@@ -37,6 +37,14 @@ export type Clock = () => number;
 
 export const systemClock: Clock = () => Date.now() / 1000;
 
+/** A finite, positive number (or zero, with `zero`): NaN or Infinity would switch a check off. */
+export function positive(name: string, value: number, zero = false): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || (!zero && value === 0)) {
+    throw new RangeError(`${name} must be a finite${zero ? "" : ", positive"} number`);
+  }
+  return value;
+}
+
 export function isLoopback(host: string): boolean {
   const h = host.toLowerCase();
   if (h === "localhost" || h.endsWith(".localhost") || h === "[::1]" || h === "::1") return true;
@@ -178,11 +186,11 @@ export class JwksCache implements KeySource {
 
   constructor(url: string, options: JwksCacheOptions = {}) {
     this.url = checkFetchUrl(url);
-    this.ttl = options.ttl ?? 300;
-    this.refetchInterval = options.refetchInterval ?? 30;
-    this.maxStale = options.maxStale ?? 86_400;
-    this.timeout = options.timeout ?? 5;
-    this.maxBytes = options.maxBytes ?? 64 * 1024;
+    this.ttl = positive("ttl", options.ttl ?? 300);
+    this.refetchInterval = positive("refetchInterval", options.refetchInterval ?? 30, true);
+    this.maxStale = positive("maxStale", options.maxStale ?? 86_400);
+    this.timeout = positive("timeout", options.timeout ?? 5);
+    this.maxBytes = positive("maxBytes", options.maxBytes ?? 64 * 1024);
     this.fetcher = options.fetch ?? defaultFetch;
     this.clock = options.clock ?? systemClock;
   }
@@ -190,17 +198,20 @@ export class JwksCache implements KeySource {
   private refresh(now: number): Promise<void> {
     if (this.inflight === null) {
       this.lastAttempt = now;
-      this.inflight = (async () => {
+      const fetching = (async () => {
         try {
-          const keys = await parseJwks(parseStrict(await this.fetcher(this.url, this.timeout, this.maxBytes)));
-          this.keys = keys;
+          // Through a resolved promise, so a fetcher that throws synchronously is a failed fetch too.
+          const body = await Promise.resolve().then(() => this.fetcher(this.url, this.timeout, this.maxBytes));
+          this.keys = await parseJwks(parseStrict(body));
           this.fetchedAt = now;
         } catch {
           // A failure keeps the old keys.
-        } finally {
-          this.inflight = null;
         }
       })();
+      this.inflight = fetching;
+      void fetching.finally(() => {
+        if (this.inflight === fetching) this.inflight = null;
+      });
     }
     return this.inflight;
   }

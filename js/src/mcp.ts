@@ -50,9 +50,20 @@ export class IssuerTokenVerifier implements OAuthTokenVerifier {
       scopes: [...verified.scopes],
       expiresAt: verified.expiresAt,
       ...(resource ? { resource } : {}),
-      extra: { subject: verified.subject, claims: verified.claims, verified },
+      extra: { subject: verified.subject, claims: claimsFor(verified), verified },
     };
   }
+}
+
+/**
+ * The claims a handler sees. A token naming its permission sets by reference
+ * gets `perms` resolved (the sets ∩ the inline ceiling), with `perms_ref`
+ * kept beside it, as the Python adapter does (decision B40): the raw `perms`
+ * of such a token is only its ceiling, often `["*"]`.
+ */
+function claimsFor(verified: VerifiedToken): Readonly<Record<string, unknown>> {
+  if (verified.permsRef === null) return verified.claims;
+  return Object.freeze({ ...verified.claims, perms: Object.freeze(verified.perms.toClaim()) });
 }
 
 /** The verified token behind an `AuthInfo` this verifier made, or null. */

@@ -30,7 +30,6 @@ export {
   parseJwks,
 } from "./jwks.js";
 export {
-  AllOf,
   type Decision,
   MalformedPermission,
   MalformedRequest,

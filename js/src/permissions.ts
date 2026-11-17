@@ -12,7 +12,7 @@ export const PERMS_VERSION = 1;
 
 export type Scope = "own" | "org" | "any";
 /** Request scopes, narrowest first. `any` ⊇ `org` ⊇ `own`. */
-export const SCOPES: readonly Scope[] = ["own", "org", "any"];
+export const SCOPES: readonly Scope[] = Object.freeze(["own", "org", "any"] as const);
 
 const RANK = new Map<string, number>([["own", 0], ["org", 1], ["any", 2], ["*", 2]]);
 const NAME = /^[a-z0-9_]+$/;
@@ -41,7 +41,7 @@ function segmentOk(segment: string): boolean {
   return segment === STAR || NAME.test(segment);
 }
 
-/** One parsed permission, in normal form (always four segments). */
+/** One parsed permission, in normal form (always four segments). Frozen: sets share their patterns. */
 export class Pattern {
   private constructor(
     readonly deny: boolean,
@@ -49,7 +49,9 @@ export class Pattern {
     readonly scope: string,
     readonly action: string,
     readonly field: string,
-  ) {}
+  ) {
+    Object.freeze(this);
+  }
 
   static parse(text: unknown): Pattern {
     if (typeof text !== "string") throw new MalformedPermission("a permission must be a string");
@@ -91,10 +93,43 @@ export class Pattern {
     );
   }
 
+  /** Whether every request `other` matches, this matches too. */
+  subsumes(other: Pattern): boolean {
+    return (
+      (this.resource === STAR || this.resource === other.resource) &&
+      this.rank >= other.rank &&
+      (this.action === STAR || this.action === other.action) &&
+      (this.field === STAR || this.field === other.field)
+    );
+  }
+
+  /** The pattern matching exactly the requests both match, or null. Polarity is taken from `this`. */
+  meet(other: Pattern): Pattern | null {
+    const parts: string[] = [];
+    for (const [a, b] of [[this.resource, other.resource], [this.action, other.action], [this.field, other.field]] as const) {
+      if (a === STAR) parts.push(b);
+      else if (b === STAR || a === b) parts.push(a);
+      else return null;
+    }
+    const scope = this.scope === STAR && other.scope === STAR ? STAR : SCOPES[Math.min(this.rank, other.rank)]!;
+    return new Pattern(this.deny, parts[0]!, scope, parts[1]!, parts[2]!);
+  }
+
+  /** Identity, for removing duplicates: `*` and `any` rank alike but are spelled apart. */
+  get key(): string {
+    return `${this.deny ? "-" : "+"}${this.resource}.${this.scope}.${this.action}.${this.field}`;
+  }
+
   toString(): string {
     const segments = [this.resource, this.scope, this.action, ...(this.allFields ? [] : [this.field])];
     return (this.deny ? "-" : "") + segments.join(".");
   }
+}
+
+function prune(patterns: readonly Pattern[]): Pattern[] {
+  const seen = new Set<string>();
+  const unique = patterns.filter((p) => (seen.has(p.key) ? false : (seen.add(p.key), true)));
+  return unique.filter((p, i) => !unique.some((q, j) => j !== i && q.subsumes(p) && (!p.subsumes(q) || j < i)));
 }
 
 export interface Decision {
@@ -141,7 +176,7 @@ export interface Permissions {
   fieldsAllowed(resource: string, scope: Scope, action: string, fields: Iterable<string>): string[];
 }
 
-/** A parsed `perms` claim: grants and denials, wildcards intact. */
+/** A parsed `perms` claim: grants and denials, wildcards intact. Frozen. */
 export class PermissionSet implements Permissions {
   readonly grants: readonly Pattern[];
   readonly denials: readonly Pattern[];
@@ -149,9 +184,13 @@ export class PermissionSet implements Permissions {
   constructor(patterns: Iterable<Pattern> = []) {
     const grants: Pattern[] = [];
     const denials: Pattern[] = [];
-    for (const pattern of patterns) (pattern.deny ? denials : grants).push(pattern);
+    for (const pattern of patterns) {
+      if (!(pattern instanceof Pattern)) throw new TypeError("PermissionSet takes Pattern objects; use PermissionSet.fromClaim for strings");
+      (pattern.deny ? denials : grants).push(pattern);
+    }
     this.grants = Object.freeze(grants);
     this.denials = Object.freeze(denials);
+    Object.freeze(this);
   }
 
   /** From a token's `perms` value, which must be a JSON array of strings. */
@@ -164,7 +203,31 @@ export class PermissionSet implements Permissions {
   static merge(sets: Iterable<PermissionSet>): PermissionSet {
     const patterns: Pattern[] = [];
     for (const set of sets) patterns.push(...set.grants, ...set.denials);
-    return new PermissionSet(patterns);
+    return new PermissionSet(patterns).simplified();
+  }
+
+  /**
+   * The same decisions with fewer patterns: duplicates and patterns another of the same
+   * polarity covers are dropped, and so are grants a denial covers entirely and denials
+   * no grant overlaps.
+   */
+  simplified(): PermissionSet {
+    let denials = prune(this.denials);
+    const grants = prune(this.grants).filter((g) => !denials.some((d) => d.subsumes(g)));
+    denials = denials.filter((d) => grants.some((g) => d.meet(g) !== null));
+    return new PermissionSet([...grants, ...denials]);
+  }
+
+  /** Allows exactly what both allow: the pairwise meet of the grants, and every denial of both. */
+  intersect(other: PermissionSet): PermissionSet {
+    const grants: Pattern[] = [];
+    for (const a of this.grants) {
+      for (const b of other.grants) {
+        const m = a.meet(b);
+        if (m !== null) grants.push(m);
+      }
+    }
+    return new PermissionSet([...grants, ...this.denials, ...other.denials]).simplified();
   }
 
   get size(): number {
@@ -210,31 +273,6 @@ export class PermissionSet implements Permissions {
   /** The set as a `perms` claim: canonical spellings, sorted, unique. */
   toClaim(): string[] {
     return [...new Set([...this.grants, ...this.denials].map(String))].sort();
-  }
-}
-
-/** Allows exactly what every part allows: the named sets ∩ the inline ceiling (spec/tokens.md section 4.5). */
-export class AllOf implements Permissions {
-  constructor(readonly parts: readonly Permissions[]) {}
-
-  allows(request: string): boolean {
-    return this.parts.map((p) => p.allows(request)).every(Boolean);
-  }
-
-  allowsAction(resource: string, scope: Scope, action: string): boolean {
-    return this.parts.map((p) => p.allowsAction(resource, scope, action)).every(Boolean);
-  }
-
-  allowsField(resource: string, scope: Scope, action: string, field: string): boolean {
-    return this.parts.map((p) => p.allowsField(resource, scope, action, field)).every(Boolean);
-  }
-
-  scopesFor(resource: string, action: string): Scope[] {
-    return SCOPES.filter((scope) => this.allowsAction(resource, scope, action));
-  }
-
-  fieldsAllowed(resource: string, scope: Scope, action: string, fields: Iterable<string>): string[] {
-    return [...fields].filter((field) => this.allowsField(resource, scope, action, field));
   }
 }
 

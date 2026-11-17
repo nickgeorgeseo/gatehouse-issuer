@@ -11,7 +11,7 @@
 import { type AuthorizationDetail, KNOWN_CLAIMS, type PermsRef, REQUIRED_CLAIMS, parseAuthorizationDetails, parsePermsRef } from "./claims.js";
 import { type CryptoKey, type JsonObject, Malformed, asciiLower, b64urlDecode, deepFreeze, es256Ok, hasOwn, isAscii, isObject, parseStrictObject } from "./jose.js";
 import { type Clock, JwksCache, KeyUnavailable, type KeySource, isLoopback, systemClock } from "./jwks.js";
-import { MalformedPermission, PERMS_VERSION, PermissionSet, type Permissions } from "./permissions.js";
+import { MalformedPermission, PERMS_VERSION, PermissionSet } from "./permissions.js";
 import { PermissionSetCache, type PermissionSetSource, SetsUnavailable, UnknownSet, resolve } from "./permsets.js";
 import { Refused, type RevocationList } from "./revocations.js";
 
@@ -57,8 +57,8 @@ export interface VerifiedToken {
   readonly agent: string | null;
   readonly authorizationDetails: readonly AuthorizationDetail[] | null;
   /** What the token allows: `perms`, or with `perms_ref` the named sets ∩ `perms`. */
-  readonly perms: Permissions;
-  readonly permsRef: PermsRef | null;
+  readonly perms: PermissionSet;
+  readonly permsRef: Readonly<PermsRef> | null;
   readonly dev: boolean;
 }
 
@@ -129,7 +129,9 @@ export class TokenValidator {
     }
     this.leeway = leeway;
     this.dev = dev;
-    this.maxTokenBytes = options.maxTokenBytes ?? 16 * 1024;
+    const maxTokenBytes = options.maxTokenBytes ?? 16 * 1024;
+    if (!Number.isSafeInteger(maxTokenBytes) || maxTokenBytes <= 0) throw new ConfigurationError("maxTokenBytes must be a positive whole number");
+    this.maxTokenBytes = maxTokenBytes;
     this.clock = options.clock ?? systemClock;
     this.keys = options.keys ?? new JwksCache(options.jwksUrl ?? this.issuer.replace(/\/+$/, "") + "/.well-known/jwks.json", { clock: this.clock });
     this.sets = options.permissionSets ?? null;
@@ -171,7 +173,7 @@ export class TokenValidator {
         throw new InvalidToken("permission sets unavailable");
       }
       try {
-        verified = { ...verified, perms: resolve(sets, verified.permsRef, verified.perms as PermissionSet) };
+        verified = { ...verified, perms: resolve(sets, verified.permsRef, verified.perms) };
       } catch (error) {
         if (error instanceof UnknownSet) throw new InvalidToken("unknown permission set");
         if (error instanceof SetsUnavailable) throw new InvalidToken("permission sets unavailable");
@@ -314,7 +316,7 @@ export class TokenValidator {
       agent: actSub,
       authorizationDetails: details === null ? null : deepFreeze(details),
       perms,
-      permsRef,
+      permsRef: permsRef === null ? null : deepFreeze(permsRef),
       dev: hasOwn(claims, "dev"),
     };
   }

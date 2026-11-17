@@ -7,7 +7,7 @@
  */
 
 import { Malformed, b64urlDecode, es256Ok, hasOwn, isAscii, isObject, parseStrictObject } from "./jose.js";
-import { type Clock, type Fetcher, JwksCache, type KeySource, checkFetchUrl, defaultFetch, systemClock } from "./jwks.js";
+import { type Clock, type Fetcher, JwksCache, type KeySource, checkFetchUrl, defaultFetch, positive, systemClock } from "./jwks.js";
 
 export const REVOCATIONS_PATH = "/revocations";
 export const REVOCATIONS_TYP = "revocations+jwt";
@@ -127,9 +127,11 @@ export class RevocationList {
     this.keys = options.keys ?? new JwksCache(issuer.replace(/\/+$/, "") + "/.well-known/jwks.json");
     this.maxStale = maxStale;
     this.poll = poll;
-    this.leeway = options.leeway ?? 30;
-    this.timeout = options.timeout ?? 5;
-    this.maxBytes = options.maxBytes ?? MAX_LIST;
+    const leeway = options.leeway ?? 30;
+    if (!Number.isInteger(leeway) || leeway < 0 || leeway > 300) throw new RangeError("leeway must be whole seconds between 0 and 300");
+    this.leeway = leeway;
+    this.timeout = positive("timeout", options.timeout ?? 5);
+    this.maxBytes = positive("maxBytes", options.maxBytes ?? MAX_LIST);
     this.fetcher = options.fetch ?? ((url, timeout, maxBytes) => defaultFetch(url, timeout, maxBytes, "application/jwt"));
     this.clock = options.clock ?? systemClock;
   }
@@ -141,7 +143,9 @@ export class RevocationList {
   private async refresh(): Promise<void> {
     const now = this.clock();
     try {
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(await this.fetcher(this.url, this.timeout, this.maxBytes))
+      // ignoreBOM keeps a byte-order mark, which the ASCII check then refuses (as Python's ASCII decode does).
+      const body = await Promise.resolve().then(() => this.fetcher(this.url, this.timeout, this.maxBytes));
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)
         .replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
       const fresh = await parseRevocationList(text, { issuer: this.issuer, keys: this.keys, now: Math.floor(now), leeway: this.leeway });
       if (this.list === null || fresh.issuedAt >= this.list.issuedAt) this.list = fresh;

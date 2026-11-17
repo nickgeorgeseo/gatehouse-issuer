@@ -9,8 +9,8 @@
 import type { PermsRef } from "./claims.js";
 import { isVersion } from "./claims.js";
 import { Malformed, isObject, parseStrictObject, sha256b64url } from "./jose.js";
-import { type Clock, type Fetcher, checkFetchUrl, defaultFetch, systemClock } from "./jwks.js";
-import { AllOf, MalformedPermission, PERMS_VERSION, PermissionSet, type Permissions } from "./permissions.js";
+import { type Clock, type Fetcher, checkFetchUrl, defaultFetch, positive, systemClock } from "./jwks.js";
+import { MalformedPermission, PERMS_VERSION, PermissionSet } from "./permissions.js";
 
 export const PERMISSION_SETS_PATH = "/permission-sets/";
 const MAX_DOCUMENT = 512 * 1024;
@@ -63,15 +63,15 @@ export async function parseDocument(body: Uint8Array, version: string): Promise<
   return out;
 }
 
-/** What a token with `perms_ref` allows: the named sets ∩ the ceiling. */
-export function resolve(sets: PermissionSets, ref: PermsRef, ceiling: PermissionSet): Permissions {
+/** What a token with `perms_ref` allows: the named sets ∩ the ceiling (as the Python validator computes it). */
+export function resolve(sets: PermissionSets, ref: PermsRef, ceiling: PermissionSet): PermissionSet {
   const named: PermissionSet[] = [];
   for (const name of ref.sets) {
     const set = sets.get(name);
     if (set === undefined) throw new UnknownSet();
     named.push(set);
   }
-  return new AllOf([PermissionSet.merge(named), ceiling]);
+  return PermissionSet.merge(named).intersect(ceiling);
 }
 
 /** Documents known ahead of time, by version: tests, the token vectors. */
@@ -132,10 +132,10 @@ export class PermissionSetCache implements PermissionSetSource {
     let base = checkFetchUrl(options.baseUrl ?? issuer.replace(/\/+$/, "") + PERMISSION_SETS_PATH);
     if (!base.endsWith("/")) base += "/";
     this.baseUrl = base;
-    this.timeout = options.timeout ?? 5;
-    this.maxBytes = options.maxBytes ?? MAX_DOCUMENT;
-    this.maxEntries = options.maxEntries ?? 64;
-    this.retry = options.retrySeconds ?? 5;
+    this.timeout = positive("timeout", options.timeout ?? 5);
+    this.maxBytes = positive("maxBytes", options.maxBytes ?? MAX_DOCUMENT);
+    this.maxEntries = positive("maxEntries", options.maxEntries ?? 64);
+    this.retry = positive("retrySeconds", options.retrySeconds ?? 5, true);
     this.fetcher = options.fetch ?? defaultFetch;
     this.clock = options.clock ?? systemClock;
   }
@@ -155,20 +155,27 @@ export class PermissionSetCache implements PermissionSetSource {
     if (failedAt !== undefined && now - failedAt < this.retry) throw new SetsUnavailable("the document couldn't be fetched");
     const fetching = (async () => {
       try {
-        const sets = await parseDocument(await this.fetcher(this.baseUrl + version, this.timeout, this.maxBytes), version);
+        // Through a resolved promise, so a fetcher that throws synchronously is a failed fetch too.
+        const body = await Promise.resolve().then(() => this.fetcher(this.baseUrl + version, this.timeout, this.maxBytes));
+        const sets = await parseDocument(body, version);
         this.failed.delete(version);
         this.sets.set(version, sets);
         while (this.sets.size > this.maxEntries) this.sets.delete(this.sets.keys().next().value!);
         return sets;
       } catch {
-        this.failed.set(version, now);
+        // Timed from when it failed, so a fetch that hung for its whole timeout still waits out the retry.
+        this.failed.set(version, this.clock());
         while (this.failed.size > this.maxEntries) this.failed.delete(this.failed.keys().next().value!);
         throw new SetsUnavailable("the document couldn't be fetched");
-      } finally {
-        this.inflight.delete(version);
       }
     })();
     this.inflight.set(version, fetching);
+    void fetching.then(
+      () => undefined,
+      () => undefined,
+    ).finally(() => {
+      if (this.inflight.get(version) === fetching) this.inflight.delete(version);
+    });
     return fetching;
   }
 }
