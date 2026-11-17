@@ -488,4 +488,6 @@ Defaults the RFCs set for phase 3, named on 2026-11-16 so they can be objected t
 - `scope` is scope tokens (`%x21 / %x23-5B / %x5D-7E`) separated by single spaces (RFC 6749 §3.3), which is what the config already allows.
 - String lengths (an `authorization_details` identifier, at most 256) are counted in Unicode code points.
 - The revocation list is a JWT with `typ: revocations+jwt`, so it can't pass as an access token or the reverse (explicit typing, RFC 8725 §3.11).
+- The revocation list carries `since`, where it begins (the longest token lifetime plus the issuer's leeway ago), and a strict-mode validator refuses a token issued before it. Added after the security review (2026-11-17): without it, a validator with more leeway than the issuer's, or a clock behind it, could accept a revoked token once the revocation left the list. Rejected: widening the window by the validators' largest leeway, which still leaves clock skew uncovered.
+- A JWKS key's coordinates must be less than P-256's field prime, as WebCrypto requires (security review, 2026-11-17).
 - Permission-set documents are served with `Cache-Control: public, max-age=31536000, immutable` (RFC 8246), since a version never changes.
