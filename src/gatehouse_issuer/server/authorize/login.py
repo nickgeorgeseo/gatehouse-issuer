@@ -16,7 +16,8 @@ sign-in checks it, then the member mapping and the ``login`` hooks
   the URL *fragment*, which never reaches a server log or a ``Referer``.
   The page posts the ID token back to ``/authorize/complete`` from its own
   origin; the browser then returns to ``/authorize/continue``, where the
-  binding cookie is checked.
+  binding cookie is checked. The page has the issuer's URL built in and
+  never takes it from the link (see ``examples/firebase_login``).
 """
 
 from __future__ import annotations
@@ -328,9 +329,11 @@ class HandoffLogin:
 
     async def start(self, flow: AuthorizeEndpoint, pending: PendingAuthorization, state: str | None,
                     request: Request) -> Response:
+        # Only the handle. Where the page posts the ID token is fixed in the
+        # page itself: a URL passed in here could be swapped by whoever
+        # crafts the link, and the page would hand the user's ID token over.
         base = self.url.split("#", 1)[0]
-        fragment = urllib.parse.urlencode({"gatehouse_request": pending.handle,
-                                           "complete": flow.url("/authorize/complete")})
+        fragment = urllib.parse.urlencode({"gatehouse_request": pending.handle})
         return pages.redirect(f"{base}#{fragment}", status=303)
 
     def routes(self, flow: AuthorizeEndpoint) -> list[Route]:

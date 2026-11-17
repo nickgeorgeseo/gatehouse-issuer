@@ -99,7 +99,7 @@ class Flow:
         location = response.headers["location"]
         assert location.startswith(HANDOFF + "#")
         fragment = urllib.parse.parse_qs(location.split("#", 1)[1])
-        assert fragment["complete"] == [ISSUER + "/authorize/complete"]
+        assert set(fragment) == {"gatehouse_request"}, "never where to post: the page has that built in"
         return fragment["gatehouse_request"][0]
 
     def complete(self, handle: str, sub="fb-alice", id_token=None, origin=HANDOFF_ORIGIN, browser=None, **claims):
