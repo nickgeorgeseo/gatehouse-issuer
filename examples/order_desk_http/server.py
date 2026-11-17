@@ -52,14 +52,14 @@ def all_of(*policies: Callable[[AuthorizationRequest], Any]) -> Callable[[Author
 
 def build_server(
     *, issuer: str, resource: str, audit_path: str, approver: Callable[..., Any] = terminal_approver,
-    dev: bool = True, owner_of_most: str = "alice",
+    dev: bool = True, owner_of_most: str = "alice", scopes: list[str] | None = None,
 ) -> MCPServer:
     verifier = IssuerTokenVerifier(issuer, resource, dev=dev)
     mcp = MCPServer(
         "gatehouse-order-desk",
         instructions="An order desk behind mcp-gatehouse, on gatehouse-issuer tokens. Every order has an owner.",
         token_verifier=verifier,
-        auth=verifier.auth_settings(),
+        auth=verifier.auth_settings(scopes=scopes),
     )
     # 4417-4419 are alice's; 4420 is dana's.
     desk = OrderDesk(you=owner_of_most)

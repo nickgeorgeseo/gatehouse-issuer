@@ -38,7 +38,7 @@ import dataclasses
 import functools
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Literal, Mapping, Union
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, Union
 
 from mcp.server.auth.provider import AccessToken
 from mcp_gatehouse import Allow, AuthorizationRequest, Deny
@@ -122,13 +122,21 @@ class IssuerTokenVerifier:
             claims=_thaw(verified.claims),
         )
 
-    def auth_settings(self, **kwargs: Any) -> Any:
+    def auth_settings(self, *, scopes: Sequence[str] | None = None, **kwargs: Any) -> Any:
         """The SDK's ``AuthSettings`` for this server: the issuer, this
         server's resource URL, and the SDK's own audience check switched on.
         The SDK then publishes protected resource metadata (RFC 9728)
-        pointing clients at the issuer."""
+        pointing clients at the issuer, and names it in every 401's
+        ``WWW-Authenticate`` (decision B21).
+
+        ``scopes`` are the OAuth scopes every token here must carry. The
+        SDK checks them on each request and lists them as the metadata's
+        ``scopes_supported``, which is what an MCP client then asks the
+        issuer for at ``/authorize``."""
         from mcp.server.auth.settings import AuthSettings
 
+        if scopes is not None:
+            kwargs["required_scopes"] = list(scopes)
         return AuthSettings(
             issuer_url=self.issuer, resource_server_url=self.audience, validate_token_resource=True, **kwargs
         )
