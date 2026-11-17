@@ -9,6 +9,7 @@
 ``POST /introspect``                          RFC 7662, for strict-mode validators
 ``GET  /healthz``                             liveness and readiness
 ``GET  /authorize`` and its sign-in steps     with ``upstream.login`` set
+``POST /cookie/sign-in|refresh|sign-out``     with ``cookies.clients`` set
 =========================================== =============================
 
 Request bodies are form-encoded, capped at 64 KB, and every parameter may
@@ -166,6 +167,10 @@ def create_app(issuer: Issuer) -> Starlette:
         from .authorize import AuthorizeEndpoint
 
         routes.extend(AuthorizeEndpoint(issuer, issuer.login, limit=limit_ip).routes())
+    if issuer.config.cookies.enabled:
+        from .cookies import cookie_routes
+
+        routes.extend(cookie_routes(issuer, read_form=_read_form, limited=limited, error=_error))
     app = Starlette(routes=routes)
     app.state.issuer = issuer
     return app

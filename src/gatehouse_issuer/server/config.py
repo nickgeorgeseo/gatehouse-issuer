@@ -41,6 +41,7 @@ from .ratelimit import Limit
 __all__ = [
     "ConfigError",
     "ConfigSource",
+    "CookieSettings",
     "IssuerConfig",
     "LoginSettings",
     "RateLimits",
@@ -55,7 +56,7 @@ DIRECTORY_KEYS = (
 )
 TOP_KEYS = (
     "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",
-    "rate_limits", "trusted_proxies", *DIRECTORY_KEYS,
+    "rate_limits", "trusted_proxies", "cookies", *DIRECTORY_KEYS,
 )
 
 
@@ -119,6 +120,20 @@ class UpstreamSettings:
 
 
 @dataclass(frozen=True)
+class CookieSettings:
+    """Cookie mode (decisions B18, B25): the public clients that may use
+    ``/cookie/*``, and the origins accepted when a browser sends no
+    ``Sec-Fetch-Site``. Empty ``clients``: cookie mode is off."""
+
+    clients: frozenset[str] = frozenset()
+    origins: tuple[str, ...] = ()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.clients)
+
+
+@dataclass(frozen=True)
 class RateLimits:
     per_ip: Limit = Limit(per_minute=60, burst=30)
     per_client: Limit = Limit(per_minute=120, burst=60)
@@ -141,6 +156,7 @@ class IssuerConfig:
     directory: Directory
     dev: bool
     source: Path | None = None
+    cookies: CookieSettings = CookieSettings()
 
     @property
     def token_endpoint(self) -> str:
@@ -277,6 +293,34 @@ def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettin
                             login=_login(section.get("login"), "oidc", client_id, base, dev))
 
 
+def _origin_of(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def _cookies(raw: Any, issuer: str, directory: Directory, dev: bool) -> CookieSettings:
+    from .membership import PublicClient
+
+    section = _mapping(raw, "cookies")
+    _only(section, {"clients", "origins"}, "cookies")
+    clients = _strings(section.get("clients"), "cookies.clients")
+    for client_id in clients:
+        if not isinstance(directory.client(client_id), PublicClient):
+            raise ConfigError(f"cookies.clients: {client_id!r} isn't a public client in clients:")
+    origins = []
+    for origin in _strings(section.get("origins"), "cookies.origins"):
+        parts = urllib.parse.urlsplit(origin)
+        if parts.scheme not in ("https", "http") or not parts.hostname or parts.path or parts.query or parts.fragment:
+            raise ConfigError(f"cookies.origins: {origin!r} must be an origin, scheme://host[:port], with no path")
+        origins.append(origin.lower())
+    if clients:
+        parts = urllib.parse.urlsplit(issuer)
+        if parts.scheme != "https" and not (dev or _is_loopback(parts.hostname or "")):
+            raise ConfigError("cookies: cookie mode needs an https issuer (its cookies are Secure)")
+        origins = list(dict.fromkeys([_origin_of(issuer), *origins]))
+    return CookieSettings(frozenset(clients), tuple(origins))
+
+
 def _hooks(raw: Any) -> tuple[tuple[Callable[..., Any], ...], tuple[str, ...]]:
     names = _strings(raw, "admission")
     hooks = []
@@ -355,6 +399,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
             raise ConfigError(f"trusted_proxies: {value!r} is not an address or network") from None
 
     hooks, hook_names = _hooks(raw.get("admission"))
+    directory = parse_directory(raw, issuer=issuer)
 
     return IssuerConfig(
         issuer=issuer,
@@ -369,9 +414,10 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         audit_jsonl=audit_jsonl,
         rate_limits=rate_limits,
         trusted_proxies=tuple(proxies),
-        directory=parse_directory(raw, issuer=issuer),
+        directory=directory,
         dev=dev,
         source=source,
+        cookies=_cookies(raw.get("cookies"), issuer, directory, dev),
     )
 
 
