@@ -52,6 +52,8 @@ packages = ["src/gatehouse_issuer"]
 [tool.hatch.build.targets.wheel.force-include]
 "spec/vectors.json" = "gatehouse_issuer/spec/vectors.json"
 "spec/permissions.md" = "gatehouse_issuer/spec/permissions.md"
+"spec/token-vectors.json" = "gatehouse_issuer/spec/token-vectors.json"
+"spec/tokens.md" = "gatehouse_issuer/spec/tokens.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

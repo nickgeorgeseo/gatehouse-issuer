@@ -128,6 +128,44 @@ jobs:
       - run: pip list | grep -iE "^(psycopg|psycopg-binary|psycopg-pool|google-auth) "
       - run: pytest -q
 
+  js:
+    # The JavaScript validator in js/ (docs/design.md, B26 to B29, B46, B47):
+    # both vector files, its unit tests, the MCP adapter against the SDK's real
+    # requireBearerAuth, the type check, and what npm would ship.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.12.0 is the engines floor (require(esm)); 24 and 26 are the newer LTS lines.
+        node-version: ["22.12.0", "24", "26"]
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      # No install scripts run: the lockfile's packages need none.
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --version && npx tsc --version
+      - run: npm run lint
+      - run: npm test
+      - name: What npm would ship
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          node -e '
+            const [pack] = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            const files = pack.files.map((f) => f.path).sort();
+            console.log(files.join("\n"));
+            const stray = files.filter((f) => !/^(dist\/[a-z]+\.(js|d\.ts)|package\.json|README\.md|LICENSE)$/.test(f));
+            const needed = ["dist/index.js", "dist/index.d.ts", "dist/mcp.js", "README.md", "LICENSE"].filter((f) => !files.includes(f));
+            if (stray.length || needed.length) { console.error("stray:", stray, "missing:", needed); process.exit(1); }
+          ' "$RUNNER_TEMP/pack.json"
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -140,7 +178,7 @@ jobs:
           python-version: "3.12"
       # The same pinned ruff and rules as `uvx ruff@0.9.6 check ...` locally.
       - run: pip install "ruff==0.9.6"
-      - run: ruff check --select F,E9,B --ignore B004 --line-length 140 src tests examples
+      - run: ruff check --select F,E9,B --ignore B004 --line-length 140 src tests examples scripts
 
   build:
     runs-on: ubuntu-latest
@@ -156,14 +194,14 @@ jobs:
       - run: python -m build
       # The validator reads the spec and its vectors from inside the package,
       # so a wheel without them is broken even though it installs.
-      - name: The wheel carries the permission spec
+      - name: The wheel carries the specs and their vectors
         shell: python
         run: |
           import glob, sys, zipfile
           (wheel,) = glob.glob("dist/*.whl")
           names = set(zipfile.ZipFile(wheel).namelist())
-          missing = [n for n in ("gatehouse_issuer/spec/vectors.json", "gatehouse_issuer/spec/permissions.md")
-                     if n not in names]
+          missing = [f"gatehouse_issuer/spec/{n}" for n in ("vectors.json", "permissions.md", "token-vectors.json", "tokens.md")
+                     if f"gatehouse_issuer/spec/{n}" not in names]
           print(wheel, "is missing" if missing else "has the spec", *missing)
           sys.exit(1 if missing else 0)
       - run: ls -l dist
@@ -232,3 +270,13 @@ jobs:
       - name: Issuer logs
         if: always()
         run: docker logs issuer 2>&1 | tail -50 || true
+      # B44: the same image with every extra, named at build time.
+      - name: Build with every extra
+        run: |
+          docker build --build-arg EXTRAS=server,postgres,gcp-kms -t gatehouse-issuer:ci-all .
+          docker run --rm --entrypoint python gatehouse-issuer:ci-all -c "import psycopg, psycopg_pool, google.auth; print('extras ok')"
+      - name: A bad EXTRAS is refused
+        run: |
+          if docker build --build-arg 'EXTRAS=server]; rm -rf /' -t gatehouse-issuer:ci-bad . ; then
+            echo "::error::the build took an EXTRAS that isn't a list of extras"; exit 1
+          fi

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from ..client_auth import ASSERTION_TYPE, AssertionRejected
 from ..errors import invalid_client, unauthorized_client
 from ..membership import ServiceClient
+from ..permsets import PermsBasis
 from . import TokenRequest
 
 if TYPE_CHECKING:
@@ -53,9 +54,10 @@ class ClientCredentialsGrant:
         target = issuer.target(request, client.audiences, audit)
         scope = issuer.grant_scope(request.get("scope"), client.scopes, audit)
         sid = "s_" + secrets.token_urlsafe(18)
-        token, claims = issuer.mint(
+        token, claims = await issuer.mint(
             sub=client_id, aud=target, client_id=client_id, sid=sid,
             perms=directory.permissions_for(client.groups), scope=scope, org=client.org,
+            basis=PermsBasis(directory.set_names_for(client.groups)), budget=request.max_token_bytes,
         )
         issuer.record("token_issued", outcome="ok", jti=claims.jti, sid=sid, sub=client_id, aud=target, scope=scope,
                       **audit)

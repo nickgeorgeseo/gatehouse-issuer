@@ -120,6 +120,53 @@ def test_key_records(store):
     assert [r["kid"] for r in store.key_records()] == ["k2"]
 
 
+def test_permission_set_documents(store):
+    """Phase 3 (B37): kept by version, marked used, dropped once unused."""
+    store.put_permission_sets("v1", b'{"a":1}', now=NOW - 1000, prune_before=0)
+    store.put_permission_sets("v2", b'{"b":2}', now=NOW, prune_before=NOW - 500)
+    assert store.permission_sets("v1") is None
+    assert store.permission_sets("v2") == b'{"b":2}'
+    store.put_permission_sets("v2", b'{"b":2}', now=NOW - 900, prune_before=NOW - 500)
+    assert store.permission_sets("v2") == b'{"b":2}', "an older touch never moves last use back"
+    assert store.permission_sets("nope") is None
+
+
+def test_revoked_sessions_since(store):
+    """Phase 3 (B32): what the revocation list is built from."""
+    a, b = session(store), session(store)
+    store.revoke_session(a.sid, "test", now=NOW - 100)
+    store.revoke_session(b.sid, "test", now=NOW)
+    assert store.revoked_since(NOW - 50) == [b.sid]
+    assert sorted(store.revoked_since(NOW - 100)) == sorted([a.sid, b.sid])
+
+
+def test_removed_clients_and_agents(store):
+    """Phase 3 (B34): removed, put back, removed again, and dropped."""
+    store.reconcile_principals({"web": "client", "bot": "agent"}, now=NOW, prune_before=0)
+    assert store.removed_principals(0) == {}
+    store.reconcile_principals({"web": "client"}, now=NOW + 10, prune_before=0)
+    assert store.removed_principals(0) == {"bot": NOW + 10}
+    store.reconcile_principals({"web": "client"}, now=NOW + 20, prune_before=0)
+    assert store.removed_principals(0) == {"bot": NOW + 10}, "still removed, at the same time"
+    store.reconcile_principals({"web": "client", "bot": "agent"}, now=NOW + 30, prune_before=0)
+    assert store.removed_principals(0) == {"bot": NOW + 10}, "back, but tokens from before stay refused"
+    store.reconcile_principals({"web": "client"}, now=NOW + 40, prune_before=0)
+    assert store.removed_principals(0) == {"bot": NOW + 40}, "removed again: the newer time counts"
+    assert store.removed_principals(NOW + 41) == {}
+    store.reconcile_principals({"web": "client"}, now=NOW + 1000, prune_before=NOW + 500)
+    assert store.removed_principals(0) == {}, "dropped once no token from before can be live"
+
+
+def test_a_removal_and_a_re_add_in_the_same_second(store):
+    """One replica removes X while another, on the old config, still names it:
+    a later removal must still be seen."""
+    store.reconcile_principals({"x": "client"}, now=NOW, prune_before=0)
+    store.reconcile_principals({}, now=NOW + 200, prune_before=0)
+    store.reconcile_principals({"x": "client"}, now=NOW + 200, prune_before=0)
+    store.reconcile_principals({}, now=NOW + 300, prune_before=0)
+    assert store.removed_principals(0) == {"x": NOW + 300}
+
+
 # --- what only a shared database shows -------------------------------------------------------
 
 
@@ -167,6 +214,25 @@ def test_replicas_starting_together_share_one_schema():
     assert b.session(s.sid).member_id == "alice"
     for x in stores:
         x.close()
+
+
+def test_a_schema_2_postgres_store_moves_to_schema_3():
+    if not POSTGRES:
+        pytest.skip("set GATEHOUSE_ISSUER_TEST_POSTGRES to run the Postgres store")
+    from gatehouse_issuer.server.postgres import PostgresStore
+
+    schema = "m_" + secrets.token_hex(6)
+    first = PostgresStore(POSTGRES, schema=schema, max_size=2)
+    with first._pool.connection() as conn:
+        conn.execute("DROP TABLE permission_set_documents")
+        conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema'")
+        conn.commit()
+    first.close()
+    again = PostgresStore(POSTGRES, schema=schema, max_size=2)
+    assert again._one("SELECT value FROM meta WHERE key = 'schema'")["value"] == "3"
+    again.put_permission_sets("v", b"{}", now=NOW, prune_before=0)
+    assert again.permission_sets("v") == b"{}"
+    again.close()
 
 
 # --- config ------------------------------------------------------------------------------------

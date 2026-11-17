@@ -21,7 +21,10 @@ validator can also forge.
 
 ## What's verified
 
-**By every validator** (`TokenValidator`, `IssuerTokenVerifier`), on every token:
+**By every validator** (`TokenValidator` and `IssuerTokenVerifier` in Python,
+`TokenValidator` in [`js/`](js)), on every token, in the order and with
+the reasons [`spec/tokens.md`](spec/tokens.md) gives. Both languages pass
+[`spec/token-vectors.json`](spec/token-vectors.json):
 
 | Check | Refused when |
 |---|---|
@@ -33,6 +36,9 @@ validator can also forge.
 | Lifetime | `exp` passed, `nbf` or `iat` are in the future (30 s leeway), or the times are inconsistent |
 | Claim set | a claim outside the format, a required claim missing or mistyped, `perms_v` other than 1, one permission that doesn't parse, or a nested `act` |
 | Dev mode | the token carries `"dev": true` and the validator isn't in dev mode |
+| Parsing | a segment isn't strict base64url (RFC 7515: no padding, no `+` or `/`, canonical bits), or the header or claims aren't I-JSON (RFC 7493) with integer-only numbers: no duplicate names, no `NaN`, no `1.0`, no lone surrogates |
+| Permission sets by reference | with `perms_ref`: the document for its version can't be fetched, doesn't hash to the version, or doesn't name every set the token does. The token then allows only what both the named sets and its inline `perms` allow |
+| Strict mode, by revocation list | the list names the token's session, or its client as removed at or after the token was issued; the token was issued before the list begins (`since`), so a revocation older than the list can't be missed whatever the validator's leeway or clock; or the newest good list is older than `max_stale` (30 s, at most 60) |
 
 **By the issuer**, on every request to `/token`:
 
@@ -106,6 +112,32 @@ the authority), its session is live, and its member, client and agent
 still exist. A client known by its metadata document must still be accepted
 by `client_metadata` for that audience.
 
+**At `/revocations`:** the list is signed with the issuer's own key and
+`typ: revocations+jwt`, so a list can't pass as an access token or the
+reverse. It names sessions by their random `sid` and clients and agents by
+ID, and nothing else; it's public, and the same for everyone. It says
+where it begins (`since`), and a validator refuses tokens issued before
+then. A validator
+checks its signature, issuer and age, and treats a list that doesn't check
+out as one it never got.
+
+**At `/permission-sets/<v>`:** served only when an audience is marked
+`perms_by_reference`, and public then. A version is the SHA-256 of its
+document, and the signed token names it, so a validator needs no other
+signature to know the document is the issuer's.
+
+**At `/admin/ui/`:** the same checks as the admin API, made by the same
+code (`AdminService`). Its built-in client, `gatehouse-issuer-admin`, gets
+tokens only through `/authorize` with PKCE (the ID-token exchange refuses
+it), and no YAML client, agent or cookie-mode client can take its ID. The
+policy view needs `policy.any.read` and the keys view `key.any.read`. The token and refresh token sit in
+`HttpOnly`, `Secure`, `SameSite=Strict` cookies scoped to `/admin/ui`. The
+pending sign-in is bound to the browser that started it by a `SameSite=Lax`
+cookie holding its `state` and PKCE verifier, and the callback checks
+`state` and `iss` (RFC 9207). Every form post needs `Sec-Fetch-Site:
+same-origin` or the issuer's `Origin`. Pages run no JavaScript, can't be
+framed, and escape every value.
+
 **At `/cookie/*` and in `CookieBearer`:** a request that can change
 anything needs `Sec-Fetch-Site: same-origin`, or an `Origin` on the list.
 A request with neither header is refused.
@@ -129,7 +161,10 @@ marked `assignable`, and policy is never written there.
 | **The hand-off sign-in page** | With Firebase, your page signs the user in and posts the ID token back. The issuer checks the token fully, but trusts the page to post to the issuer and nowhere else. | Use `examples/firebase_login`'s rules: the issuer URL fixed in the page, never taken from the link; `no-referrer`; a top-level form post. |
 | **The user's consent** | A user who allows a client lets it act for them within its scopes. The issuer shows who the client is; the user decides. | Keep scope ceilings narrow, give each client a `ceiling`, and let services refuse `act` tokens for what only the user may do (`permits(..., agents=False)`). |
 | **Cookie mode's one host** | The access cookie is sent to every path on the host, so every service there sees it. | Route only services that validate it under that host, and wrap each in `CookieBearer` (or the same `check_csrf`). |
-| **A strict-mode validator's key** | A validator with an `Introspector` signs `private_key_jwt` assertions, so it holds a key, which plain validators don't. Whoever holds the key can ask about tokens for its audiences. | Only where strict mode is worth it; keep `introspects` to that validator's own audience. |
+| **A strict-mode validator's key** | A validator with an `Introspector` signs `private_key_jwt` assertions, so it holds a key, which plain validators don't. Whoever holds the key can ask about tokens for its audiences. | Only where strict mode is worth it; keep `introspects` to that validator's own audience. Or use the revocation list, which needs no key. |
+| **The revocation list's freshness** | A validator in strict mode by list trusts the issuer to list what it revoked, and refuses everything when it can't get a list younger than `max_stale`. The issuer becomes a dependency of that validator's availability, as with introspection. | Run the issuer with replicas; keep `max_stale` short. A validator that must keep working through an issuer outage shouldn't run in strict mode. |
+| **Public permission sets** | With an audience marked `perms_by_reference`, anyone can read every permission set's patterns at `/permission-sets/<v>`. Tokens already show the patterns they carry; the document shows them all. | Name sets and resources nothing sensitive, or keep tokens inline and trim the sets. |
+| **The admin UI's browser** | An admin signed in to `/admin/ui/` holds an admin token in a cookie on the issuer's host for up to 12 hours (30 minutes idle). Anything that can act in that browser on the issuer's origin can act as that admin. | Sign out when done; give admins only the permissions they use; host nothing else that runs untrusted script on the issuer's origin. |
 | **The store's credentials** | Whoever can write to the store (the SQLite file, or the Postgres database) can end sessions, add members (with `membership: store`), and change key timestamps (with KMS keys). | Give the issuer's database user only its schema. The DSN never holds the password; libpq's `PGPASSWORD`, `~/.pgpass` or IAM does. |
 | **Cloud KMS IAM** | With `keys.gcp_kms`, whoever may sign with the CryptoKey can mint tokens. | Give the serving account `cloudkms.signerVerifier` and `publicKeyViewer` on that one key only; run `keys init`, `rotate`, `revoke` and `prune` as an operator with `cloudkms.admin`. |
 | **The config file** | Members, groups, permission sets, clients, agents and ceilings are exactly what it says, and admission hooks are the code it names. Whoever can edit it can grant anything. | Keep it in version control with review, mount it read-only, and give the issuer's host no wider access than it needs. |
@@ -149,16 +184,19 @@ token already issued. What revocation does, and how long until it bites:
 |---|---|---|
 | Revoke a session (`/revoke`, or `gatehouse-issuer sessions revoke SID`) | At once: no refresh, no agent exchange | Live until they expire: at most `tokens.access_seconds` (300 s) plus the validators' 30 s leeway |
 | Revoke every session of a member (`sessions revoke-member ID`) | At once | The same: at most 330 s |
-| Remove a member, or change their permissions, in the config | At their next refresh, once the file reloads (checked every 2 s) | At most one access-token lifetime |
+| Remove a member from the config | At the issuer's next `/token` or `/revocations` request after the file reloads (checked every 2 s): their live sessions are revoked | At most one access-token lifetime; at a strict-mode validator, within seconds |
+| Change a member's permissions in the config | At their next refresh, once the file reloads | At most one access-token lifetime |
+| Remove an agent or a client from the config | At once, once the file reloads: no new tokens | At most one access-token lifetime; at a validator with a revocation list, refused within seconds, as the list names it |
 | An admission rule changes (a new agreement version) | At the session's next refresh, which revokes it | At most one access-token lifetime |
 | A refresh token is reused after the grace window | At once: the whole session is revoked | At most 330 s |
 | Revoke a signing key (`keys revoke --kid=KID`) | At once: it leaves the JWKS | Accepted by validators until they refetch the JWKS: at most `keys.jwks_cache_seconds` (300 s) |
 | Any of the above, at a strict-mode validator (`introspect=`) | At once | Refused at that validator within its `cache_seconds` (10 s by default, at most 60) |
+| Any of the above, at a validator with a revocation list (`revocations=`) | At once | Refused within the poll interval (5 s) plus the issuer's 5 s reuse of the list it signed; every token is refused if the list is older than `max_stale` (30 s) |
 
 An agent token lives no longer than the user's token it came from, and at
 most `tokens.agent_seconds` (300 s). A validator that can't wait can run
-in strict mode, asking the issuer about each token (RFC 7662); pushing
-revocations to validators is phase 3.
+in strict mode: polling the issuer's signed revocation list, or asking
+the issuer about each token (RFC 7662).
 
 ## Refresh tokens
 

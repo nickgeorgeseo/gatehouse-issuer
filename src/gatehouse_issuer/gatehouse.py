@@ -94,11 +94,14 @@ class IssuerTokenVerifier:
         dev: bool = False,
         validator: TokenValidator | None = None,
         introspect: Any = None,
+        permission_sets: Any = None,
+        revocations: Any = None,
     ) -> None:
         if not isinstance(audience, str) or not audience.strip():
             raise ConfigurationError("IssuerTokenVerifier needs audience: this MCP server's own resource URL")
         self.validator = validator or TokenValidator(
-            issuer, audience, keys=keys, jwks_url=jwks_url, leeway=leeway, dev=dev, introspect=introspect
+            issuer, audience, keys=keys, jwks_url=jwks_url, leeway=leeway, dev=dev, introspect=introspect,
+            permission_sets=permission_sets, revocations=revocations,
         )
         self.issuer = issuer
         self.audience = audience
@@ -113,6 +116,14 @@ class IssuerTokenVerifier:
 
     @staticmethod
     def access_token(token: str, verified: VerifiedToken) -> AccessToken:
+        """The SDK's ``AccessToken``. Its ``claims`` are the token's, except
+        that a token naming its permission sets by reference gets ``perms``
+        resolved (the sets ∩ the inline ceiling), with ``perms_ref`` kept
+        beside it, so ``permits()`` and the field helpers work unchanged
+        (decision B40)."""
+        claims = _thaw(verified.claims)
+        if verified.perms_ref is not None:
+            claims["perms"] = verified.perms.to_claim()
         return AccessToken(
             token=token,
             client_id=verified.client_id,
@@ -120,7 +131,7 @@ class IssuerTokenVerifier:
             expires_at=verified.expires_at,
             resource=verified.audience,
             subject=verified.subject,
-            claims=_thaw(verified.claims),
+            claims=claims,
         )
 
     def auth_settings(self, *, scopes: Sequence[str] | None = None, **kwargs: Any) -> Any:

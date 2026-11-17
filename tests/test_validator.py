@@ -44,6 +44,20 @@ def test_the_issuer_must_be_https():
     TokenValidator("http://issuer:8000", MCP, keys=StaticKeys({"keys": []}), dev=True)
 
 
+@pytest.mark.parametrize("kwargs", [{"max_stale": float("nan")}, {"ttl": float("inf")}, {"max_bytes": -1}])
+def test_jwks_settings_that_would_switch_a_check_off_are_refused(kwargs):
+    from gatehouse_issuer.jwks import JWKSCache
+
+    with pytest.raises(ValueError):
+        JWKSCache("https://auth.example.com/jwks", **kwargs)
+
+
+@pytest.mark.parametrize("value", [float("nan"), 0, 1.5])
+def test_max_token_bytes_is_a_positive_whole_number(value):
+    with pytest.raises(ConfigurationError):
+        TokenValidator(ISSUER, MCP, keys=StaticKeys({"keys": []}), max_token_bytes=value)
+
+
 def test_leeway_is_bounded():
     with pytest.raises(ConfigurationError):
         TokenValidator(ISSUER, MCP, keys=StaticKeys({"keys": []}), leeway=3600)
@@ -208,8 +222,11 @@ def test_inconsistent_lifetimes_are_refused(minter):
 
 
 def test_float_times_are_refused(minter):
+    """A number with a fraction doesn't parse at all (B31); a string isn't an integer."""
     now = time.time()
-    refused(minter, minter.token(exp=now + 300.5), "claim exp must be an integer")
+    refused(minter, minter.token(exp=now + 300.5), "malformed token")
+    refused(minter, minter.token(exp=str(int(now) + 300)), "claim exp must be an integer")
+    refused(minter, minter.token(nbf=True), "claim nbf must be an integer")
 
 
 # --- the format's own claims -------------------------------------------------------------------
@@ -225,9 +242,10 @@ def test_identity_claims_must_be_strings(minter, claim, value):
         validator(minter).verify(minter.token(**{claim: value}))
 
 
-@pytest.mark.parametrize("value", [2, 0, "1", True, 1.0])
+@pytest.mark.parametrize("value", [2, 0, "1", True])
 def test_perms_v_must_be_exactly_1(minter, value):
     refused(minter, minter.token(perms_v=value), "unsupported perms_v")
+    refused(minter, minter.token(perms_v=1.0), "malformed token")  # no fractions anywhere (B31)
 
 
 @pytest.mark.parametrize("perms", [["order.own.read", "order.own"], "order.own.read", [1], None])
@@ -244,7 +262,7 @@ def test_act_must_be_one_flat_sub(minter, act):
     refused(minter, minter.token(act=act), "malformed act")
 
 
-@pytest.mark.parametrize("scope", [" a", "a ", "a  b", 3])
+@pytest.mark.parametrize("scope", [" a", "a ", "a  b", 3, "", "a\tb", "a\u00a0b", 'a"b'])
 def test_malformed_scope(minter, scope):
     refused(minter, minter.token(scope=scope), "malformed scope")
 

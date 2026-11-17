@@ -36,6 +36,9 @@ class TokenRequest:
     params: Mapping[str, str]
     resources: tuple[str, ...] = ()
     client_ip: str = "unknown"
+    max_token_bytes: int | None = None
+    """A smaller budget than ``tokens.max_bytes`` for this request's token:
+    cookie mode's, which must fit a 4 KB cookie. Never from the form."""
 
     def get(self, name: str) -> str | None:
         value = self.params.get(name)

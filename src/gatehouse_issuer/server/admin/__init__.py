@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import json
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -47,7 +47,7 @@ from ..membership import ID, Member, ServiceClient
 if TYPE_CHECKING:
     from ..issuer import Issuer
 
-__all__ = ["ADMIN_PATH", "admin_audience", "admin_enabled", "admin_routes"]
+__all__ = ["ADMIN_PATH", "AdminService", "admin_audience", "admin_enabled", "admin_routes"]
 
 ADMIN_PATH = "/admin"
 MAX_BODY = 32 * 1024
@@ -104,86 +104,57 @@ class _Caller:
             raise _Refused(403, "insufficient_scope", f"needs {resource}.{scope}.{action}")
 
 
-def admin_routes(issuer: Issuer) -> list[Route]:
-    audience = admin_audience(issuer.config.issuer)
+class AdminService:
+    """What the admin API does, apart from HTTP: the JSON routes and the
+    admin UI (B41) both call it, so they make the same checks. Every method
+    raises :class:`_Refused` with the HTTP status the API answers."""
 
-    async def authenticate(request: Request) -> _Caller:
-        header = request.headers.get("authorization", "")
-        if not header.startswith("Bearer "):
-            raise _Refused(401, "invalid_token", "send an access token for the admin API as a Bearer header")
+    def __init__(self, issuer: Issuer) -> None:
+        self.issuer = issuer
+        self.audience = admin_audience(issuer.config.issuer)
+
+    async def authenticate(self, token: str) -> _Caller:
+        issuer = self.issuer
         try:
-            token = await issuer.own_validator(audience).averify(header[7:])
+            verified = await issuer.own_validator(self.audience).averify(token)
         except InvalidToken as exc:
             raise _Refused(401, "invalid_token", exc.reason) from None
-        if token.act is not None:
+        if verified.act is not None:
             raise _Refused(403, "insufficient_scope", "an agent or a third-party client can't use the admin API")
-        session = await issuer.db(issuer.sessions.session, token.claims["sid"])
+        session = await issuer.db(issuer.sessions.session, verified.claims["sid"])
         directory = issuer.directory
         if session is not None:
-            if not session.live(issuer.now()) or directory.member(token.subject) is None:
+            if not session.live(issuer.now()) or directory.member(verified.subject) is None:
                 raise _Refused(401, "invalid_token", "the session behind this token has ended")
-        elif not isinstance(directory.client(token.subject), ServiceClient):
+        elif not isinstance(directory.client(verified.subject), ServiceClient):
             raise _Refused(401, "invalid_token", "the session behind this token has ended")
-        return _Caller(token)
+        return _Caller(verified)
 
-    def handler(fn):
-        async def endpoint(request: Request) -> Response:
-            try:
-                caller = await authenticate(request)
-                return await fn(request, caller)
-            except _Refused as exc:
-                headers = dict(_HEADERS)
-                if exc.status == 401:
-                    headers["WWW-Authenticate"] = f'Bearer error="{exc.error}"'
-                return JSONResponse({"error": exc.error, "error_description": exc.description},
-                                    status_code=exc.status, headers=headers)
-
-        return endpoint
-
-    async def body_of(request: Request) -> dict[str, Any]:
-        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
-            raise _Refused(415, "invalid_request", "send application/json")
-        raw = bytearray()
-        async for chunk in request.stream():
-            raw.extend(chunk)
-            if len(raw) > MAX_BODY:
-                raise _Refused(413, "invalid_request", "body too large")
-        try:
-            body = json.loads(raw)
-        except ValueError:
-            raise _Refused(400, "invalid_request", "the body isn't JSON") from None
-        if not isinstance(body, dict):
-            raise _Refused(400, "invalid_request", "the body must be a JSON object")
-        return body
-
-    def writable() -> Any:
-        if issuer.members is None:
+    def writable(self) -> Any:
+        if self.issuer.members is None:
             raise _Refused(409, "invalid_request",
                            "members live in the YAML (config as code); set membership: store to manage them here")
-        return issuer.members
+        return self.issuer.members
 
     # --- members -----------------------------------------------------------------------
 
-    async def list_members(request: Request, caller: _Caller) -> Response:
-        directory = issuer.directory
-        everyone = list(directory.members.values())
+    def list_members(self, caller: _Caller) -> list[Member]:
+        everyone = list(self.issuer.directory.members.values())
         visible = [m for m in everyone if caller.perms.allows_action("member", caller.scope_for(m, m.id), "read")]
-        return _json({"members": [_member_json(m) for m in sorted(visible, key=lambda m: m.id)]})
+        return sorted(visible, key=lambda m: m.id)
 
-    async def get_member(request: Request, caller: _Caller) -> Response:
-        member_id = request.path_params["member_id"]
-        member = issuer.directory.member(member_id)
+    def get_member(self, caller: _Caller, member_id: str) -> Member:
+        member = self.issuer.directory.member(member_id)
         caller.require("member", "read", member, member_id)
         if member is None:
             raise _Refused(404, "not_found", "no such member")
-        return _json(_member_json(member))
+        return member
 
-    async def put_member(request: Request, caller: _Caller) -> Response:
-        store = writable()
-        member_id = request.path_params["member_id"]
+    async def put_member(self, caller: _Caller, member_id: str, body: Mapping[str, Any]) -> tuple[Member, bool]:
+        issuer = self.issuer
+        store = self.writable()
         if not ID.fullmatch(member_id):
             raise _Refused(400, "invalid_request", "a member ID is letters, digits and . _ : @ -, up to 128")
-        body = await body_of(request)
         extra = set(body) - {"sub_from_upstream", "groups", "org", "metadata"}
         if extra:
             raise _Refused(400, "invalid_request", f"unknown field {sorted(extra)[0]!r}")
@@ -225,11 +196,11 @@ def admin_routes(issuer: Issuer) -> list[Route]:
             raise _Refused(409, "conflict", str(exc)) from None
         issuer.record("member_saved", outcome="ok", by=caller.by, sub=member_id,
                       reason="created" if created else "replaced")
-        return _json(_member_json(new), 201 if created else 200)
+        return new, created
 
-    async def delete_member(request: Request, caller: _Caller) -> Response:
-        store = writable()
-        member_id = request.path_params["member_id"]
+    async def delete_member(self, caller: _Caller, member_id: str) -> int:
+        issuer = self.issuer
+        store = self.writable()
         member = issuer.directory.member(member_id)
         caller.require("member", "manage", member, member_id)
         if member is None:
@@ -241,59 +212,134 @@ def admin_routes(issuer: Issuer) -> list[Route]:
         sids = await issuer.db(issuer.sessions.revoke_member, member_id, "member deleted by an administrator",
                                now=issuer.now())
         issuer.record("member_deleted", outcome="ok", by=caller.by, sub=member_id, count=len(sids))
-        return Response(status_code=204, headers=_HEADERS)
+        return len(sids)
 
     # --- sessions ----------------------------------------------------------------------
 
-    def target_member(member_id: str) -> Member | None:
-        return issuer.directory.member(member_id)
+    def _target(self, member_id: str) -> Member | None:
+        return self.issuer.directory.member(member_id)
 
-    async def list_sessions(request: Request, caller: _Caller) -> Response:
-        member_id = request.query_params.get("member")
-        if not member_id:
-            raise _Refused(400, "invalid_request", "name the member: ?member=ID")
-        caller.require("session", "read", target_member(member_id), member_id)
-        sessions = await issuer.db(issuer.sessions.sessions, member_id=member_id, now=issuer.now())
-        return _json({"sessions": [{"sid": s.sid, "member": s.member_id, "client_id": s.client_id,
-                                    "audience": s.audience, "created_at": s.created_at, "expires_at": s.expires_at,
-                                    "origin": s.origin} for s in sessions]})
+    async def sessions(self, caller: _Caller, member_id: str) -> list[Any]:
+        caller.require("session", "read", self._target(member_id), member_id)
+        return await self.issuer.db(self.issuer.sessions.sessions, member_id=member_id, now=self.issuer.now())
 
-    async def revoke_session(request: Request, caller: _Caller) -> Response:
-        sid = request.path_params["sid"]
+    async def revoke_session(self, caller: _Caller, sid: str) -> str:
+        """Revoke one session; returns its member's ID."""
+        issuer = self.issuer
         session = await issuer.db(issuer.sessions.session, sid)
         member_id = session.member_id if session is not None else ""
-        caller.require("session", "revoke", target_member(member_id) if session else None, member_id)
+        caller.require("session", "revoke", self._target(member_id) if session else None, member_id)
         if session is None or not await issuer.end_session(sid, "revoked by an administrator", by=caller.by,
                                                            sub=member_id, client_id=session.client_id):
             raise _Refused(404, "not_found", "no live session with that ID")
-        return Response(status_code=204, headers=_HEADERS)
+        return member_id
 
-    async def revoke_member_sessions(request: Request, caller: _Caller) -> Response:
-        member_id = request.path_params["member_id"]
-        caller.require("session", "revoke", target_member(member_id), member_id)
+    async def revoke_member_sessions(self, caller: _Caller, member_id: str) -> int:
+        issuer = self.issuer
+        caller.require("session", "revoke", self._target(member_id), member_id)
         sids = await issuer.db(issuer.sessions.revoke_member, member_id, "revoked by an administrator",
                                now=issuer.now())
         issuer.record("session_revoked", outcome="ok", reason="every session of a member, by an administrator",
                       by=caller.by, sub=member_id, count=len(sids))
-        return _json({"revoked": len(sids)})
+        return len(sids)
 
     # --- consents ----------------------------------------------------------------------
 
-    async def list_consents(request: Request, caller: _Caller) -> Response:
+    async def consents(self, caller: _Caller, member_id: str) -> list[Any]:
+        caller.require("consent", "read", self._target(member_id), member_id)
+        return await self.issuer.db(self.issuer.authorizations.consents, member_id=member_id, now=self.issuer.now())
+
+    async def revoke_consents(self, caller: _Caller, member_id: str, client_id: str | None) -> int:
+        issuer = self.issuer
+        caller.require("consent", "revoke", self._target(member_id), member_id)
+        count = await issuer.db(issuer.authorizations.revoke_consents, member_id, client_id)
+        issuer.record("consent_revoked", outcome="ok", by=caller.by, sub=member_id, client_id=client_id, count=count)
+        return count
+
+
+def admin_routes(issuer: Issuer) -> list[Route]:
+    service = AdminService(issuer)
+
+    def handler(fn):
+        async def endpoint(request: Request) -> Response:
+            try:
+                header = request.headers.get("authorization", "")
+                if not header.startswith("Bearer "):
+                    raise _Refused(401, "invalid_token", "send an access token for the admin API as a Bearer header")
+                caller = await service.authenticate(header[7:])
+                return await fn(request, caller)
+            except _Refused as exc:
+                headers = dict(_HEADERS)
+                if exc.status == 401:
+                    headers["WWW-Authenticate"] = f'Bearer error="{exc.error}"'
+                return JSONResponse({"error": exc.error, "error_description": exc.description},
+                                    status_code=exc.status, headers=headers)
+
+        return endpoint
+
+    async def body_of(request: Request) -> dict[str, Any]:
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise _Refused(415, "invalid_request", "send application/json")
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > MAX_BODY:
+                raise _Refused(413, "invalid_request", "body too large")
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            raise _Refused(400, "invalid_request", "the body isn't JSON") from None
+        if not isinstance(body, dict):
+            raise _Refused(400, "invalid_request", "the body must be a JSON object")
+        return body
+
+    def session_json(s: Any) -> dict[str, Any]:
+        return {"sid": s.sid, "member": s.member_id, "client_id": s.client_id, "audience": s.audience,
+                "created_at": s.created_at, "expires_at": s.expires_at, "origin": s.origin}
+
+    def member_query(request: Request) -> str:
         member_id = request.query_params.get("member")
         if not member_id:
             raise _Refused(400, "invalid_request", "name the member: ?member=ID")
-        caller.require("consent", "read", target_member(member_id), member_id)
-        consents = await issuer.db(issuer.authorizations.consents, member_id=member_id, now=issuer.now())
+        return member_id
+
+    async def list_members(request: Request, caller: _Caller) -> Response:
+        return _json({"members": [_member_json(m) for m in service.list_members(caller)]})
+
+    async def get_member(request: Request, caller: _Caller) -> Response:
+        return _json(_member_json(service.get_member(caller, request.path_params["member_id"])))
+
+    async def put_member(request: Request, caller: _Caller) -> Response:
+        service.writable()
+        member_id = request.path_params["member_id"]
+        if not ID.fullmatch(member_id):
+            raise _Refused(400, "invalid_request", "a member ID is letters, digits and . _ : @ -, up to 128")
+        member, created = await service.put_member(caller, member_id, await body_of(request))
+        return _json(_member_json(member), 201 if created else 200)
+
+    async def delete_member(request: Request, caller: _Caller) -> Response:
+        await service.delete_member(caller, request.path_params["member_id"])
+        return Response(status_code=204, headers=_HEADERS)
+
+    async def list_sessions(request: Request, caller: _Caller) -> Response:
+        sessions = await service.sessions(caller, member_query(request))
+        return _json({"sessions": [session_json(s) for s in sessions]})
+
+    async def revoke_session(request: Request, caller: _Caller) -> Response:
+        await service.revoke_session(caller, request.path_params["sid"])
+        return Response(status_code=204, headers=_HEADERS)
+
+    async def revoke_member_sessions(request: Request, caller: _Caller) -> Response:
+        return _json({"revoked": await service.revoke_member_sessions(caller, request.path_params["member_id"])})
+
+    async def list_consents(request: Request, caller: _Caller) -> Response:
+        consents = await service.consents(caller, member_query(request))
         return _json({"consents": [{"client_id": c.client_id, "resource": c.resource, "scope": c.scope,
                                     "granted_at": c.granted_at, "expires_at": c.expires_at} for c in consents]})
 
     async def revoke_consents(request: Request, caller: _Caller) -> Response:
-        member_id = request.path_params["member_id"]
-        caller.require("consent", "revoke", target_member(member_id), member_id)
-        client_id = request.query_params.get("client_id")
-        count = await issuer.db(issuer.authorizations.revoke_consents, member_id, client_id)
-        issuer.record("consent_revoked", outcome="ok", by=caller.by, sub=member_id, client_id=client_id, count=count)
+        count = await service.revoke_consents(caller, request.path_params["member_id"],
+                                              request.query_params.get("client_id"))
         return _json({"revoked": count})
 
     p = ADMIN_PATH

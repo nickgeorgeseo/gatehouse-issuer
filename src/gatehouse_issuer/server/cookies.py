@@ -117,7 +117,7 @@ def cookie_routes(
         exchange = TokenRequest(
             params={**form.params, "grant_type": TOKEN_EXCHANGE, "subject_token_type": ID_TOKEN_TYPE,
                     "client_id": client_id},
-            resources=form.resources, client_ip=form.client_ip,
+            resources=form.resources, client_ip=form.client_ip, max_token_bytes=MAX_COOKIE_TOKEN,
         )
         body = await issuer.token(exchange)
         return set_cookies(response, {**body, "_client_id": client_id})
@@ -131,7 +131,7 @@ def cookie_routes(
             raise invalid_request("cookie mode sends the refresh token as a cookie, never in the body")
         rotate = TokenRequest(
             params={**form.params, "grant_type": "refresh_token", "refresh_token": token, "client_id": client_id},
-            resources=form.resources, client_ip=form.client_ip,
+            resources=form.resources, client_ip=form.client_ip, max_token_bytes=MAX_COOKIE_TOKEN,
         )
         try:
             body = await issuer.token(rotate)

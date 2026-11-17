@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased: phase 3
+
+Phase 3 of [`docs/design.md`](docs/design.md), built to decisions B26 to B49.
+
+- **A JavaScript validator** in [`js/`](js) (`gatehouse-issuer` on npm,
+  published with 0.1.0): the same checks as the Python one, in the same
+  order and with the same reasons. It also has the permission matcher,
+  `fieldsAllowed` and `redact`, the revocation list, and permission sets by
+  reference. It has no runtime dependencies, uses WebCrypto and `fetch`,
+  and is ESM only; Node 22.12+ is tested on 22, 24 and 26.
+  `gatehouse-issuer/mcp` is an `OAuthTokenVerifier` for the MCP
+  TypeScript SDK v2's `requireBearerAuth`, tested against the real
+  middleware.
+- **`spec/tokens.md` and `spec/token-vectors.json`**: the access token and
+  every validator check, in order with exact reasons, and 284 cases that
+  both languages pass. The permission language keeps its own spec and
+  vectors.
+- **Strict parsing.** Both validators refuse what they used to read
+  leniently: base64url that isn't RFC 7515's (`+`, `/`, padding,
+  non-canonical bits), and JSON that isn't I-JSON with integer-only
+  numbers (`NaN`, `1.0`, duplicate names, lone surrogates). Nothing
+  forgeable was accepted before, but the two languages would have
+  disagreed. `TokenValidator` makes its own claim checks now, so `exp`
+  and `nbf` use its clock; PyJWT's used the system clock.
+- **Strict mode without a key.** With `revocations: {enabled: true}`, the
+  issuer serves a signed list at `/revocations`. It names the sessions
+  revoked, and the clients and agents removed from the config, within the
+  longest token lifetime.
+  `TokenValidator(..., revocations=RevocationList(issuer))` polls it every
+  5 s and refuses those tokens. The list says where it begins, and a token
+  issued before then is refused, whatever the validator's leeway or clock.
+  With no list newer than `max_stale` (30 s), it refuses every token. When the config changes, the issuer now revokes
+  the live sessions of members removed from the YAML, and of clients the
+  `client_metadata` policy no longer accepts.
+- **Permission sets by reference**, for tokens too big to carry them. Mark
+  an audience `perms_by_reference` and a token over its budget (or over a
+  cookie's 3800 bytes) names its sets and a version in `perms_ref`, with
+  only the ceiling inline. Validators fetch the document from
+  `/permission-sets/<v>`, check it against the version's hash, and keep
+  it. `IssuerTokenVerifier` hands mcp-gatehouse the resolved `perms`.
+- **The admin UI** at `/admin/ui/`, with `admin_ui: true`. It covers
+  members, sessions and consents, a token preview, and read-only views of
+  the policy (`policy.any.read`) and the signing keys (`key.any.read`).
+  Admins sign in through `/authorize` as the built-in client
+  `gatehouse-issuer-admin`, for 30 minutes idle and 12 hours at most. Its
+  pages are escaped HTML with no JavaScript, and its cookies are Strict.
+  The admin API's logic moved into `AdminService`, which the API and the
+  UI share.
+- The Docker image takes `--build-arg EXTRAS=server,postgres,gcp-kms`.
+- Fixed: a JWKS with a key whose point isn't on the curve raised PyJWT's
+  `InvalidKeyError` instead of skipping that key.
+- A JWKS key with a coordinate at or above P-256's field prime is skipped,
+  as WebCrypto does. `/introspect` reports what a token by reference
+  allows, with its `perms_ref`. Numeric settings that would switch a check
+  off (NaN, infinity) are refused.
+- The store moves to schema 3 in place (SQLite from 1 or 2, Postgres from 2).
+
 ## Unreleased: phase 2
 
 Phase 2 of [`docs/design.md`](docs/design.md), built to decisions B13 to B25.

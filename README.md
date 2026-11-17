@@ -14,6 +14,10 @@ pip install "gatehouse-issuer[gatehouse]"   # the mcp-gatehouse adapter
 pip install "gatehouse-issuer[server,postgres,gcp-kms]"   # the issuer on Postgres, keys in Cloud KMS
 ```
 
+Services written in JavaScript or TypeScript validate with the npm package
+in [`js/`](js): the same checks, in the same order, with the same reasons,
+and no runtime dependencies (it's published with 0.1.0).
+
 mcp-gatehouse decides on the record, inside your MCP server: is this order
 the caller's, may it be cancelled. It reads who the caller is from the
 token, and it expects that token to be as narrow as the task ("Allowed
@@ -42,7 +46,10 @@ Only standards on the wire: a JWT (RFC 9068), a JWKS, OAuth metadata (RFC
 authorization-response `iss` (RFC 9207), Client ID Metadata Documents,
 token exchange (RFC 8693), resource indicators (RFC 8707),
 `private_key_jwt` (RFC 7523), revocation (RFC 7009) and introspection (RFC
-7662). Any JWT library can validate the tokens.
+7662). Any JWT library can validate the tokens. Two optional features
+need more than a JWT library: permission sets by reference, and the
+revocation list. Both are signed or hash-pinned JSON, specified in
+[`spec/tokens.md`](spec/tokens.md).
 
 ## Five-minute quickstart
 
@@ -357,7 +364,9 @@ docker run -p 8000:8000 -v $PWD/issuer.yaml:/etc/gatehouse-issuer/issuer.yaml:ro
 ```
 
 The image runs as an unprivileged user, keeps keys and the session store in
-the volume (mode 0600), and has a health check on `/healthz`.
+the volume (mode 0600), and has a health check on `/healthz`. It installs
+the `[server]` extra. For Postgres or Cloud KMS, name the extras when you
+build: `docker build --build-arg EXTRAS=server,postgres,gcp-kms -t gatehouse-issuer .`
 
 **Sessions.** `gatehouse-issuer sessions list`, `sessions revoke SID`,
 `sessions revoke-member ID`. Revocation stops refreshes and agent exchanges
@@ -381,16 +390,53 @@ private key never leaves KMS; `keys init`, `rotate`, `revoke` and `prune`
 work as with a key file.
 
 **Strict mode**, for a validator that can't wait up to five minutes for a
-revocation: give it an `Introspector` and it asks the issuer (RFC 7662)
-after its own checks. It holds a key for that, as a `type: service`
-client with `introspects: [its audience]`, and fails closed:
+revocation. There are two ways, and both fail closed.
 
-```python
-from gatehouse_issuer import Introspector
+- **The revocation list.** With `revocations: {enabled: true}`, the issuer
+  serves a signed list of the sessions revoked, and the clients and agents
+  removed, recently. A validator with a `RevocationList` polls it every 5
+  seconds and refuses those tokens. The list is signed with the issuer's
+  own key, so the validator still holds no secret. If its newest list is
+  older than `max_stale` (30 s), it refuses every token:
 
-strict = Introspector("https://auth.example.com", client_id="orders-mcp", private_key=load_private_key("orders-mcp.pem"))
-verifier = IssuerTokenVerifier("https://auth.example.com", "https://mcp.example.com/mcp", introspect=strict)
+  ```python
+  from gatehouse_issuer import RevocationList
+
+  verifier = IssuerTokenVerifier("https://auth.example.com", "https://mcp.example.com/mcp",
+                                 revocations=RevocationList("https://auth.example.com"))
+  ```
+
+- **Introspection** (RFC 7662). The validator asks the issuer about each
+  token after its own checks. For that it holds a key, as a `type: service`
+  client with `introspects: [its audience]`:
+
+  ```python
+  from gatehouse_issuer import Introspector
+
+  strict = Introspector("https://auth.example.com", client_id="orders-mcp", private_key=load_private_key("orders-mcp.pem"))
+  verifier = IssuerTokenVerifier("https://auth.example.com", "https://mcp.example.com/mcp", introspect=strict)
+  ```
+
+The two can be combined; the list is checked first.
+
+**Permission sets too big for a token.** A token over `tokens.max_bytes`,
+or over a cookie's 3800 bytes in cookie mode, is refused at issuance.
+Mark an audience `perms_by_reference` and its tokens name their permission
+sets instead, with only the ceiling inline:
+
+```yaml
+audiences:
+  - url: https://mcp.example.com/mcp
+    perms_by_reference: true
+  - https://api.example.com        # still inline, or refused if too big
 ```
+
+Validators fetch the document for that version from
+`/permission-sets/<v>` the first time they see it, check it against the
+version's hash, and keep it. They need no configuration. The documents
+are public, as the JWKS is, so anyone can read your permission sets. Every
+validator of a marked audience must be this version or later; an older one
+refuses those tokens.
 
 **Cookie mode**, for a browser front end that shouldn't hold tokens in
 JavaScript. Route the issuer and your services under one host, list the
@@ -408,6 +454,16 @@ access token for it. What a caller may do is a permission like any other:
 org, and nobody else's. Members can be put only in groups marked
 `assignable: true`.
 
+**The admin UI.** `admin_ui: true` serves a console at `/admin/ui/` for the
+same work: find, add, edit and delete members (with `membership: store`),
+and revoke their sessions and consents. It also previews a member's token:
+their permissions, and its size for each audience against the budget and
+the cookie limit. Two read-only views need permissions of their own: the
+policy (`policy.any.read`) and the signing keys (`key.any.read`). Admins
+sign in through `/authorize`, so it needs `upstream.login`. Their sessions
+last 30 minutes idle and 12 hours at most. The pages run no JavaScript,
+and every form is checked against the issuer's origin.
+
 ## Configuration
 
 Everything has a secure default; this is the full list.
@@ -423,7 +479,7 @@ Everything has a secure default; this is the full list.
 | `authorize.default_scopes` | `[]` | used when a client that isn't first-party asks for none |
 | `authorize.consent_days` | 30 | how long a consent is remembered; 0 asks every time |
 | `admission` | `[]` | hooks, as `module:function` |
-| `audiences` | required | every service and MCP server tokens may be for |
+| `audiences` | required | every service and MCP server tokens may be for: a URL, or `{url, perms_by_reference: true}` for one whose tokens may name their permission sets |
 | `clients` | | `type: public` (sign-in, refresh; with `redirect_uris`, `/authorize`, plus `first_party`, `name`, `ceiling`, `tokens`) or `type: service` (`client_credentials`, with `jwk`/`jwks`/`jwks_url`, `groups`, `org`, `introspects`) |
 | `agents` | | `audience`, `resources`, `ceiling`, `scopes`, and the agent's public key |
 | `groups`, `permission_sets`, `members` | | who may do what; members have `id`, `sub_from_upstream`, `groups`, `org`, `metadata`; a group is a list of sets, or `{sets: [...], assignable: true}` |
@@ -441,6 +497,8 @@ Everything has a secure default; this is the full list.
 | `store.sqlite` | `<data_dir>/issuer.db` | |
 | `store.postgres`, `store.schema` | | Postgres instead (no password in the DSN) |
 | `cookies.clients`, `cookies.origins` | off | cookie mode's front ends, and the origins accepted without `Sec-Fetch-Site` |
+| `revocations.enabled` | `false` | serve the revocation list at `/revocations`, for strict-mode validators |
+| `admin_ui` | `false` | the admin console at `/admin/ui/`; needs `<issuer>/admin` in `audiences`, `upstream.login`, and an https issuer |
 | `data_dir` | `.gatehouse-issuer` beside the config, or `$GATEHOUSE_ISSUER_DATA_DIR` | |
 | `audit.jsonl` | `-` (stdout) | |
 | `rate_limits.per_ip`, `.per_client` | 60 and 120 a minute | token buckets, per process |
@@ -458,15 +516,17 @@ Everything has a secure default; this is the full list.
 | `GET /authorize` | the authorization code flow, with `upstream.login` set; also `/authorize/callback`, `/authorize/complete`, `/authorize/continue`, `/authorize/consent`, `/authorize/dev` |
 | `POST /cookie/sign-in`, `/cookie/refresh`, `/cookie/sign-out` | cookie mode |
 | `/admin/members`, `/admin/sessions`, `/admin/consents` | the admin API, with `<issuer>/admin` in `audiences` |
+| `GET /admin/ui/` | the admin console, with `admin_ui: true` |
+| `GET /revocations` | the signed revocation list, with `revocations.enabled` |
+| `GET /permission-sets/<v>` | a permission-set document by version, when an audience takes sets by reference |
 | `GET /healthz` | signing key, store and directory |
 
 ## Not yet
 
-Phase 3 in [the design](docs/design.md): a JavaScript or TypeScript
-validator, revocations pushed to validators, an admin UI, and a fallback
-for permission sets too large for a token. Dynamic client registration
-isn't planned (the MCP spec deprecated it); AWS KMS and Vault Transit fit
-the `KeyBackend` protocol when they're wanted.
+Nothing is released yet. 0.1.0 publishes the Python and npm packages
+together. Dynamic client registration isn't planned (the MCP spec
+deprecated it). AWS KMS and Vault Transit fit the `KeyBackend` protocol
+when they're wanted.
 
 ## Who built this
 

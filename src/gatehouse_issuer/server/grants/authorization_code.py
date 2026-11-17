@@ -83,9 +83,10 @@ class AuthorizationCodeGrant:
             await issuer.end_session(session.sid, "authorization code reuse", **audit)
             raise invalid_grant(_REFUSED, audit_reason="code reused during redemption").with_audit(**audit)
         refresh = await issuer.db(issuer.sessions.issue_refresh, session.sid, client.id, now=now, idle_seconds=idle)
-        token, claims = issuer.mint(
+        token, claims = await issuer.mint(
             sub=member.id, aud=target, client_id=client.id, sid=session.sid, perms=perms, scope=scope,
-            org=member.org, act=act,
+            org=member.org, act=act, basis=issuer.authorization_basis(client, member, scope),
+            budget=request.max_token_bytes,
         )
         issuer.record("token_issued", outcome="ok", jti=claims.jti, aud=target, scope=scope,
                       act=act["sub"] if act else None, **audit)
