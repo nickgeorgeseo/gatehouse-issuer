@@ -397,7 +397,8 @@ class SqliteSessionStore:
                 return RotateResult("expired", session)
             idle_expiry = min(now + idle_seconds, session.expires_at)
             if row["retired_at"] is not None:
-                if now - row["retired_at"] <= grace_seconds:
+                # A window of 0 means no siblings at all (SECURITY.md), not "within the same second".
+                if grace_seconds > 0 and now - row["retired_at"] <= grace_seconds:
                     fresh = self._insert_refresh(db, session.sid, client_id, now, idle_expiry)
                     return RotateResult("sibling", session, fresh)
                 db.execute(
