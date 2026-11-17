@@ -1,6 +1,5 @@
-"""Phase 2, step 3: the other ways /authorize signs users in (B14): the
-issuer as an OIDC provider's client, and the --dev form. Plus the store's
-move from schema 1 to schema 2."""
+"""The other ways /authorize signs users in (B14): the issuer as an OIDC
+provider's client, and the --dev form."""
 
 from __future__ import annotations
 
@@ -9,8 +8,6 @@ import hashlib
 import html
 import json
 import os
-import sqlite3
-import time
 import urllib.parse
 
 import jwt
@@ -22,7 +19,6 @@ from gatehouse_issuer.keys import generate_es256
 from gatehouse_issuer.server import build_issuer, create_app, parse_config
 from gatehouse_issuer.server.audit import CallableSink
 from gatehouse_issuer.server.authorize import OidcLogin
-from gatehouse_issuer.server.sessions import _SCHEMA, SqliteSessionStore
 
 from .authorize_support import PARTNER_CB, Flow, authorize_overrides, pkce
 from .server_support import IDP, IDP_CLIENT, ISSUER, MCP, Harness
@@ -234,59 +230,3 @@ def test_the_dev_form(tmp_path):
     assert token.status_code == 200, token.text
     claims = jwt.decode(token.json()["access_token"], options={"verify_signature": False})
     assert claims["dev"] is True and claims["sub"] == "alice" and claims["act"] == {"sub": "client:cli"}
-
-
-# --- the store ----------------------------------------------------------------------------------
-
-
-def test_a_schema_1_store_moves_to_the_current_schema(tmp_path):
-    path = tmp_path / "old.db"
-    db = sqlite3.connect(path)
-    db.executescript(_SCHEMA)
-    db.execute("INSERT INTO meta (key, value) VALUES ('schema', '1')")
-    now = int(time.time())
-    db.execute("INSERT INTO sessions (sid, member_id, client_id, audience, scope, upstream_claims, created_at, expires_at)"
-               " VALUES ('s_old', 'alice', 'web', 'https://api.example.com', '', '{}', ?, ?)", (now, now + 3600))
-    db.commit()
-    db.close()
-    store = SqliteSessionStore(path)
-    assert store.session("s_old").origin == "id_token"
-    assert store._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()["value"] == "3"
-    store.create_pending(binding="b", request={}, upstream={}, state=None, now=now, expires_at=now + 60)
-    store.close()
-    assert SqliteSessionStore(path).session("s_old") is not None, "and opens again"
-
-
-def test_a_store_from_a_newer_version_is_refused(tmp_path):
-    path = tmp_path / "new.db"
-    SqliteSessionStore(path).close()
-    db = sqlite3.connect(path)
-    db.execute("UPDATE meta SET value = '4' WHERE key = 'schema'")
-    db.commit()
-    db.close()
-    with pytest.raises(RuntimeError, match="schema 4"):
-        SqliteSessionStore(path)
-
-
-def test_codes_and_consents_in_the_store(tmp_path):
-    store = SqliteSessionStore(tmp_path / "s.db")
-    now = int(time.time())
-    code = store.issue_code({"client_id": "c"}, now=now, expires_at=now + 60)
-    assert store.redeem_code(code, now=now).status == "ok"
-    assert store.redeem_code(code, now=now).status == "reused"
-    assert store.bind_code_session(code, "s_1") is False, "a reuse meanwhile is reported"
-    assert store.redeem_code("gic_unknown", now=now).status == "unknown"
-    assert store.redeem_code("not-a-code", now=now).status == "unknown"
-    late = store.issue_code({}, now=now, expires_at=now + 60)
-    assert store.redeem_code(late, now=now + 61).status == "expired"
-    row = store._db.execute("SELECT * FROM authorization_codes WHERE grant_data LIKE '%\"c\"%'").fetchone()
-    assert code not in json.dumps(dict(row)), "only the hash is stored"
-
-    store.remember_consent(member_id="alice", client_id="c", resource="r", scope="b a", now=now, expires_at=now + 10)
-    assert store.consented(member_id="alice", client_id="c", resource="r", scope="a", now=now)
-    assert store.consented(member_id="alice", client_id="c", resource="r", scope="a b", now=now)
-    assert not store.consented(member_id="alice", client_id="c", resource="r", scope="a b c", now=now)
-    assert not store.consented(member_id="alice", client_id="c", resource="other", scope="a", now=now)
-    assert not store.consented(member_id="alice", client_id="c", resource="r", scope="a", now=now + 10)
-    assert [c.scope for c in store.consents(member_id="alice", now=now)] == ["a b"]
-    assert store.revoke_consents("alice") == 1 and store.consents(now=now) == []

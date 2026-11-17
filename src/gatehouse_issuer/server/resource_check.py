@@ -17,13 +17,11 @@ The MCP SDK serves that document itself when the server uses
 from __future__ import annotations
 
 import json
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from ..jwks import check_fetch_url
+from .._http import check_fetch_url, request
 from .config import IssuerConfig
 
 __all__ = ["Finding", "check_resource", "metadata_url"]
@@ -45,15 +43,7 @@ def metadata_url(resource: str) -> str:
 
 
 def _fetch(url: str) -> tuple[int, bytes]:
-    from ..jwks import _OPENER
-
-    request = urllib.request.Request(check_fetch_url(url), headers={"Accept": "application/json",
-                                                                     "User-Agent": "gatehouse-issuer"})
-    try:
-        with _OPENER.open(request, timeout=10) as response:
-            return response.status, response.read(256 * 1024)
-    except urllib.error.HTTPError as exc:
-        return exc.code, b""
+    return request(check_fetch_url(url), timeout=10, max_bytes=256 * 1024, headers={"Accept": "application/json"})
 
 
 def _json(fetch: Fetch, url: str) -> tuple[dict[str, Any] | None, str | None]:

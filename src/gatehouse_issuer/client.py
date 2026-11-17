@@ -27,7 +27,8 @@ from typing import Any, Mapping, Sequence
 
 from cryptography.hazmat.primitives import serialization
 
-from .keys import b64url, es256_sign, jwk_thumbprint, public_jwk
+from ._jose import ES256
+from .keys import b64url, es256_sign, jwk_thumbprint, jws_signing_input, public_jwk
 
 __all__ = [
     "IssuerError",
@@ -72,10 +73,10 @@ def load_private_key(path: str | Path) -> Any:
 def make_client_assertion(private_key: Any, client_id: str, audience: str, *, ttl: int = 60) -> str:
     """A ``private_key_jwt`` assertion (RFC 7523), ES256, single-use."""
     now = int(time.time())
-    header = {"alg": "ES256", "typ": "JWT", "kid": jwk_thumbprint(public_jwk(private_key))}
+    header = {"alg": ES256, "typ": "JWT", "kid": jwk_thumbprint(public_jwk(private_key))}
     payload = {"iss": client_id, "sub": client_id, "aud": audience, "iat": now, "exp": now + ttl,
                "jti": secrets.token_urlsafe(16)}
-    signing_input = b64url(json.dumps(header).encode()) + "." + b64url(json.dumps(payload).encode())
+    signing_input = jws_signing_input(header, payload)
     return signing_input + "." + b64url(es256_sign(private_key, signing_input.encode("ascii")))
 
 

@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,8 +33,10 @@ def _when(ts: int | None) -> str:
 
 
 def _config(args: argparse.Namespace):
-    from .config import load_config
+    from .config import ConfigError, load_config
 
+    if not Path(args.config).exists():
+        raise ConfigError(f"no config at {args.config}: pass --config PATH, or set GATEHOUSE_ISSUER_CONFIG")
     return load_config(args.config, dev=getattr(args, "dev", False))
 
 
@@ -43,7 +46,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from . import build_issuer, create_app
 
     issuer = build_issuer(_config(args))
-    sys.stderr.write(f"gatehouse-issuer: {issuer.config.issuer} listening on {args.host}:{args.port}\n")
+    parts = urllib.parse.urlsplit(issuer.config.issuer)
+    if parts.hostname in ("localhost", "127.0.0.1", "::1") and (parts.port or 80) != args.port:
+        sys.stderr.write(f"gatehouse-issuer: warning: issuer: says port {parts.port or 80}, but this serves on "
+                         f"{args.port}; tokens and metadata will name the wrong URL\n")
+    sys.stderr.write(f"gatehouse-issuer: starting {issuer.config.issuer} on {args.host}:{args.port}\n")
     # No access log: it would record URLs, and a token must never reach a log.
     uvicorn.run(create_app(issuer), host=args.host, port=args.port, access_log=False, log_level="warning",
                 proxy_headers=False, server_header=False)
@@ -56,6 +63,14 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"ok: {config.issuer}")
     print(f"  upstream: {config.upstream.kind}  audiences: {len(d.audiences)}  clients: {len(d.clients)}  "
           f"agents: {len(d.agents)}  members: {len(d.members)}  permission sets: {len(d.permission_sets)}")
+    if config.kms_key is not None:
+        print(f"  keys: Cloud KMS {config.kms_key}")
+    elif config.keys_file.exists():
+        print(f"  keys: {config.keys_file}")
+    elif config.dev:
+        print(f"  keys: {config.keys_file} (generated on the first serve, in dev mode)")
+    else:
+        print(f"  keys: none yet at {config.keys_file}; run gatehouse-issuer keys init before serve")
     return 0
 
 
@@ -82,8 +97,7 @@ def cmd_keys(args: argparse.Namespace) -> int:
     ring = key_ring(config)
     if args.action == "init":
         if ring.backend.records():
-            print("the key already has versions in the store; use keys rotate to add one", file=sys.stderr)
-            return 1
+            return _fail("the key already has versions in the store; use keys rotate to add one")
         key = ring.backend.create(now=now, activate_at=now)
         print(f"created {key.kid} in Cloud KMS; it signs now")
         return 0
@@ -103,8 +117,7 @@ def cmd_keys(args: argparse.Namespace) -> int:
         # bare positional argument would read as an option: --kid=KID always works.
         kid = args.kid_option or args.kid
         if not kid:
-            print("keys revoke needs a kid: gatehouse-issuer keys revoke --kid=KID", file=sys.stderr)
-            return 2
+            return _fail("keys revoke needs a kid: gatehouse-issuer keys revoke --kid=KID", 2)
         ring.revoke(kid, now)
         print(f"revoked {kid}: it's out of the JWKS and never signs again")
     elif args.action == "prune":
@@ -126,13 +139,11 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             print(f"{s.sid}  {s.member_id}  via {s.client_id}  since {_when(s.created_at)}  until {_when(s.expires_at)}")
         return 0
     if not args.target:
-        print(f"sessions {args.action} needs an ID", file=sys.stderr)
-        return 2
+        return _fail(f"sessions {args.action} needs an ID", 2)
     if args.action == "revoke":
         session = store.session(args.target)
         if session is None or not store.revoke_session(args.target, "revoked by an administrator", now=now):
-            print(f"no live session {args.target}", file=sys.stderr)
-            return 1
+            return _fail(f"no live session {args.target}")
         audit.write(event("session_revoked", outcome="ok", reason="revoked by an administrator", by="cli",
                           sid=args.target, sub=session.member_id))
         print(f"revoked {args.target}; its access tokens expire within {config.tokens.access_seconds} s")
@@ -149,23 +160,21 @@ def cmd_members(args: argparse.Namespace) -> int:
     """With ``membership: store``: seed the store from a YAML members list,
     checked exactly as the config's own members: would be (B19)."""
     from . import store_for
-    from .config import _read_yaml
+    from .config import read_yaml
     from .membership import parse_directory
 
     config = _config(args)
     if not config.directory.members_in_store:
-        print("members live in the config (membership: yaml); edit members: there", file=sys.stderr)
-        return 2
+        return _fail("members live in the config (membership: yaml); edit members: there", 2)
     store = store_for(config).member_store
     if args.action == "list":
         for m in store.members():
             print(f"{m.id}  upstream={m.upstream_subject}  groups={','.join(m.groups) or '-'}  org={m.org or '-'}")
         return 0
     if not args.file:
-        print("members import needs a YAML file with a members: list", file=sys.stderr)
-        return 2
-    raw = dict(_read_yaml(config.source)) if config.source else {}
-    found = _read_yaml(Path(args.file))
+        return _fail("members import needs a YAML file with a members: list", 2)
+    raw = dict(read_yaml(config.source)) if config.source else {}
+    found = read_yaml(Path(args.file))
     raw["membership"] = "yaml"
     raw["members"] = found.get("members") if isinstance(found, dict) else found
     members = parse_directory(raw, issuer=config.issuer).members
@@ -182,8 +191,7 @@ def cmd_client_key(args: argparse.Namespace) -> int:
 
     out = Path(args.out)
     if out.exists():
-        print(f"{out} exists; not overwriting a private key", file=sys.stderr)
-        return 1
+        return _fail(f"{out} exists; not overwriting a private key")
     key = generate_es256()
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                             serialization.NoEncryption())
@@ -202,13 +210,11 @@ def cmd_dev(args: argparse.Namespace) -> int:
     from .upstream.dev import DevUpstream
 
     if not args.dev:
-        print("dev commands need --dev", file=sys.stderr)
-        return 2
+        return _fail("dev commands need --dev: they use the fake identity provider", 2)
     config = _config(args)
     upstream = upstream_for(config)
     if not isinstance(upstream, DevUpstream):
-        print("the config's upstream isn't the dev upstream (upstream: {dev: true})", file=sys.stderr)
-        return 2
+        return _fail("the config's upstream isn't the dev upstream (upstream: {dev: true})", 2)
     claims = {}
     for item in args.claim or []:
         name, _, value = item.partition("=")
@@ -220,54 +226,79 @@ def cmd_dev(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="gatehouse-issuer", description="A token issuer for mcp-gatehouse.")
-    sub = parser.add_subparsers(dest="command", required=True)
+def _fail(message: str, code: int = 1) -> int:
+    print(f"gatehouse-issuer: {message}", file=sys.stderr)
+    return code
 
-    def with_config(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
-        p.add_argument("--config", "-c", default=os.environ.get("GATEHOUSE_ISSUER_CONFIG", "issuer.yaml"))
-        p.add_argument("--dev", action="store_true", help="dev mode: generated keys, the fake upstream, tokens marked dev")
+
+def main(argv: list[str] | None = None) -> int:
+    from .. import __version__
+
+    parser = argparse.ArgumentParser(prog="gatehouse-issuer", description="A token issuer for mcp-gatehouse "
+                                     "and any service that validates JWTs.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def command(name: str, summary: str, *, config: bool = True, **kwargs) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=summary, description=summary[0].upper() + summary[1:] + ".", **kwargs)
+        if config:
+            p.add_argument("--config", "-c", metavar="PATH", default=os.environ.get("GATEHOUSE_ISSUER_CONFIG", "issuer.yaml"),
+                           help="the config file (default: $GATEHOUSE_ISSUER_CONFIG, else issuer.yaml)")
+            p.add_argument("--dev", action="store_true",
+                           help="dev mode: generated keys, the fake identity provider, every token marked dev")
         return p
 
-    serve = with_config(sub.add_parser("serve", help="run the issuer"))
-    serve.add_argument("--host", default="127.0.0.1")
-    serve.add_argument("--port", type=int, default=8000)
+    serve = command("serve", "run the issuer")
+    serve.add_argument("--host", default="127.0.0.1", help="the address to listen on (default: 127.0.0.1)")
+    serve.add_argument("--port", type=int, default=8000, help="the port to listen on (default: 8000); "
+                       "it must be the port in issuer:")
     serve.set_defaults(fn=cmd_serve)
 
-    with_config(sub.add_parser("check", help="load and validate the config")).set_defaults(fn=cmd_check)
+    command("check", "load and check the config, and say whether the signing key is there").set_defaults(fn=cmd_check)
 
-    check_resource = with_config(sub.add_parser(
-        "check-resource", help="check an MCP server's protected resource metadata against this issuer"))
+    check_resource = command("check-resource", "check an MCP server's protected resource metadata against this issuer")
     check_resource.add_argument("url", help="the MCP server's resource URL, e.g. https://mcp.example.com/mcp")
     check_resource.set_defaults(fn=cmd_check_resource)
 
-    keys = with_config(sub.add_parser("keys", help="signing keys"))
+    keys = command("keys", "manage the signing keys", epilog=(
+        "init: create the first key. list: every key and when it changes state. "
+        "rotate: add a key that signs after one JWKS cache period (--now: at once, for an emergency). "
+        "revoke --kid=KID: take a key out of the JWKS. prune: drop keys no live token can need."))
     keys.add_argument("action", choices=["init", "list", "rotate", "revoke", "prune"])
     keys.add_argument("kid", nargs="?", help="for revoke; use --kid=KID when the kid starts with -")
     keys.add_argument("--kid", dest="kid_option", metavar="KID", help="for revoke: the key to revoke")
     keys.add_argument("--now", action="store_true", help="rotate: sign with the new key at once (emergency)")
     keys.set_defaults(fn=cmd_keys)
 
-    sessions = with_config(sub.add_parser("sessions", help="list or revoke sessions"))
+    sessions = command("sessions", "list or revoke sessions", epilog=(
+        "list [MEMBER]: live sessions. revoke SID: end one session. revoke-member MEMBER: end every session "
+        "of a member. Refreshes stop at once; access tokens already out expire within tokens.access_seconds."))
     sessions.add_argument("action", choices=["list", "revoke", "revoke-member"])
     sessions.add_argument("target", nargs="?", help="a session ID, or a member ID")
     sessions.set_defaults(fn=cmd_sessions)
 
-    members = with_config(sub.add_parser("members", help="members in the store (membership: store)"))
+    members = command("members", "manage members kept in the store (membership: store)", epilog=(
+        "import FILE: add or replace the members a YAML file lists under members:. list: every member."))
     members.add_argument("action", choices=["import", "list"])
     members.add_argument("file", nargs="?", help="for import: a YAML file with a members: list")
     members.set_defaults(fn=cmd_members)
 
-    client_key = sub.add_parser("client-key", help="make a key pair for an agent or service client")
-    client_key.add_argument("name")
-    client_key.add_argument("--out", required=True)
+    client_key = command("client-key", "make a key pair for an agent or service client, and print its JWK",
+                         config=False)
+    client_key.add_argument("name", help="the client or agent ID, as in the config")
+    client_key.add_argument("--out", required=True, metavar="PATH", help="where to write the private key (PEM)")
     client_key.set_defaults(fn=cmd_client_key)
 
-    dev = sub.add_parser("dev", help="dev-mode helpers")
-    dev_sub = dev.add_subparsers(dest="dev_command", required=True)
-    id_token = with_config(dev_sub.add_parser("id-token", help="print an ID token from the fake upstream"))
-    id_token.add_argument("subject")
-    id_token.add_argument("--claim", action="append", help="extra claim, name=value (JSON values allowed)")
+    dev = command("dev", "dev-mode helpers", config=False)
+    dev_sub = dev.add_subparsers(dest="dev_command", required=True, metavar="COMMAND")
+    id_token = dev_sub.add_parser("id-token", help="print an ID token from the fake identity provider",
+                                  description="Print an ID token from the fake identity provider, to exchange at /token.")
+    id_token.add_argument("--config", "-c", metavar="PATH", default=os.environ.get("GATEHOUSE_ISSUER_CONFIG", "issuer.yaml"),
+                          help="the config file (default: $GATEHOUSE_ISSUER_CONFIG, else issuer.yaml)")
+    id_token.add_argument("--dev", action="store_true", help="required: this uses the fake identity provider")
+    id_token.add_argument("subject", help="the upstream subject: a member's sub_from_upstream, e.g. alice@dev")
+    id_token.add_argument("--claim", action="append", metavar="NAME=VALUE",
+                          help="an extra claim (JSON values allowed); repeat for more")
     id_token.set_defaults(fn=cmd_dev)
 
     args = parser.parse_args(argv)
@@ -277,8 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.fn(args)
     except (ConfigError, KeyFileError, RuntimeError, KeyError, ValueError) as exc:
-        print(f"gatehouse-issuer: {exc}", file=sys.stderr)
-        return 1
+        return _fail(str(exc))
 
 
 if __name__ == "__main__":

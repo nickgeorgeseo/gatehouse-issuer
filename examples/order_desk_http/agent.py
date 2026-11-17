@@ -10,7 +10,6 @@ a prompt-injected "cancel 4417 too" has nothing to work with.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -20,6 +19,8 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from gatehouse_issuer.client import TokenClient
+
+from ..support import tool_result_text
 
 
 @dataclass
@@ -57,10 +58,7 @@ class SupportBot:
                 for step in steps:
                     result = await client.call_tool(step.tool, step.arguments)
                     step.error = bool(result.is_error)
-                    if result.structured_content is not None:
-                        step.text = json.dumps(result.structured_content)
-                    else:
-                        step.text = " ".join(getattr(c, "text", "") for c in result.content)
+                    step.text = tool_result_text(result)
                     self.transcript.append(step)
 
     async def handle(self, user_token: str) -> list[Step]:

@@ -4,8 +4,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { InvalidToken, Refused, RevocationList, StaticKeys, TokenValidator } from "../src/index.js";
-import { FakeClock, ISSUER, MCP, type Signer, accessToken, body, sign, signer } from "./support.js";
+import { InvalidToken, Refused, RevocationList, TokenValidator } from "../src/index.js";
+import { FakeClock, ISSUER, MCP, type Signer, accessToken, body, keysFor, sign, signer } from "./support.js";
 
 class Issuer {
   calls = 0;
@@ -27,7 +27,7 @@ async function setup(options: { maxStale?: number } = {}) {
   const key = await signer();
   const clock = new FakeClock();
   const issuer = new Issuer(key, clock);
-  const list = new RevocationList(ISSUER, { keys: new StaticKeys({ keys: [key.jwk] }), fetch: issuer.fetch, clock: clock.read, ...options });
+  const list = new RevocationList(ISSUER, { keys: keysFor(key), fetch: issuer.fetch, clock: clock.read, ...options });
   return { key, clock, issuer, list };
 }
 
@@ -84,11 +84,33 @@ test("limits on max_stale and the poll interval", async () => {
 
 test("a validator in strict mode refuses a revoked session, and checks the list's issuer", async () => {
   const { key, issuer, list, clock } = await setup();
-  const validator = new TokenValidator({ issuer: ISSUER, audience: MCP, keys: new StaticKeys({ keys: [key.jwk] }), clock: clock.read, revocations: list });
+  const validator = new TokenValidator({ issuer: ISSUER, audience: MCP, keys: keysFor(key), clock: clock.read, revocations: list });
   const token = await accessToken(key, clock.now);
   await validator.verify(token);
   issuer.sids = ["s-1"];
   clock.now += 5;
   await assert.rejects(validator.verify(token), (e: unknown) => e instanceof InvalidToken && e.reason === "session revoked");
   assert.throws(() => new TokenValidator({ issuer: ISSUER, audience: MCP, revocations: new RevocationList("https://other.example.com") }));
+});
+
+test("a revocation list that starts with a byte-order mark is refused", async () => {
+  const key = await signer();
+  const clock = new FakeClock();
+  const list = await sign(key, { typ: "revocations+jwt" }, { iss: ISSUER, iat: clock.now, since: clock.now - 330, sids: [], clients: {} });
+  const rl = new RevocationList(ISSUER, {
+    keys: keysFor(key), clock: clock.read,
+    fetch: async () => new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(list)]),
+  });
+  await assert.rejects(rl.current(), (e: unknown) => (e as { reason?: string }).reason === "revocation list unavailable");
+});
+
+test("a list with no keys of its own checks its signature with the validator's", async () => {
+  const keys = keysFor(await signer());
+  const list = new RevocationList(ISSUER);
+  const validator = new TokenValidator({ issuer: ISSUER, audience: MCP, keys, revocations: list });
+  assert.equal(list.keys, validator.keys, "one key source, so one JWKS cache");
+  const own = keysFor(await signer());
+  const separate = new RevocationList(ISSUER, { keys: own });
+  new TokenValidator({ issuer: ISSUER, audience: MCP, keys, revocations: separate });
+  assert.equal(separate.keys, own, "keys given to the list are kept");
 });

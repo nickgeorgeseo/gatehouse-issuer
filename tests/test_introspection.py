@@ -1,5 +1,4 @@
-"""Phase 2: RFC 7662 introspection and strict-mode validators (B22), and
-check-resource (B21)."""
+"""RFC 7662 introspection and strict-mode validators (B22)."""
 
 from __future__ import annotations
 
@@ -11,23 +10,14 @@ import pytest
 
 from gatehouse_issuer import Introspector, InvalidToken, TokenValidator
 from gatehouse_issuer.client import make_client_assertion
-from gatehouse_issuer.jwks import StaticKeys
 from gatehouse_issuer.keys import generate_es256
 from gatehouse_issuer.server import ConfigError, parse_config
-from gatehouse_issuer.server.resource_check import check_resource, metadata_url
 
 from .authorize_support import authorize_overrides
 from .server_support import AGENT_AUD, API, ASSERTION, ISSUER, MCP, TOKEN, Harness, base_config, jwk_for
+from .support import Clock
 
 RS = "orders-rs"
-
-
-class Clock:
-    def __init__(self):
-        self.now = time.time()
-
-    def __call__(self):
-        return self.now
 
 
 def with_resource_server(h: Harness, introspects=(API, MCP)):
@@ -190,8 +180,7 @@ def strict_validator(h, key, **kwargs):
     through = Through(h)
     clock = kwargs.pop("clock", time.time)
     introspector = Introspector(ISSUER, client_id=RS, private_key=key, post=through, clock=clock, **kwargs)
-    keys = StaticKeys(h.http.get("/.well-known/jwks.json").json())
-    return TokenValidator(ISSUER, API, keys=keys, introspect=introspector), through
+    return TokenValidator(ISSUER, API, keys=h.published_keys(), introspect=introspector), through
 
 
 def test_a_strict_validator_sees_a_revocation_at_once(h, rs_key):
@@ -226,7 +215,7 @@ def test_a_strict_validator_fails_closed(h, rs_key):
 
 
 def test_a_wrong_or_garbled_answer_is_refused(h, rs_key):
-    keys = StaticKeys(h.http.get("/.well-known/jwks.json").json())
+    keys = h.published_keys()
     token = h.sign_in(resource=API).json()["access_token"]
     for status, body, why in [(200, b'{"active": true, "jti": "other"}', "no longer active"),
                               (500, b"{}", "HTTP 500"), (200, b"not json", "didn't confirm"),
@@ -247,7 +236,7 @@ def test_the_mcp_verifier_in_strict_mode(h, rs_key):
 
     through = Through(h)
     verifier = IssuerTokenVerifier(
-        ISSUER, API, keys=StaticKeys(h.http.get("/.well-known/jwks.json").json()),
+        ISSUER, API, keys=h.published_keys(),
         introspect=Introspector(ISSUER, client_id=RS, private_key=rs_key, post=through, cache_seconds=0),
     )
     body = h.sign_in(resource=API).json()
@@ -256,105 +245,7 @@ def test_the_mcp_verifier_in_strict_mode(h, rs_key):
     assert anyio.run(verifier.verify_token, body["access_token"]) is None
 
 
-# --- check-resource ---------------------------------------------------------------------------
-
-
-def desk_app(issuer=ISSUER, resource=MCP + "/mcp", scopes=("orders:read",)):
-    from mcp.server.mcpserver import MCPServer
-    from starlette.testclient import TestClient
-
-    from gatehouse_issuer.gatehouse import IssuerTokenVerifier
-
-    verifier = IssuerTokenVerifier(issuer, resource, keys=StaticKeys({"keys": []}))
-    mcp = MCPServer("t", token_verifier=verifier, auth=verifier.auth_settings(scopes=list(scopes)))
-    return TestClient(mcp.streamable_http_app(), base_url=MCP)
-
-
-def router(h, desk):
-    def fetch(url):
-        for base, client in ((ISSUER, h.http), (MCP, desk)):
-            if url.startswith(base):
-                r = client.get(url[len(base):])
-                return r.status_code, r.content
-        raise OSError("no route")
-    return fetch
-
-
-def checked(tmp_path, *, desk=None, **overrides):
-    raw = authorize_overrides(**overrides)
-    raw["audiences"] = [AGENT_AUD, MCP + "/mcp", API, MCP]
-    raw["clients"]["partner"]["audiences"] = [MCP + "/mcp"]
-    raw["client_metadata"] = {"audiences": [MCP + "/mcp"]}
-    h = Harness(tmp_path, overrides=raw)
-    findings = check_resource(MCP + "/mcp", h.config, fetch=router(h, desk or desk_app()))
-    return {(f.level, f.message) for f in findings}, h
-
-
-def levels(findings, level):
-    return [m for lv, m in findings if lv == level]
-
-
-def test_metadata_url_follows_rfc_9728():
-    assert metadata_url("https://mcp.example.com/mcp") == "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
-    assert metadata_url("https://mcp.example.com") == "https://mcp.example.com/.well-known/oauth-protected-resource"
-
-
-def test_a_server_and_issuer_that_agree(tmp_path):
-    findings, _ = checked(tmp_path)
-    assert levels(findings, "problem") == [] and levels(findings, "warning") == []
-    assert any("names this issuer" in m for m in levels(findings, "ok"))
-    assert any("PKCE (S256)" in m for m in levels(findings, "ok"))
-
-
-def test_a_server_pointing_at_another_issuer(tmp_path):
-    findings, _ = checked(tmp_path, desk=desk_app(issuer="https://other-issuer.example.com"))
-    assert any("not this issuer" in m for m in levels(findings, "problem"))
-
-
-def test_a_resource_the_issuer_doesnt_mint_for(tmp_path):
-    raw = authorize_overrides()
-    h = Harness(tmp_path, overrides=raw)
-    findings = check_resource(MCP + "/mcp", h.config, fetch=router(h, desk_app()))
-    problems = [f.message for f in findings if f.level == "problem"]
-    assert any("isn't in the issuer's audiences" in m for m in problems)
-
-
-def test_a_scope_with_no_ceiling_is_a_warning(tmp_path):
-    findings, _ = checked(tmp_path, desk=desk_app(scopes=("orders:admin",)))
-    assert any("'orders:admin' has no ceiling" in m for m in levels(findings, "warning"))
-
-
-def test_no_metadata_is_a_problem(tmp_path):
-    from starlette.applications import Starlette
-    from starlette.testclient import TestClient
-
-    findings, _ = checked(tmp_path, desk=TestClient(Starlette(), base_url=MCP))
-    assert any("no protected resource metadata" in m and "auth_settings()" in m for m in levels(findings, "problem"))
-
-
-def test_without_authorize_it_warns(tmp_path):
-    raw = base_config(generate_es256(), generate_es256())
-    raw["audiences"].append(MCP + "/mcp")
-    h = Harness(tmp_path, overrides={"audiences": raw["audiences"]})
-    findings = {(f.level, f.message) for f in check_resource(MCP + "/mcp", h.config, fetch=router(h, desk_app()))}
-    assert any("/authorize is off" in m for m in levels(findings, "warning"))
-
-
-def test_the_cli_command(tmp_path, capsys, monkeypatch):
-    from gatehouse_issuer.server import resource_check
-    from gatehouse_issuer.server.cli import main
-
-    raw = authorize_overrides()
-    raw["audiences"] = [AGENT_AUD, MCP + "/mcp", API, MCP]
-    h = Harness(tmp_path, overrides=raw)
-    monkeypatch.setattr(resource_check, "_fetch", router(h, desk_app(issuer="https://other.example.com")))
-    monkeypatch.setattr(resource_check.check_resource, "__kwdefaults__", {"fetch": resource_check._fetch})
-    code = main(["check-resource", MCP + "/mcp", "--config", str(h.config_path)])
-    out = capsys.readouterr().out
-    assert code == 1 and "PROBLEM" in out and "not this issuer" in out
-
-
-# --- found in review: a metadata-document client must still be accepted -------------------------
+# --- a metadata-document client's token lives while the policy accepts the client ---------------
 
 
 def test_a_metadata_clients_token_goes_inactive_when_the_policy_drops_it(tmp_path):

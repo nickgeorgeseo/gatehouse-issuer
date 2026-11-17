@@ -1,48 +1,50 @@
 """The issuer: one instance per deployment, holding its config, keys,
 stores and sinks. Nothing here is a module-level singleton, so one process
 can run several issuers side by side (design goal 7).
+
+The grants (:mod:`.grants`) and endpoints (:mod:`.app`) do the work; this
+class holds what they share: the directory, minting and signing, client
+authentication, and the token, revocation and introspection endpoints.
 """
 
 from __future__ import annotations
 
-import dataclasses
 import secrets
-import sys
-import threading
 import time
-import urllib.parse
-from typing import Any, Callable, Iterable, Mapping, Sequence, Union
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, Union
 
 import anyio
 import jwt
+from jwt import PyJWK
 from jwt import exceptions as jwt_errors
 
 from ..claims import ACCESS_TOKEN_TYP, AccessTokenClaims, AuthorizationDetail, client_subject
 from ..jwks import KeySource, UnknownKey
 from ..keys import KeyRing, NoSigningKey, sign_jwt
 from ..permissions import PermissionSet
+from ..permsets import SetsUnavailable, parse_perms_ref
+from ..permsets import resolve as resolve_perms
 from ..validator import TokenValidator
 from .admission import Hook
 from .audit import AuditSink, event
+from .authorize import login_for
+from .authorize.login import LoginDelegate
 from .client_auth import ASSERTION_TYPE, AssertionRejected, ClientAuthenticator, PrivateKeyJwtAuthenticator
+from .clients.cimd import DocumentRejected, MetadataClient, MetadataDocuments, is_client_id_url
 from .config import ConfigSource, IssuerConfig
 from .errors import OAuthError, invalid_client, invalid_request, invalid_scope, invalid_target, unauthorized_client
 from .grants import ACCESS_TOKEN_TYPE, GrantHandler, TokenRequest, default_grants
-from .clients.cimd import DocumentRejected, MetadataClient, MetadataDocuments, is_client_id_url
-from .membership import ClientTokens, Directory, Member, PublicClient, ServiceClient
-from ..permsets import SetsUnavailable, parse_perms_ref
-from ..permsets import resolve as resolve_perms
-from .permsets import TOUCH_SECONDS, OwnPermissionSets, PermsBasis, retention_seconds
-from .sessions import AuthorizationStore, SessionStore
+from .grants.authorization_code import AuthorizationCodeGrant
+from .membership import ClientTokens, Directory, Member, PublicClient, ServiceClient, StoreDirectory, WritableMembershipStore
+from .permsets import OwnPermissionSets, PermsBasis
+from .revocations import Reconciler
+from .store import AuthorizationStore, RevocationStore, SessionStore
 from .upstream import Upstream
 
 #: A client that may sign users in: from the YAML, or from its metadata document.
 UserClient = Union[PublicClient, MetadataClient]
 
 __all__ = ["Issuer"]
-
-#: How ``["*"]`` comes out of ``PermissionSet.to_claim()``.
-_EVERYTHING = PermissionSet.parse(["*"]).to_claim()
 
 
 class _RingKeys:
@@ -52,19 +54,36 @@ class _RingKeys:
         self._ring = ring
         self._clock = clock
 
-    def get(self, kid: str | None) -> Any:
-        from jwt import PyJWK
-
+    def get(self, kid: str | None) -> PyJWK:
         for record in self._ring.published(int(self._clock())):
             if record.kid == kid:
                 return PyJWK(record.jwks_entry(), algorithm=record.alg)
         raise UnknownKey("no published key has that kid")
 
-    async def aget(self, kid: str | None) -> Any:
+    async def aget(self, kid: str | None) -> PyJWK:
         return self.get(kid)
 
 
 class Issuer:
+    """One issuer. :func:`~gatehouse_issuer.server.build_issuer` wires one
+    from its config; build it yourself to swap any piece:
+
+    - ``keys``: the signing :class:`~gatehouse_issuer.keys.KeyRing`;
+    - ``sessions``: the store, a :class:`~.store.SessionStore` and (unless
+      ``authorizations`` is given) an :class:`~.store.AuthorizationStore`;
+    - ``upstream``: the identity provider, an :class:`~.upstream.Upstream`;
+    - ``audit``: where audit events go, an :class:`~.audit.AuditSink`;
+    - ``hooks``: admission hooks (default: the config's);
+    - ``source``: the live config, a :class:`~.config.ConfigSource`;
+    - ``authenticator``: how clients prove who they are (``private_key_jwt``);
+    - ``grants``: the grant handlers ``/token`` serves (:mod:`.grants`);
+    - ``documents``: the Client ID Metadata Document fetcher;
+    - ``login``: how ``/authorize`` signs users in, from the config by
+      default, or ``None`` to turn it off;
+    - ``members``: where members live with ``membership: store`` (default:
+      the store's ``member_store``).
+    """
+
     def __init__(
         self,
         config: IssuerConfig,
@@ -74,14 +93,14 @@ class Issuer:
         upstream: Upstream,
         audit: AuditSink,
         hooks: Sequence[Hook] | None = None,
-        directory: ConfigSource | None = None,
+        source: ConfigSource | None = None,
         authenticator: ClientAuthenticator | None = None,
         grants: Iterable[GrantHandler] | None = None,
         clock: Callable[[], float] = time.time,
         authorizations: AuthorizationStore | None = None,
         documents: MetadataDocuments | None = None,
-        login: Any = "auto",
-        members: Any = None,
+        login: LoginDelegate | Literal["auto"] | None = "auto",
+        members: WritableMembershipStore | None = None,
     ) -> None:
         self.config = config
         self.keys = keys
@@ -91,7 +110,7 @@ class Issuer:
         self.hooks = list(config.admission if hooks is None else hooks)
         self.dev = config.dev
         self._clock = clock
-        self._directory = directory or ConfigSource(
+        self._source = source or ConfigSource(
             config, on_error=lambda reason: self.record("config_reload_failed", outcome="refused", reason=reason)
         )
         self.authenticator = authenticator or PrivateKeyJwtAuthenticator(
@@ -106,25 +125,17 @@ class Issuer:
                 raise ValueError("membership: store needs a member store for this session store; pass members=")
         self.members = members
         """Where members live with ``membership: store`` (B19); else ``None``."""
+        if config.revocations.enabled and not isinstance(sessions, RevocationStore):
+            raise ValueError("revocations: enabled needs a store that keeps them (a RevocationStore)")
         self.documents = documents or MetadataDocuments(clock=clock)
-        self._touched: dict[str, int] = {}
-        """Permission-set versions this process wrote to the store, and when (B37)."""
-        self._reconciled: Any = None
-        """The directory snapshot the store was last reconciled with (B34)."""
-        self._reconcile_lock = threading.Lock()
-        self._revocation_list: tuple[int, str] | None = None
+        self.permission_sets = OwnPermissionSets(self)
+        self.reconciler = Reconciler(self)
         self.grants: dict[str, GrantHandler] = {}
         for grant in default_grants() if grants is None else grants:
             self.register_grant(grant)
-        if login == "auto":
-            from .authorize import login_for
-
-            login = login_for(self)
-        self.login = login
+        self.login: LoginDelegate | None = login_for(self) if login == "auto" else login
         """How ``/authorize`` signs users in; ``None`` when it's off."""
         if self.login is not None and grants is None:
-            from .grants.authorization_code import AuthorizationCodeGrant
-
             self.register_grant(AuthorizationCodeGrant())
 
     # --- plumbing used by the grants ----------------------------------------------------------
@@ -133,11 +144,16 @@ class Issuer:
         self.grants[grant.grant_type] = grant
 
     @property
-    def directory(self) -> Directory:
-        directory = self._directory.directory()
-        if self.members is not None:
-            from .membership import StoreDirectory
+    def base_directory(self) -> Directory:
+        """The config's directory as last loaded: the same object until the file changes."""
+        return self._source.directory()
 
+    @property
+    def directory(self) -> Directory:
+        """Who may do what, with members from the store under ``membership:
+        store``. Each read may pick up a reload of the config."""
+        directory = self.base_directory
+        if self.members is not None:
             return StoreDirectory(directory, self.members)  # type: ignore[return-value]
         return directory
 
@@ -154,35 +170,11 @@ class Issuer:
         self.audit.write(event(name, **fields))
 
     def own_validator(self, audience: str) -> TokenValidator:
+        """A validator for tokens this issuer minted for ``audience``."""
         return TokenValidator(
             self.config.issuer, audience, keys=self._own_keys, leeway=self.config.tokens.leeway_seconds,
-            dev=self.dev, clock=self._clock, permission_sets=OwnPermissionSets(self),
+            dev=self.dev, clock=self._clock, permission_sets=self.permission_sets,
         )
-
-    def permission_set_body(self, version: str) -> bytes | None:
-        """The permission-set document for ``version``: the directory's
-        current one, or one a replica recorded in the store (B37)."""
-        current, body = self.directory.permission_set_document
-        if version == current:
-            return body
-        lookup = getattr(self.sessions, "permission_sets", None)
-        return None if lookup is None else lookup(version)
-
-    async def _touch_version(self, version: str, body: bytes) -> None:
-        """Record that a token names ``version``, at most once a minute, so
-        every replica can serve it until no token naming it can be valid."""
-        now = self.now()
-        last = self._touched.get(version)
-        if last is not None and now - last < TOUCH_SECONDS:
-            return
-        put = getattr(self.sessions, "put_permission_sets", None)
-        if put is None:
-            raise OAuthError("server_error", "this store can't keep permission sets by reference", status=500)
-        await self.db(put, version, body, now=now, prune_before=now - retention_seconds(self))
-        self._touched[version] = now
-        for old in [v for v, at in self._touched.items() if now - at >= TOUCH_SECONDS]:
-            if old != version:
-                del self._touched[old]
 
     def target(
         self, request: TokenRequest, allowed: Iterable[str], audit: Mapping[str, Any], *, default: str | None = None
@@ -220,7 +212,25 @@ class Issuer:
                 raise invalid_scope(f"scope not allowed for this client: {unknown[0][:64]}").with_audit(**audit)
         return " ".join(sorted(dict.fromkeys(s for s in asked if s in allowed_set)))
 
-    # --- clients that sign users in (phase 2) ------------------------------------------------
+    # --- client authentication ---------------------------------------------------------------
+
+    def claimed_client(self, assertion: str, audit: Mapping[str, Any]) -> str:
+        """Who a ``private_key_jwt`` assertion says it's from, before it's
+        verified; ``invalid_client`` if it can't be read."""
+        try:
+            return self.authenticator.claimed_client(assertion)
+        except AssertionRejected as exc:
+            raise invalid_client(exc.reason).with_audit(**audit) from None
+
+    async def verify_assertion(self, assertion: str, *, client_id: str, keys: KeySource,
+                               audit: Mapping[str, Any]) -> None:
+        """Check a ``private_key_jwt`` assertion against the client's keys; ``invalid_client`` if it fails."""
+        try:
+            await self.authenticator.verify(assertion, client_id=client_id, keys=keys)
+        except AssertionRejected as exc:
+            raise invalid_client(exc.reason).with_audit(**audit) from None
+
+    # --- clients that sign users in (/authorize and the user grants) -----------------------------
 
     async def resolve_client(self, client_id: str) -> UserClient | None:
         """A public client from the YAML, or one known by its metadata
@@ -244,20 +254,14 @@ class Issuer:
         if assertion is not None:
             if request.get("client_assertion_type") != ASSERTION_TYPE:
                 raise invalid_client(f"client_assertion_type must be {ASSERTION_TYPE}").with_audit(**audit)
-            try:
-                claimed = self.authenticator.claimed_client(assertion)
-            except AssertionRejected as exc:
-                raise invalid_client(exc.reason).with_audit(**audit) from None
+            claimed = self.claimed_client(assertion, audit)
             if client_id is not None and client_id != claimed:
                 raise invalid_client("client_id and the client assertion disagree").with_audit(**audit)
             audit["client_id"] = claimed
             client = await self.resolve_client(claimed)
             if not isinstance(client, MetadataClient) or client.auth_method != "private_key_jwt" or client.keys is None:
                 raise invalid_client("this client doesn't authenticate with private_key_jwt").with_audit(**audit)
-            try:
-                await self.authenticator.verify(assertion, client_id=claimed, keys=client.keys)
-            except AssertionRejected as exc:
-                raise invalid_client(exc.reason).with_audit(**audit) from None
+            await self.verify_assertion(assertion, client_id=claimed, keys=client.keys, audit=audit)
             return client
         if client_id is None:
             raise invalid_request("client_id is required").with_audit(**audit)
@@ -283,7 +287,7 @@ class Issuer:
 
     def authorization_scope(self, client: UserClient, requested: str | None) -> str:
         """The scope a code will carry. A first-party client gets what the
-        phase 1 sign-in gives (B23): what it asked for, which may be nothing.
+        sign-in exchange gives (B23): what it asked for, which may be nothing.
         Any other client must end up with at least one scope, since its
         permissions come only from scope ceilings (B15); with none asked
         for, ``authorize.default_scopes`` apply, else ``invalid_scope``
@@ -303,26 +307,23 @@ class Issuer:
         First-party: the member's permissions, no ``act`` (B23). Anyone
         else: the member's permissions ∩ the granted scopes' ceilings ∩ the
         client's own ceiling, and ``act`` naming the client (B15)."""
-        directory = self.directory
-        perms = directory.permissions_for(member.groups)
+        perms = self.directory.permissions_for(member.groups)
         if client.first_party:
             return perms, None
-        perms = perms.intersect(directory.scope_ceiling(scope.split()))
-        if client.ceiling is not None:
-            perms = perms.intersect(client.ceiling)
-        return perms, {"sub": client_subject(client.id)}
+        return perms.intersect(self._authorization_ceiling(client, scope)), {"sub": client_subject(client.id)}
 
     def authorization_basis(self, client: UserClient, member: Member, scope: str) -> PermsBasis:
         """How :meth:`authorization_grant`'s permissions are made, for a
         token that names its sets by reference (B36)."""
-        directory = self.directory
-        sets = directory.set_names_for(member.groups)
+        sets = self.directory.set_names_for(member.groups)
         if client.first_party:
             return PermsBasis(sets)
-        ceiling = directory.scope_ceiling(scope.split())
-        if client.ceiling is not None:
-            ceiling = ceiling.intersect(client.ceiling)
-        return PermsBasis(sets, ceiling)
+        return PermsBasis(sets, self._authorization_ceiling(client, scope))
+
+    def _authorization_ceiling(self, client: UserClient, scope: str) -> PermissionSet:
+        """The granted scopes' ceilings ∩ the client's own ceiling."""
+        ceiling = self.directory.scope_ceiling(scope.split())
+        return ceiling if client.ceiling is None else ceiling.intersect(client.ceiling)
 
     async def mint(
         self,
@@ -356,18 +357,12 @@ class Issuer:
         token = self._sign(claims, now)
         by_reference = aud in self.directory.reference_audiences
         if len(token) > limit and basis is not None and by_reference:
-            if basis.version is None:
-                version, body = self.directory.permission_set_document
-            else:
-                version, body = basis.version, await self.db(self.permission_set_body, basis.version)
-            if body is not None:
-                ceiling = ["*"] if basis.ceiling is None else basis.ceiling.simplified().to_claim()
-                if ceiling == _EVERYTHING:
-                    ceiling = ["*"]  # written as B36 writes it
-                claims = dataclasses.replace(claims, perms=ceiling, perms_ref={"sets": list(basis.sets), "v": version})
+            named = await self.permission_sets.by_reference(claims, basis)
+            if named is not None:
+                claims, version, body = named
                 token = self._sign(claims, now)
                 if len(token) <= limit:
-                    await self._touch_version(version, body)
+                    await self.permission_sets.touch(version, body)
         if len(token) > limit:
             hint = "" if by_reference else f", or mark {aud} perms_by_reference in audiences"
             raise OAuthError(
@@ -410,9 +405,7 @@ class Issuer:
     # --- the endpoints ---------------------------------------------------------------------------
 
     async def token(self, request: TokenRequest) -> dict[str, Any]:
-        from .revocations import reconcile
-
-        await reconcile(self)
+        await self.reconciler.reconcile()
         grant_type = request.get("grant_type")
         try:
             if grant_type is None:
@@ -472,14 +465,11 @@ class Issuer:
             return client_id
         if request.get("client_assertion_type") != ASSERTION_TYPE:
             raise invalid_client(f"client_assertion_type must be {ASSERTION_TYPE}")
-        try:
-            client_id = self.authenticator.claimed_client(assertion)
-            known = directory.client(client_id) or directory.agent(client_id)
-            if known is None or isinstance(known, PublicClient):
-                raise AssertionRejected("unknown client")
-            await self.authenticator.verify(assertion, client_id=client_id, keys=known.keys)
-        except AssertionRejected as exc:
-            raise invalid_client(exc.reason) from None
+        client_id = self.claimed_client(assertion, {})
+        known = directory.client(client_id) or directory.agent(client_id)
+        if known is None or isinstance(known, PublicClient):
+            raise invalid_client("unknown client")
+        await self.verify_assertion(assertion, client_id=client_id, keys=known.keys, audit={})
         return client_id
 
     async def introspect(self, request: TokenRequest) -> dict[str, Any]:
@@ -519,9 +509,7 @@ class Issuer:
                 return inactive
             if is_client_id_url(client_id):
                 # No fetch here: the policy as it is now must still accept this client and audience.
-                policy = directory.client_metadata
-                host = urllib.parse.urlsplit(client_id).hostname or ""
-                if not policy.enabled or not policy.host_allowed(host) or claims.get("aud") not in policy.audiences:
+                if not directory.client_metadata.accepts(client_id, claims.get("aud")):
                     return inactive
             elif directory.client(client_id) is None and directory.agent(client_id) is None:
                 return inactive
@@ -534,7 +522,7 @@ class Issuer:
             # perms is only the ceiling here: report what the token allows (B40), or nothing.
             try:
                 ref = parse_perms_ref(claims["perms_ref"])
-                sets = await OwnPermissionSets(self).aget(ref.v)
+                sets = await self.permission_sets.aget(ref.v)
                 body["perms"] = resolve_perms(sets, ref, PermissionSet.from_claim(claims["perms"])).to_claim()
             except (ValueError, KeyError, SetsUnavailable):
                 return inactive
@@ -545,15 +533,12 @@ class Issuer:
         if request.get("client_assertion_type") != ASSERTION_TYPE or request.get("client_assertion") is None:
             raise invalid_client("introspection needs a private_key_jwt client assertion")
         assertion = request.require("client_assertion")
-        try:
-            client_id = self.authenticator.claimed_client(assertion)
-            audit["client_id"] = client_id[:128]
-            client = self.directory.client(client_id)
-            if not isinstance(client, ServiceClient):
-                raise AssertionRejected("unknown client, or not a service client")
-            await self.authenticator.verify(assertion, client_id=client_id, keys=client.keys)
-        except AssertionRejected as exc:
-            raise invalid_client(exc.reason).with_audit(**audit) from None
+        client_id = self.claimed_client(assertion, audit)
+        audit["client_id"] = client_id[:128]
+        client = self.directory.client(client_id)
+        if not isinstance(client, ServiceClient):
+            raise invalid_client("unknown client, or not a service client").with_audit(**audit)
+        await self.verify_assertion(assertion, client_id=client_id, keys=client.keys, audit=audit)
         if not client.introspects:
             raise unauthorized_client("this client may not introspect tokens (no introspects: in its config)").with_audit(
                 **audit)
@@ -648,6 +633,3 @@ def _grant_name(grant_type: str | None) -> str | None:
         return None
     return {"urn:ietf:params:oauth:grant-type:token-exchange": "token_exchange"}.get(grant_type, grant_type[:64])
 
-
-def warn(message: str) -> None:
-    sys.stderr.write(f"gatehouse-issuer: {message}\n")

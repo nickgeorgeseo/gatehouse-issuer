@@ -38,14 +38,17 @@ import dataclasses
 import functools
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, Union
+from typing import Any, Callable, Iterable, Mapping, Sequence, Union
 
-from mcp.server.auth.provider import AccessToken
-from mcp_gatehouse import Allow, AuthorizationRequest, Deny
+try:
+    from mcp.server.auth.provider import AccessToken
+    from mcp_gatehouse import Allow, AuthorizationRequest, Deny
+except ImportError as exc:  # pragma: no cover - depends on what's installed
+    raise ImportError(f"gatehouse_issuer.gatehouse needs mcp-gatehouse: pip install 'gatehouse-issuer[gatehouse]' ({exc})") from exc
 
 from .claims import AuthorizationDetail, parse_authorization_details
 from .jwks import KeySource
-from .permissions import _NAME, PERMS_VERSION, SCOPES, MalformedPermission, MalformedRequest, PermissionSet
+from .permissions import PERMS_VERSION, SCOPES, MalformedPermission, MalformedRequest, PermissionSet, Scope, is_name
 from .validator import ConfigurationError, InvalidToken, TokenValidator, VerifiedToken
 
 __all__ = [
@@ -60,7 +63,6 @@ __all__ = [
 log = logging.getLogger("gatehouse_issuer")
 
 Getter = Union[str, Callable[[Any], Any], None]
-ScopeName = Literal["own", "org", "any"]
 
 
 # --- the token verifier ------------------------------------------------------------------
@@ -162,8 +164,8 @@ def _perms(patterns: tuple[str, ...]) -> PermissionSet:
     return PermissionSet.from_claim(list(patterns))
 
 
-class _Refusal(Exception):
-    pass
+class _Refusal(PermissionError):
+    """Why a caller can't have what it asked for; a policy turns it into a ``Deny``."""
 
 
 def _token_perms(claims: Mapping[str, Any]) -> PermissionSet:
@@ -213,8 +215,8 @@ def _record_id(record: Any, id_getter: Getter) -> str | None:
     return None if value is None else str(value)
 
 
-def _request_scope(record: Any, subject: str | None, token_org: Any, owner: Getter, org: Getter) -> ScopeName:
-    """The narrowest scope the record falls into for this caller (spec 3.1)."""
+def _request_scope(record: Any, subject: str | None, token_org: Any, owner: Getter, org: Getter) -> Scope:
+    """The narrowest scope the record falls into for this caller (spec/permissions.md §3.1)."""
     if owner is not None and subject is not None and _get(owner, record, "owner") == subject:
         return "own"
     if org is not None and isinstance(token_org, str) and token_org and _get(org, record, "org") == token_org:
@@ -227,15 +229,11 @@ def _short(value: Any) -> str:
     return text if len(text) <= 64 else text[:61] + "..."
 
 
-def _subject_of(request: AuthorizationRequest) -> str | None:
-    return request.caller.subject
-
-
 def _what(resource: str, record_id: str | None) -> str:
     return f"{resource} {_short(record_id)}" if record_id is not None else f"this {resource}"
 
 
-def _whose(scope: ScopeName, has_org: bool) -> str:
+def _whose(scope: Scope, has_org: bool) -> str:
     if scope == "org":
         return "belongs to someone else in your org"
     if scope == "any":
@@ -277,7 +275,7 @@ def permits(
     ``authorize_items=permits(...)`` and :func:`visible_scope`.
     """
     for name, value in (("resource", resource), ("action", action)):
-        if not isinstance(value, str) or not _NAME.fullmatch(value):
+        if not is_name(value):
             raise ValueError(f"permits({name}={value!r}): must be [a-z0-9_]+")
 
     def policy(request: AuthorizationRequest) -> Allow | Deny:
@@ -296,7 +294,7 @@ def permits(
 
         target = _pick_record(request, record)
         token_org = claims.get("org")
-        subject = _subject_of(request)
+        subject = request.caller.subject
         field_name = field(request) if callable(field) else field
         label = f"{resource}.{{scope}}.{action}" + (f".{field_name}" if field_name else "")
 
@@ -393,8 +391,8 @@ class Visibility:
     catches whatever a coarser query let through.
     """
 
-    scope: ScopeName
-    scopes: tuple[ScopeName, ...]
+    scope: Scope
+    scopes: tuple[Scope, ...]
     subject: str | None
     owner: str | None
     org: str | None
@@ -430,11 +428,11 @@ def visible_scope(
             raise PermissionError(f"no grant for {resource}.*.{action}")
         token_org = request.claims.get("org")
         token_org = token_org if isinstance(token_org, str) and token_org else None
-        widest: ScopeName = held[-1]  # type: ignore[assignment]
-        subject = _subject_of(request)
+        widest = held[-1]
+        subject = request.caller.subject
         return Visibility(
             scope=widest,
-            scopes=held,  # type: ignore[arg-type]
+            scopes=held,
             subject=subject,
             owner=subject if widest == "own" else None,
             org=token_org if widest == "org" else None,
@@ -461,14 +459,15 @@ def _current_identity(request: AuthorizationRequest | None) -> tuple[Mapping[str
     return token.claims or {}, token.subject
 
 
-def _field_names(record: Any) -> list[str]:
+def _as_dict(record: Any) -> dict[Any, Any]:
+    """A record's fields: a mapping, a pydantic model, a dataclass, or a plain object's public attributes."""
     if isinstance(record, Mapping):
-        return [str(k) for k in record]
+        return dict(record)
     if hasattr(record, "model_dump"):
-        return list(record.model_dump().keys())
+        return record.model_dump()
     if dataclasses.is_dataclass(record) and not isinstance(record, type):
-        return [f.name for f in dataclasses.fields(record)]
-    return [k for k in vars(record) if not k.startswith("_")]
+        return dataclasses.asdict(record)
+    return {k: v for k, v in vars(record).items() if not k.startswith("_")}
 
 
 def fields_allowed(
@@ -485,13 +484,10 @@ def fields_allowed(
     defaults to the token on the current MCP request. A field whose name
     can't be a permission segment (``createdAt``) is never allowed."""
     claims, subject = _current_identity(request)
-    try:
-        perms = _token_perms(claims)
-        scope = _request_scope(record, subject, claims.get("org"), owner, org)
-    except _Refusal as refusal:
-        raise PermissionError(str(refusal)) from None
+    perms = _token_perms(claims)
+    scope = _request_scope(record, subject, claims.get("org"), owner, org)
     allowed = []
-    for name in fields if fields is not None else _field_names(record):
+    for name in fields if fields is not None else [str(k) for k in _as_dict(record)]:
         try:
             if perms.allows_field(resource, scope, action, name):
                 allowed.append(name)
@@ -511,12 +507,4 @@ def redact(
 ) -> dict[str, Any]:
     """``record`` as a dict holding only the fields the caller may see."""
     keep = set(fields_allowed(resource, action, record, request=request, owner=owner, org=org))
-    if isinstance(record, Mapping):
-        data = dict(record)
-    elif hasattr(record, "model_dump"):
-        data = record.model_dump()
-    elif dataclasses.is_dataclass(record) and not isinstance(record, type):
-        data = dataclasses.asdict(record)
-    else:
-        data = {k: v for k, v in vars(record).items() if not k.startswith("_")}
-    return {k: v for k, v in data.items() if k in keep}
+    return {k: v for k, v in _as_dict(record).items() if k in keep}

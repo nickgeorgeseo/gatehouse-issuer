@@ -1,6 +1,6 @@
-"""Phase 2, step 2: Client ID Metadata Documents (B16). The fetch is guarded
-against SSRF, the document is checked against the CIMD draft and the MCP
-spec, and the cache respects Cache-Control within 5 minutes and 24 hours."""
+"""Client ID Metadata Documents (B16). The fetch is guarded against SSRF,
+the document is checked against the CIMD draft and the MCP spec, and the
+cache respects Cache-Control within 5 minutes and 24 hours."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from gatehouse_issuer.server.clients.cimd import (
 from gatehouse_issuer.server.membership import ClientTokens, MetadataPolicy
 
 from .server_support import MCP, jwk_for
+from .support import Clock
 
 URL = "https://client.example.com/oauth/client.json"
 
@@ -176,14 +177,6 @@ def test_bad_documents(raw, why):
 # --- the cache ---------------------------------------------------------------------------------
 
 
-class Clock:
-    def __init__(self):
-        self.now = 1_000_000.0
-
-    def __call__(self):
-        return self.now
-
-
 class FakeFetch:
     def __init__(self, raw=None, cache_seconds=300):
         self.raw = raw or body()
@@ -228,7 +221,7 @@ def test_hosts_outside_the_allow_list_are_never_fetched():
 
 
 def test_documents_are_cached_for_their_max_age():
-    clock, fetch = Clock(), FakeFetch(cache_seconds=600)
+    clock, fetch = Clock(1_000_000.0), FakeFetch(cache_seconds=600)
     docs = MetadataDocuments(fetch=fetch, clock=clock)
     docs.client(URL, POLICY)
     clock.now += 599
@@ -240,7 +233,7 @@ def test_documents_are_cached_for_their_max_age():
 
 
 def test_a_refused_document_is_remembered_for_a_minute():
-    clock, fetch = Clock(), FakeFetch(raw=body(client_id="https://evil.example/c.json"))
+    clock, fetch = Clock(1_000_000.0), FakeFetch(raw=body(client_id="https://evil.example/c.json"))
     docs = MetadataDocuments(fetch=fetch, clock=clock)
     for _ in range(3):
         with pytest.raises(DocumentRejected, match="isn't its own URL"):
@@ -253,7 +246,7 @@ def test_a_refused_document_is_remembered_for_a_minute():
 
 
 def test_a_failed_refetch_keeps_a_recent_document():
-    clock, fetch = Clock(), FakeFetch(cache_seconds=300)
+    clock, fetch = Clock(1_000_000.0), FakeFetch(cache_seconds=300)
     docs = MetadataDocuments(fetch=fetch, clock=clock)
     docs.client(URL, POLICY)
     fetch.fail = "the client's site is down"
@@ -406,7 +399,7 @@ def test_loopback_is_refused_by_default(tls_server):
         fetch(base + "/c.json")
 
 
-# --- found in review: the whole fetch has one deadline ---------------------------------------
+# --- the whole fetch has one deadline ----------------------------------------------------------
 
 
 @pytest.fixture

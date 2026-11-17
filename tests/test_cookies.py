@@ -1,7 +1,7 @@
-"""Phase 2: cookie mode (B18, B25). /cookie/* set an HttpOnly __Host- access
-cookie and a path-scoped __Secure- refresh cookie, return no tokens, and
-refuse cross-site requests; CookieBearer lets a service accept the cookie
-behind the same check."""
+"""Cookie mode (B18, B25). /cookie/* set an HttpOnly __Host- access cookie
+and a path-scoped __Secure- refresh cookie, return no tokens, and refuse
+cross-site requests; CookieBearer lets a service accept the cookie behind
+the same check."""
 
 from __future__ import annotations
 
@@ -248,6 +248,14 @@ def test_a_service_refuses_a_cross_site_write_with_the_cookie(h, browser):
     assert api.post("/api/me", headers={"Origin": "https://evil.example"}).status_code == 403
     assert api.post("/api/me", headers={"Origin": APP_ORIGIN}).json()["sub"] == "alice"
     assert api.post("/api/me", headers={"Sec-Fetch-Site": "same-origin"}).json()["sub"] == "alice"
+
+
+def test_a_refusal_is_json_whatever_the_headers_hold(h, browser):
+    sign_in(h, browser)
+    api = service(h)
+    api.cookies.set(ACCESS_COOKIE, browser.cookies.get(ACCESS_COOKIE))
+    r = api.post("/api/me", headers={"Sec-Fetch-Site": 'cross-site"\\'})
+    assert r.status_code == 403 and r.json()["error"] == "invalid_request"
 
 
 def test_an_authorization_header_wins_over_the_cookie(h, browser):

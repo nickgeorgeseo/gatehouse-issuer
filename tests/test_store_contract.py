@@ -1,11 +1,14 @@
-"""Phase 2: what the store must do, on SQLite and on Postgres (B20). The
-Postgres half runs when GATEHOUSE_ISSUER_TEST_POSTGRES names a database
-(password in PGPASSWORD); CI's postgres job sets it, and then the whole
-server suite runs on Postgres as well (tests/server_support.py)."""
+"""What the store must do, on SQLite and on Postgres (B20), and how an older
+store moves to the current schema. The Postgres half runs when
+GATEHOUSE_ISSUER_TEST_POSTGRES names a database (password in PGPASSWORD);
+CI's postgres job sets it, and then the whole server suite runs on Postgres
+as well (tests/server_support.py)."""
 
 from __future__ import annotations
 
+import json
 import secrets
+import sqlite3
 import threading
 import time
 
@@ -13,7 +16,7 @@ import pytest
 
 from gatehouse_issuer.server import ConfigError, parse_config
 from gatehouse_issuer.server.membership import Member
-from gatehouse_issuer.server.sessions import SqliteSessionStore
+from gatehouse_issuer.server.store import _SCHEMA, SqliteStore
 
 from .server_support import POSTGRES, base_config
 
@@ -31,7 +34,7 @@ def store(request, tmp_path):
             pytest.skip("set GATEHOUSE_ISSUER_TEST_POSTGRES to run the Postgres store")
         s = make_postgres()
     else:
-        s = SqliteSessionStore(tmp_path / "s.db")
+        s = SqliteStore(tmp_path / "s.db")
     yield s
     s.close()
 
@@ -42,6 +45,12 @@ NOW = int(time.time())
 def session(store, member="alice", client="web"):
     return store.create_session(member_id=member, client_id=client, audience="https://api.example.com", scope="",
                                 upstream_claims={"iss": "x", "sub": "y"}, now=NOW, expires_at=NOW + 3600)
+
+
+def rows(store, table):
+    """Every row of a table, on either store."""
+    with store._read() as db:
+        return [dict(r) for r in db.execute(f"SELECT * FROM {table}").fetchall()]
 
 
 def test_refresh_rotation_and_reuse(store):
@@ -89,15 +98,31 @@ def test_pending_requests_codes_and_consents(store):
     assert store.attach_identity(handle, {"upstream": {"sub": "s"}}, now=NOW)
     assert not store.attach_identity(handle, {"upstream": {"sub": "other"}}, now=NOW)
     assert store.finish_pending(handle, now=NOW) and not store.finish_pending(handle, now=NOW)
+
     code = store.issue_code({"client_id": "c"}, now=NOW, expires_at=NOW + 60)
-    assert store.redeem_code(code, now=NOW).grant == {"client_id": "c"}
+    redeemed = store.redeem_code(code, now=NOW)
+    assert redeemed.status == "ok" and redeemed.grant == {"client_id": "c"}
     assert store.redeem_code(code, now=NOW).status == "reused"
-    assert store.bind_code_session(code, "s_1") is False
+    assert store.bind_code_session(code, "s_1") is False, "a reuse meanwhile is reported"
+    assert store.redeem_code("gic_unknown", now=NOW).status == "unknown"
+    assert store.redeem_code("not-a-code", now=NOW).status == "unknown"
+    late = store.issue_code({}, now=NOW, expires_at=NOW + 60)
+    assert store.redeem_code(late, now=NOW + 61).status == "expired"
+    (row,) = [r for r in rows(store, "authorization_codes") if json.loads(r["grant_data"]) == {"client_id": "c"}]
+    assert code not in json.dumps(row), "only the hash is stored"
+
     store.remember_consent(member_id="m", client_id="c", resource="r", scope="b a", now=NOW, expires_at=NOW + 60)
+    assert [c.scope for c in store.consents(member_id="m", now=NOW)] == ["a b"]
     store.remember_consent(member_id="m", client_id="c", resource="r", scope="a b", now=NOW, expires_at=NOW + 90)
     assert store.consented(member_id="m", client_id="c", resource="r", scope="a", now=NOW)
+    assert store.consented(member_id="m", client_id="c", resource="r", scope="a b", now=NOW)
+    assert not store.consented(member_id="m", client_id="c", resource="r", scope="a b c", now=NOW)
+    assert not store.consented(member_id="m", client_id="c", resource="other", scope="a", now=NOW)
+    assert not store.consented(member_id="m", client_id="c", resource="r", scope="a", now=NOW + 90)
     assert [c.expires_at for c in store.consents(member_id="m", now=NOW)] == [NOW + 90]
+    store.remember_consent(member_id="m", client_id="d", resource="r", scope="a", now=NOW, expires_at=NOW + 60)
     assert store.revoke_consents("m", "c") == 1
+    assert store.revoke_consents("m") == 1 and store.consents(now=NOW) == []
 
 
 def test_members(store):
@@ -107,7 +132,7 @@ def test_members(store):
     with pytest.raises(ValueError, match="another member"):
         members.put_member(Member("bob", "fb-alice", (), None), now=NOW)
     assert members.member_by_upstream("fb-alice").groups == ("buyers", "x")
-    assert [m.id for m in members.members(org="acme")] == ["alice"] and members.count() == 1
+    assert [m.id for m in members.members(org="acme")] == ["alice"] and len(members.members()) == 1
     assert members.delete_member("alice") and members.member("alice") is None
 
 
@@ -121,7 +146,7 @@ def test_key_records(store):
 
 
 def test_permission_set_documents(store):
-    """Phase 3 (B37): kept by version, marked used, dropped once unused."""
+    """Kept by version, marked used, dropped once unused (B37)."""
     store.put_permission_sets("v1", b'{"a":1}', now=NOW - 1000, prune_before=0)
     store.put_permission_sets("v2", b'{"b":2}', now=NOW, prune_before=NOW - 500)
     assert store.permission_sets("v1") is None
@@ -132,7 +157,7 @@ def test_permission_set_documents(store):
 
 
 def test_revoked_sessions_since(store):
-    """Phase 3 (B32): what the revocation list is built from."""
+    """What the revocation list is built from (B32)."""
     a, b = session(store), session(store)
     store.revoke_session(a.sid, "test", now=NOW - 100)
     store.revoke_session(b.sid, "test", now=NOW)
@@ -141,7 +166,7 @@ def test_revoked_sessions_since(store):
 
 
 def test_removed_clients_and_agents(store):
-    """Phase 3 (B34): removed, put back, removed again, and dropped."""
+    """Removed, put back, removed again, and dropped (B34)."""
     store.reconcile_principals({"web": "client", "bot": "agent"}, now=NOW, prune_before=0)
     assert store.removed_principals(0) == {}
     store.reconcile_principals({"web": "client"}, now=NOW + 10, prune_before=0)
@@ -214,6 +239,52 @@ def test_replicas_starting_together_share_one_schema():
     assert b.session(s.sid).member_id == "alice"
     for x in stores:
         x.close()
+
+
+# --- schema migrations -----------------------------------------------------------------------
+
+
+def test_a_schema_1_store_moves_to_the_current_schema(tmp_path):
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.executescript(_SCHEMA)
+    db.execute("INSERT INTO meta (key, value) VALUES ('schema', '1')")
+    now = int(time.time())
+    db.execute("INSERT INTO sessions (sid, member_id, client_id, audience, scope, upstream_claims, created_at, expires_at)"
+               " VALUES ('s_old', 'alice', 'web', 'https://api.example.com', '', '{}', ?, ?)", (now, now + 3600))
+    db.commit()
+    db.close()
+    store = SqliteStore(path)
+    assert store.session("s_old").origin == "id_token"
+    assert store._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()["value"] == "3"
+    store.create_pending(binding="b", request={}, upstream={}, state=None, now=now, expires_at=now + 60)
+    store.close()
+    assert SqliteStore(path).session("s_old") is not None, "and opens again"
+
+
+def test_a_write_that_cant_begin_leaves_the_store_usable(tmp_path):
+    path = tmp_path / "busy.db"
+    store = SqliteStore(path)
+    store._db.execute("PRAGMA busy_timeout = 50")
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")  # another process holds the write lock
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        store.revoke_session("s_x", "test", now=int(time.time()))
+    other.execute("ROLLBACK")
+    other.close()
+    assert store.revoke_session("s_x", "test", now=int(time.time())) is False, "the lock was released"
+    store.close()
+
+
+def test_a_store_from_a_newer_version_is_refused(tmp_path):
+    path = tmp_path / "new.db"
+    SqliteStore(path).close()
+    db = sqlite3.connect(path)
+    db.execute("UPDATE meta SET value = '4' WHERE key = 'schema'")
+    db.commit()
+    db.close()
+    with pytest.raises(RuntimeError, match="schema 4"):
+        SqliteStore(path)
 
 
 def test_a_schema_2_postgres_store_moves_to_schema_3():

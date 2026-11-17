@@ -1,7 +1,7 @@
 """How ``/authorize`` signs the user in at the upstream (decision B14).
 
-Every way ends the same: an upstream ID token, checked as the phase 1
-sign-in checks it, then the member mapping and the ``login`` hooks
+Every way ends the same: an upstream ID token, checked by the same
+``Upstream.verify`` the ID-token exchange uses, then the member mapping and the ``login`` hooks
 (``AuthorizeEndpoint.signed_in``).
 
 - :class:`DevLogin`: a form, with ``--dev`` only. It mints through the fake
@@ -32,9 +32,7 @@ import json
 import secrets
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, runtime_checkable
 
@@ -43,8 +41,10 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from ...jwks import _fetch, check_fetch_url
-from ..sessions import PendingAuthorization, hash_secret
+from ..._http import Fetch, check_fetch_url, post_form
+from ..._jose import b64url_encode
+from ..._http import fetch as fetch_url
+from ..store import PendingAuthorization, hash_secret
 from ..upstream import UpstreamRejected
 from ..upstream.oidc import OidcUpstream
 from . import pages
@@ -65,13 +65,12 @@ class LoginFailed(Exception):
 
 
 def pkce_challenge(verifier: str) -> str:
-    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    """The S256 code challenge for a PKCE verifier (RFC 7636 §4.2)."""
+    return b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
 
 
 @runtime_checkable
 class LoginDelegate(Protocol):
-    kind: str
-
     def prepare(self) -> tuple[dict[str, Any], str | None]:
         """What to keep with the pending request, and the upstream ``state``
         to look it up by (or ``None``)."""
@@ -88,7 +87,6 @@ class LoginDelegate(Protocol):
 
 
 class DevLogin:
-    kind = "dev"
 
     def __init__(self, upstream: Any) -> None:
         self.upstream = upstream  # a DevUpstream: it can mint
@@ -128,22 +126,10 @@ Post = Callable[[str, Mapping[str, str], Mapping[str, str]], tuple[int, bytes]]
 
 
 def _post(url: str, form: Mapping[str, str], headers: Mapping[str, str]) -> tuple[int, bytes]:
-    data = urllib.parse.urlencode(form).encode("ascii")
-    req = urllib.request.Request(url, data=data, method="POST", headers={
-        "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
-        "User-Agent": "gatehouse-issuer", **headers,
-    })
-    from ...jwks import _OPENER
-
-    try:
-        with _OPENER.open(req, timeout=10) as response:
-            return response.status, response.read(64 * 1024 + 1)
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read(64 * 1024 + 1)
+    return post_form(url, form, timeout=10, headers=headers)
 
 
 class OidcLogin:
-    kind = "oidc"
 
     def __init__(
         self,
@@ -155,7 +141,7 @@ class OidcLogin:
         verifier: OidcUpstream,
         private_key_file: Path | None = None,
         client_secret_file: Path | None = None,
-        fetch: Callable[[str, float, int], bytes] = _fetch,
+        fetch: Fetch = fetch_url,
         post: Post = _post,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -281,7 +267,7 @@ class OidcLogin:
                 return problem
             pending = await flow.issuer.db(flow.store.pending_by_state, params.get("state", ""))
             if pending is None:
-                return pages.error("This sign-in has expired or was already used. Start again from your app.")
+                return pages.error(pages.EXPIRED)
             bound = await flow.bound_pending(request, pending.handle)
             if isinstance(bound, Response):
                 return bound
@@ -320,7 +306,6 @@ class OidcLogin:
 
 
 class HandoffLogin:
-    kind = "handoff"
 
     def __init__(self, url: str, upstream: Any) -> None:
         self.url = url
@@ -351,7 +336,7 @@ class HandoffLogin:
             pending = await flow.issuer.db(flow.store.pending, form.get("gatehouse_request", ""))
             now = flow.issuer.now()
             if pending is None or not pending.live(now) or pending.identity is not None:
-                return pages.error("This sign-in has expired or was already used. Start again from your app.")
+                return pages.error(pages.EXPIRED)
             try:
                 identity = await self.upstream.verify(form.get("id_token", ""))
             except UpstreamRejected as exc:
@@ -361,7 +346,7 @@ class HandoffLogin:
             proof = secrets.token_urlsafe(32)
             record = {**flow.identity_record(identity), "proof_hash": hash_secret(proof)}
             if not await flow.issuer.db(flow.store.attach_identity, pending.handle, record, now=now):
-                return pages.error("This sign-in has expired or was already used. Start again from your app.")
+                return pages.error(pages.EXPIRED)
             return pages.redirect(flow.url("/authorize/continue") + "?" + urllib.parse.urlencode(
                 {"request": pending.handle, "proof": proof}), status=303)
 

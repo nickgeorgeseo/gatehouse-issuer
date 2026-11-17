@@ -1,4 +1,4 @@
-"""Step 4: the issuer server, over HTTP. Every grant, and every refusal."""
+"""The issuer server, over HTTP. Every grant, and every refusal."""
 
 from __future__ import annotations
 

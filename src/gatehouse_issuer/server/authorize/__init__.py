@@ -31,10 +31,11 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
+from ...csrf import CsrfRefused, check_csrf
 from ..admission import Reject, run_hooks
 from ..clients.redirects import is_loopback_redirect, redirect_matches
 from ..errors import OAuthError
-from ..sessions import PendingAuthorization, hash_secret
+from ..store import PendingAuthorization, hash_secret
 from ..upstream import UpstreamIdentity
 from . import pages
 from .login import DevLogin, HandoffLogin, LoginDelegate, LoginFailed, OidcLogin, pkce_challenge
@@ -102,11 +103,11 @@ class AuthorizeEndpoint:
 
     def same_origin(self, request: Request) -> bool:
         """The issuer's own forms are posted from its own pages (B18's rule)."""
-        site = request.headers.get("sec-fetch-site")
-        if site is not None:
-            return site == "same-origin"
-        origin = request.headers.get("origin")
-        return origin is not None and origin.lower() == self.origin
+        try:
+            check_csrf("POST", request.headers, [self.origin])
+        except CsrfRefused:
+            return False
+        return True
 
     async def form(self, request: Request, *, same_origin: bool = True) -> tuple[dict[str, str], Response | None]:
         if self._limit is not None and (refusal := self._limit(request)) is not None:
@@ -140,7 +141,7 @@ class AuthorizeEndpoint:
         """The pending request ``handle``, if it's live and was started in this browser."""
         pending = await self.issuer.db(self.store.pending, handle)
         if pending is None or not pending.live(self.issuer.now()):
-            return pages.error("This sign-in has expired or was already used. Start again from your app.")
+            return pages.error(pages.EXPIRED)
         binding = self._binding(request)
         if binding is None or not secrets.compare_digest(hash_secret(binding), pending.binding_hash):
             return pages.error("This sign-in was started in another browser. Start again from your app.", status=403)
@@ -248,7 +249,7 @@ class AuthorizeEndpoint:
     async def signed_in(self, pending: PendingAuthorization, identity: UpstreamIdentity, request: Request) -> Response:
         if not await self.issuer.db(self.store.attach_identity, pending.handle, self.identity_record(identity),
                                     now=self.issuer.now()):
-            return pages.error("This sign-in has expired or was already used. Start again from your app.")
+            return pages.error(pages.EXPIRED)
         fresh = await self.issuer.db(self.store.pending, pending.handle)
         assert fresh is not None
         return await self.after_sign_in(fresh, request)
@@ -314,7 +315,7 @@ class AuthorizeEndpoint:
     async def _issue(self, pending: PendingAuthorization, member_id: str) -> Response:
         now = self.issuer.now()
         if not await self.issuer.db(self.store.finish_pending, pending.handle, now=now):
-            return pages.error("This sign-in has expired or was already used. Start again from your app.")
+            return pages.error(pages.EXPIRED)
         req = pending.request
         assert pending.identity is not None
         grant = {

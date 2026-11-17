@@ -1,9 +1,8 @@
-"""Step C of phase 3: the admin UI (decisions B41 to B43, B48, B49)."""
+"""The admin UI (decisions B41 to B43, B48, B49)."""
 
 from __future__ import annotations
 
 import re
-import time
 import urllib.parse
 
 import pytest
@@ -12,10 +11,10 @@ from gatehouse_issuer.server import ConfigError, parse_config
 from gatehouse_issuer.server.admin.ui import ACCESS, REFRESH, TRANSACTION
 from gatehouse_issuer.server.membership import Member
 
+from .admin_support import ADMIN, admin_overrides, seeded
 from .authorize_support import Flow, authorize_overrides
 from .server_support import AGENT_AUD, API, ISSUER, MCP, Harness, base_config
-from .test_admin import ADMIN, SEED
-from .test_admin import overrides as admin_overrides
+from .support import Clock
 
 SAME = {"Sec-Fetch-Site": "same-origin"}
 
@@ -25,10 +24,8 @@ def ui_overrides(*, store=False, **extra):
     login = authorize_overrides()
     raw["upstream"] = login["upstream"]
     raw["admin_ui"] = True
-    raw["members"] = raw["members"] if not store else []
     if raw["members"]:
         raw["members"][0]["metadata"] = {"note": "<script>alert(1)</script>"}
-    raw["permission_sets"]["org-admin"] = ["member.org.*", "session.org.*", "consent.org.*", "member.own.read"]
     raw.update(extra)
     return raw
 
@@ -76,10 +73,7 @@ def h(tmp_path):
 
 @pytest.fixture
 def hs(tmp_path):
-    h = Harness(tmp_path, overrides=ui_overrides(store=True))
-    for m in SEED:
-        h.issuer.members.put_member(m, now=int(time.time()))
-    return h
+    return seeded(Harness(tmp_path, overrides=ui_overrides(store=True)))
 
 
 # --- configuration -------------------------------------------------------------------------------
@@ -209,7 +203,7 @@ def test_a_bad_code_is_refused(h):
 
 
 def test_an_expired_token_is_refreshed_on_the_next_page(tmp_path):
-    clock = type("C", (), {"now": time.time(), "__call__": lambda self: self.now})()
+    clock = Clock()
     h = Harness(tmp_path, overrides=ui_overrides(), clock=clock)
     console = Console(h)
     clock.now += 400  # the access token (300 s) has expired; the refresh token (1800 s idle) hasn't

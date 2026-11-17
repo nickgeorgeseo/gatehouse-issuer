@@ -1,4 +1,4 @@
-"""Step 4: the command line: keys, sessions, client keys, dev tokens."""
+"""The command line: keys, sessions, client keys, dev tokens."""
 
 from __future__ import annotations
 

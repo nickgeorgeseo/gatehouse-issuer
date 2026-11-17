@@ -1,4 +1,4 @@
-"""Step D of phase 3: permission sets by reference (decisions B36 to B40)."""
+"""Permission sets by reference (decisions B36 to B40)."""
 
 from __future__ import annotations
 
@@ -25,16 +25,15 @@ from gatehouse_issuer.permsets import (
 )
 from gatehouse_issuer.server import create_app
 
-from .conftest import ISSUER as V_ISSUER
-from .conftest import MCP as V_MCP
 from .server_support import AGENT_AUD, API, ISSUER, MCP, Harness
+from .support import AUD, ISS, Clock, claims_of
 
 INLINE = "https://inline.example.com"
 HUGE = [f"r{i:03d}.own.read.f{i:03d}" for i in range(450)]
 
 
 def doc(sets: dict[str, list[str]]) -> tuple[str, bytes]:
-    body = encode_document({name: PermissionSet.parse(p) for name, p in sets.items()})
+    body = encode_document({name: PermissionSet.from_claim(p) for name, p in sets.items()})
     return document_version(body), body
 
 
@@ -99,14 +98,6 @@ def test_a_non_canonical_version_is_malformed():
 # --- the validator's cache --------------------------------------------------------------------
 
 
-class FakeClock:
-    def __init__(self, now: float = 1000.0) -> None:
-        self.now = now
-
-    def __call__(self) -> float:
-        return self.now
-
-
 def test_the_cache_fetches_a_version_once_and_keeps_it():
     version, body = doc({"a": ["order.own.read"]})
     calls = []
@@ -124,7 +115,7 @@ def test_the_cache_fetches_a_version_once_and_keeps_it():
 def test_a_document_that_doesnt_hash_to_its_version_is_refused_and_retried_later():
     version, _ = doc({"a": ["order.own.read"]})
     _, wrong = doc({"a": ["*"]})
-    clock = FakeClock()
+    clock = Clock(1000.0)
     served = [wrong]
     calls = []
 
@@ -166,7 +157,7 @@ def test_the_cache_keeps_only_so_many_versions():
 
 def test_the_retry_wait_starts_when_a_fetch_fails():
     version, _ = doc({"a": ["*"]})
-    clock = FakeClock()
+    clock = Clock(1000.0)
     calls = []
 
     def hangs(url, timeout, max_bytes):
@@ -205,7 +196,7 @@ def ref_token(minter, sets_doc, *, sets=("buyer",), perms=("*",), **claims):
 def test_a_token_by_reference_allows_the_named_sets_within_its_ceiling(minter):
     token, sets = ref_token(minter, {"buyer": ["order.*", "-order.own.read.cost"], "other": ["*"]},
                             perms=["order.own.read", "order.own.cancel"])
-    verified = TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, permission_sets=sets).verify(token)
+    verified = minter.validator(permission_sets=sets).verify(token)
     assert verified.perms_ref.sets == ("buyer",)
     assert verified.perms.allows("order.own.read")
     assert verified.perms.allows("order.own.cancel")
@@ -216,35 +207,34 @@ def test_a_token_by_reference_allows_the_named_sets_within_its_ceiling(minter):
 
 def test_async_resolution(minter):
     token, sets = ref_token(minter, {"buyer": ["order.own.read"]})
-    v = TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, permission_sets=sets)
+    v = minter.validator(permission_sets=sets)
     assert anyio.run(v.averify, token).perms.allows("order.own.read")
 
 
 def test_a_set_the_document_doesnt_have_refuses_the_token(minter):
     token, sets = ref_token(minter, {"buyer": ["*"]}, sets=("buyer", "ghost"))
     with pytest.raises(InvalidToken) as info:
-        TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, permission_sets=sets).verify(token)
+        minter.validator(permission_sets=sets).verify(token)
     assert info.value.reason == "unknown permission set"
 
 
 def test_a_version_nobody_serves_refuses_the_token(minter):
     token, _ = ref_token(minter, {"buyer": ["*"]})
     with pytest.raises(InvalidToken) as info:
-        TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, permission_sets=StaticPermissionSets()).verify(token)
+        minter.validator(permission_sets=StaticPermissionSets()).verify(token)
     assert info.value.reason == "permission sets unavailable"
 
 
 @pytest.mark.parametrize("ref", [{"sets": ["a"]}, {"sets": [], "v": "x" * 43}, "a", {"sets": ["a"], "v": "short"}])
 def test_a_malformed_perms_ref_refuses_the_token(minter, ref):
     with pytest.raises(InvalidToken) as info:
-        TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, permission_sets=StaticPermissionSets()).verify(
-            minter.token(perms=["*"], perms_ref=ref))
+        minter.validator(permission_sets=StaticPermissionSets()).verify(minter.token(perms=["*"], perms_ref=ref))
     assert info.value.reason == "malformed perms_ref"
 
 
 def test_a_dev_validator_with_an_http_issuer_still_starts(minter):
     """The default cache needs https; it's made only when a token needs it."""
-    v = TokenValidator("http://issuer:8000", V_MCP, keys=minter.keys, dev=True)
+    v = TokenValidator("http://issuer:8000", AUD, keys=minter.keys, dev=True)
     token, _ = ref_token(minter, {"buyer": ["*"]}, iss="http://issuer:8000")
     with pytest.raises(InvalidToken) as info:
         v.verify(token)
@@ -253,7 +243,7 @@ def test_a_dev_validator_with_an_http_issuer_still_starts(minter):
 
 def test_mcp_gatehouse_sees_the_resolved_perms(minter):
     token, sets = ref_token(minter, {"buyer": ["order.own.read", "-order.own.read.cost"]})
-    verifier = IssuerTokenVerifier(V_ISSUER, V_MCP, keys=minter.keys, permission_sets=sets)
+    verifier = IssuerTokenVerifier(ISS, AUD, keys=minter.keys, permission_sets=sets)
     access = anyio.run(verifier.verify_token, token)
     assert PermissionSet.from_claim(access.claims["perms"]).allows("order.own.read")
     assert not PermissionSet.from_claim(access.claims["perms"]).allows("order.own.read.cost")
@@ -296,11 +286,6 @@ def fetching(h):
             raise OSError(r.status_code)
         return r.content
     return PermissionSetCache(ISSUER, fetch=fetch)
-
-
-def claims_of(token):
-    payload = token.split(".")[1]
-    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
 
 
 def test_a_token_too_big_for_an_audience_that_doesnt_take_references_is_refused(big):

@@ -14,7 +14,10 @@ members:   [{id: alice, sub_from_upstream: firebase-uid-123, groups: [buyers], o
 ```
 
 Everything else has a secure default. Relative paths are relative to the
-config file. The directory sections (``audiences``, ``clients``,
+config file. With ``--dev``, the default key file and SQLite store live in
+``<data_dir>/dev/``, so nothing dev mode generated (its signing key, sessions
+begun with the fake identity provider's tokens) is used outside it. The
+directory sections (``audiences``, ``clients``,
 ``agents``, ``groups``, ``permission_sets``, ``members``) reload when the
 file changes; the rest needs a restart.
 """
@@ -31,12 +34,14 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable
 
 import yaml
 
-from ..jwks import _is_loopback
-from .membership import ConfigError, Directory, _id, _mapping, _only, _strings, parse_directory
+from .._http import is_secure_url
+from ..claims import MAX_TOKEN_BYTES
+from .membership import Directory, parse_directory
+from .values import ConfigError, mapping, only, strings, whole_number
 from .ratelimit import Limit
 
 __all__ = [
@@ -71,7 +76,12 @@ class TokenSettings:
     session_max_seconds: int = 30 * 86400
     refresh_grace_seconds: int = 5
     leeway_seconds: int = 30
-    max_bytes: int = 8192
+    max_bytes: int = MAX_TOKEN_BYTES
+
+    @property
+    def longest_valid_seconds(self) -> int:
+        """The longest an access token can still pass a validator: the longest lifetime, plus leeway."""
+        return max(self.access_seconds, self.agent_seconds) + self.leeway_seconds
 
     def check(self) -> None:
         if not 60 <= self.access_seconds <= 3600:
@@ -184,14 +194,7 @@ class IssuerConfig:
     @property
     def retain_seconds(self) -> int:
         """How long a superseded signing key stays published."""
-        return max(self.tokens.access_seconds, self.tokens.agent_seconds) + self.tokens.leeway_seconds
-
-
-def _int(section: Mapping[str, Any], key: str, default: int, where: str) -> int:
-    value = section.get(key, default)
-    if type(value) is not int:
-        raise ConfigError(f"{where}.{key} must be a whole number")
-    return value
+        return self.tokens.longest_valid_seconds
 
 
 def _check_issuer(value: Any, dev: bool) -> str:
@@ -200,9 +203,7 @@ def _check_issuer(value: Any, dev: bool) -> str:
     parts = urllib.parse.urlsplit(value)
     if parts.query or parts.fragment or value.endswith("/"):
         raise ConfigError("issuer: no query, fragment or trailing slash")
-    if parts.scheme == "https" and parts.hostname:
-        return value
-    if parts.scheme == "http" and parts.hostname and (dev or _is_loopback(parts.hostname)):
+    if is_secure_url(value, dev=dev):
         return value
     raise ConfigError("issuer must be https (http only to localhost, or with --dev)")
 
@@ -226,12 +227,8 @@ def _secret_file(value: Any, base: Path, where: str) -> Path:
 
 
 def _handoff_url(value: Any, dev: bool, where: str) -> str:
-    if isinstance(value, str):
-        parts = urllib.parse.urlsplit(value)
-        if not parts.fragment and parts.hostname and (
-            parts.scheme == "https" or (parts.scheme == "http" and (dev or _is_loopback(parts.hostname)))
-        ):
-            return value
+    if isinstance(value, str) and not urllib.parse.urlsplit(value).fragment and is_secure_url(value, dev=dev):
+        return value
     raise ConfigError(f"{where} must be the https URL of your sign-in page (http only to localhost, or with --dev)")
 
 
@@ -243,15 +240,15 @@ def _login(raw: Any, kind: str, client_id: str | None, base: Path, dev: bool) ->
     if raw is None:
         return None
     where = "upstream.login"
-    section = _mapping(raw, where)
+    section = mapping(raw, where)
     if "handoff" in section:
-        _only(section, {"handoff"}, where)
+        only(section, {"handoff"}, where)
         return LoginSettings("handoff", handoff_url=_handoff_url(section["handoff"], dev, f"{where}.handoff"))
     if kind == "firebase":
         raise ConfigError(
             f"{where}: Firebase has no authorize endpoint for other servers; use handoff: <your sign-in page>"
         )
-    _only(section, {"client_id", "private_key_file", "client_secret_file", "scopes"}, where)
+    only(section, {"client_id", "private_key_file", "client_secret_file", "scopes"}, where)
     login_client = section.get("client_id", client_id)
     if not isinstance(login_client, str) or not login_client:
         raise ConfigError(f"{where}.client_id must be the issuer's client ID at the provider")
@@ -260,7 +257,7 @@ def _login(raw: Any, kind: str, client_id: str | None, base: Path, dev: bool) ->
         raise ConfigError(
             f"{where}: give exactly one of private_key_file (private_key_jwt, preferred) or client_secret_file"
         )
-    scopes = tuple(dict.fromkeys(_strings(section.get("scopes"), f"{where}.scopes"))) or ("openid",)
+    scopes = tuple(dict.fromkeys(strings(section.get("scopes"), f"{where}.scopes"))) or ("openid",)
     if "openid" not in scopes:
         raise ConfigError(f"{where}.scopes must include openid")
     return LoginSettings(
@@ -274,18 +271,18 @@ def _login(raw: Any, kind: str, client_id: str | None, base: Path, dev: bool) ->
 
 
 def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettings:
-    section = _mapping(raw, "upstream")
-    _only(section, {"oidc", "client_id", "firebase", "dev", "algorithms", "session_claims", "login"}, "upstream")
+    section = mapping(raw, "upstream")
+    only(section, {"oidc", "client_id", "firebase", "dev", "algorithms", "session_claims", "login"}, "upstream")
     kinds = [k for k in ("oidc", "firebase", "dev") if k in section]
     if len(kinds) != 1:
         raise ConfigError("upstream: give exactly one of oidc, firebase or dev")
-    session_claims = tuple(_strings(section.get("session_claims"), "upstream.session_claims"))
+    session_claims = tuple(strings(section.get("session_claims"), "upstream.session_claims"))
     kind = kinds[0]
     if kind == "dev":
         if section["dev"] is not True and not isinstance(section["dev"], dict):
             raise ConfigError("upstream.dev must be true")
         if not dev:
-            raise ConfigError("upstream.dev is the fake identity provider: it only runs with --dev")
+            raise ConfigError("upstream.dev is the fake identity provider: it only runs with --dev (dev=True in code)")
         return UpstreamSettings("dev", session_claims=session_claims, key_file=data_dir / "dev-upstream-keys.json",
                                 login=_login(section.get("login"), "dev", None, base, dev))
     if kind == "firebase":
@@ -298,12 +295,12 @@ def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettin
             login=_login(section.get("login"), "firebase", project, base, dev),
         )
     issuer = section["oidc"]
-    if not isinstance(issuer, str) or not issuer.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+    if not isinstance(issuer, str) or not is_secure_url(issuer):
         raise ConfigError("upstream.oidc must be the identity provider's https issuer URL")
     client_id = section.get("client_id")
     if not isinstance(client_id, str) or not client_id:
         raise ConfigError("upstream.client_id is required: the audience the provider puts in its ID tokens")
-    algorithms = tuple(_strings(section.get("algorithms"), "upstream.algorithms")) or ("RS256", "ES256", "PS256")
+    algorithms = tuple(strings(section.get("algorithms"), "upstream.algorithms")) or ("RS256", "ES256", "PS256")
     for alg in algorithms:
         if alg not in ("RS256", "ES256", "PS256"):
             raise ConfigError(f"upstream.algorithms: {alg!r} isn't allowed (RS256, ES256 or PS256 only)")
@@ -318,15 +315,15 @@ def _origin_of(url: str) -> str:
 
 
 def _revocations(raw: Any) -> RevocationSettings:
-    section = _mapping(raw, "revocations")
-    _only(section, {"enabled"}, "revocations")
+    section = mapping(raw, "revocations")
+    only(section, {"enabled"}, "revocations")
     enabled = section.get("enabled", False)
     if not isinstance(enabled, bool):
         raise ConfigError("revocations.enabled must be true or false")
     return RevocationSettings(enabled)
 
 
-def _admin_ui(raw: Any, issuer: str, directory: Directory, upstream: UpstreamSettings, dev: bool) -> tuple[bool, Directory]:
+def _admin_ui(raw: Any, issuer: str, directory: Directory, upstream: UpstreamSettings) -> tuple[bool, Directory]:
     """``admin_ui: true`` turns on the admin UI. It needs the admin API's
     audience, Secure cookies, and a way to sign admins in at ``/authorize``.
     Its client is built in, first-party, and lives 30 minutes idle and 12
@@ -341,9 +338,6 @@ def _admin_ui(raw: Any, issuer: str, directory: Directory, upstream: UpstreamSet
     audience = admin_audience(issuer)
     if audience not in directory.audiences:
         raise ConfigError(f"admin_ui: add {audience} to audiences (the admin API the UI signs in to)")
-    parts = urllib.parse.urlsplit(issuer)
-    if parts.scheme != "https" and not (dev or _is_loopback(parts.hostname or "")):
-        raise ConfigError("admin_ui needs an https issuer (its cookies are Secure)")
     if upstream.login is None:
         raise ConfigError("admin_ui: set upstream.login, so admins can sign in at /authorize")
     client = PublicClient(
@@ -357,12 +351,12 @@ def _admin_ui(raw: Any, issuer: str, directory: Directory, upstream: UpstreamSet
     return True, dataclasses.replace(directory, clients=MappingProxyType({**directory.clients, ADMIN_UI_CLIENT: client}))
 
 
-def _cookies(raw: Any, issuer: str, directory: Directory, dev: bool) -> CookieSettings:
+def _cookies(raw: Any, issuer: str, directory: Directory) -> CookieSettings:
     from .membership import PublicClient
 
-    section = _mapping(raw, "cookies")
-    _only(section, {"clients", "origins"}, "cookies")
-    clients = _strings(section.get("clients"), "cookies.clients")
+    section = mapping(raw, "cookies")
+    only(section, {"clients", "origins"}, "cookies")
+    clients = strings(section.get("clients"), "cookies.clients")
     from .membership import RESERVED_CLIENT_IDS
 
     for client_id in clients:
@@ -371,21 +365,18 @@ def _cookies(raw: Any, issuer: str, directory: Directory, dev: bool) -> CookieSe
         if not isinstance(directory.client(client_id), PublicClient):
             raise ConfigError(f"cookies.clients: {client_id!r} isn't a public client in clients:")
     origins = []
-    for origin in _strings(section.get("origins"), "cookies.origins"):
+    for origin in strings(section.get("origins"), "cookies.origins"):
         parts = urllib.parse.urlsplit(origin)
         if parts.scheme not in ("https", "http") or not parts.hostname or parts.path or parts.query or parts.fragment:
             raise ConfigError(f"cookies.origins: {origin!r} must be an origin, scheme://host[:port], with no path")
         origins.append(origin.lower())
     if clients:
-        parts = urllib.parse.urlsplit(issuer)
-        if parts.scheme != "https" and not (dev or _is_loopback(parts.hostname or "")):
-            raise ConfigError("cookies: cookie mode needs an https issuer (its cookies are Secure)")
         origins = list(dict.fromkeys([_origin_of(issuer), *origins]))
     return CookieSettings(frozenset(clients), tuple(origins))
 
 
 def _hooks(raw: Any) -> tuple[tuple[Callable[..., Any], ...], tuple[str, ...]]:
-    names = _strings(raw, "admission")
+    names = strings(raw, "admission")
     hooks = []
     for name in names:
         module_name, _, attr = name.partition(":")
@@ -402,8 +393,8 @@ def _hooks(raw: Any) -> tuple[tuple[Callable[..., Any], ...], tuple[str, ...]]:
 
 
 def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | None = None) -> IssuerConfig:
-    raw = _mapping(raw, "the config")
-    _only(raw, TOP_KEYS, "the config")
+    raw = mapping(raw, "the config")
+    only(raw, TOP_KEYS, "the config")
     issuer = _check_issuer(raw.get("issuer"), dev)
 
     def path(value: Any, default: Path) -> Path:
@@ -418,9 +409,11 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
     # config still has somewhere writable for keys and the session store.
     default_data = os.environ.get("GATEHOUSE_ISSUER_DATA_DIR")
     data_dir = path(raw.get("data_dir"), Path(default_data) if default_data else base_dir / ".gatehouse-issuer")
+    if dev:
+        data_dir = data_dir / "dev"
 
-    keys = _mapping(raw.get("keys"), "keys")
-    _only(keys, {"file", "jwks_cache_seconds", "gcp_kms"}, "keys")
+    keys = mapping(raw.get("keys"), "keys")
+    only(keys, {"file", "jwks_cache_seconds", "gcp_kms"}, "keys")
     kms_key = keys.get("gcp_kms")
     if kms_key is not None:
         from ..keys.gcpkms import KMS_KEY_NAME
@@ -429,12 +422,12 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
             raise ConfigError("keys: give file or gcp_kms, not both")
         if not isinstance(kms_key, str) or not KMS_KEY_NAME.fullmatch(kms_key):
             raise ConfigError("keys.gcp_kms must be projects/P/locations/L/keyRings/R/cryptoKeys/K")
-    jwks_cache = _int(keys, "jwks_cache_seconds", 300, "keys")
+    jwks_cache = whole_number(keys, "jwks_cache_seconds", 300, "keys")
     if not 60 <= jwks_cache <= 3600:
         raise ConfigError("keys.jwks_cache_seconds must be between 60 and 3600")
 
-    store = _mapping(raw.get("store"), "store")
-    _only(store, {"sqlite", "postgres", "schema"}, "store")
+    store = mapping(raw.get("store"), "store")
+    only(store, {"sqlite", "postgres", "schema"}, "store")
     postgres = store.get("postgres")
     if postgres is not None:
         from .postgres import dsn_has_password
@@ -452,26 +445,26 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         if not isinstance(schema, str) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
             raise ConfigError("store.schema must be a lower-case SQL identifier")
 
-    t = _mapping(raw.get("tokens"), "tokens")
-    _only(t, TokenSettings.__dataclass_fields__, "tokens")
-    tokens = TokenSettings(**{k: _int(t, k, getattr(TokenSettings, k), "tokens") for k in TokenSettings.__dataclass_fields__})
+    t = mapping(raw.get("tokens"), "tokens")
+    only(t, TokenSettings.__dataclass_fields__, "tokens")
+    tokens = TokenSettings(**{k: whole_number(t, k, getattr(TokenSettings, k), "tokens") for k in TokenSettings.__dataclass_fields__})
     tokens.check()
 
-    audit = _mapping(raw.get("audit"), "audit")
-    _only(audit, {"jsonl"}, "audit")
+    audit = mapping(raw.get("audit"), "audit")
+    only(audit, {"jsonl"}, "audit")
     audit_jsonl = audit.get("jsonl", "-")
     if not isinstance(audit_jsonl, str) or not audit_jsonl:
         raise ConfigError("audit.jsonl must be a path, or - for stdout")
     if audit_jsonl != "-":
         audit_jsonl = str(path(audit_jsonl, base_dir))
 
-    limits = _mapping(raw.get("rate_limits"), "rate_limits")
-    _only(limits, {"per_ip", "per_client"}, "rate_limits")
+    limits = mapping(raw.get("rate_limits"), "rate_limits")
+    only(limits, {"per_ip", "per_client"}, "rate_limits")
     parsed_limits = {}
     for key in ("per_ip", "per_client"):
         if key in limits:
-            entry = _mapping(limits[key], f"rate_limits.{key}")
-            _only(entry, {"per_minute", "burst"}, f"rate_limits.{key}")
+            entry = mapping(limits[key], f"rate_limits.{key}")
+            only(entry, {"per_minute", "burst"}, f"rate_limits.{key}")
             try:
                 parsed_limits[key] = Limit(float(entry.get("per_minute", 0)), int(entry.get("burst", 0)))
             except (TypeError, ValueError) as exc:
@@ -479,7 +472,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
     rate_limits = RateLimits(**parsed_limits)
 
     proxies = []
-    for value in _strings(raw.get("trusted_proxies"), "trusted_proxies"):
+    for value in strings(raw.get("trusted_proxies"), "trusted_proxies"):
         try:
             proxies.append(ipaddress.ip_network(value, strict=False))
         except ValueError:
@@ -488,7 +481,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
     hooks, hook_names = _hooks(raw.get("admission"))
     directory = parse_directory(raw, issuer=issuer)
     upstream = _upstream(raw.get("upstream"), base_dir, data_dir, dev)
-    admin_ui, directory = _admin_ui(raw.get("admin_ui"), issuer, directory, upstream, dev)
+    admin_ui, directory = _admin_ui(raw.get("admin_ui"), issuer, directory, upstream)
 
     return IssuerConfig(
         issuer=issuer,
@@ -506,7 +499,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         directory=directory,
         dev=dev,
         source=source,
-        cookies=_cookies(raw.get("cookies"), issuer, directory, dev),
+        cookies=_cookies(raw.get("cookies"), issuer, directory),
         revocations=_revocations(raw.get("revocations")),
         admin_ui=admin_ui,
         postgres_dsn=postgres,
@@ -515,7 +508,8 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
     )
 
 
-def _read_yaml(path: Path) -> Any:
+def read_yaml(path: Path) -> Any:
+    """A YAML file's contents; ``ConfigError`` if it can't be read or parsed."""
     try:
         with open(path, encoding="utf-8") as fh:
             return yaml.safe_load(fh)
@@ -529,7 +523,7 @@ def _read_yaml(path: Path) -> Any:
 
 def load_config(path: str | os.PathLike[str], *, dev: bool = False) -> IssuerConfig:
     source = Path(path).expanduser().resolve()
-    return parse_config(_read_yaml(source), base_dir=source.parent, dev=dev, source=source)
+    return parse_config(read_yaml(source), base_dir=source.parent, dev=dev, source=source)
 
 
 class ConfigSource:
@@ -542,13 +536,11 @@ class ConfigSource:
         config: IssuerConfig,
         *,
         check_interval: float = 2.0,
-        on_reload: Callable[[Directory], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self._directory = config.directory
         self._check_interval = check_interval
-        self._on_reload = on_reload
         self._on_error = on_error
         self._lock = threading.Lock()
         self._last_check = time.monotonic()
@@ -583,21 +575,24 @@ class ConfigSource:
                 if self._on_error:
                     self._on_error(str(exc))
                 return self._directory
-            changed = [k for k in TOP_KEYS if k not in DIRECTORY_KEYS and getattr(fresh, _attr(k), None) != getattr(self.config, _attr(k), None)]
+            changed = [k for k in TOP_KEYS if k not in DIRECTORY_KEYS and _settings(fresh, k) != _settings(self.config, k)]
             if changed:
                 sys.stderr.write(
                     "gatehouse-issuer: reloaded the directory; restart to apply changes to "
                     + ", ".join(changed) + "\n"
                 )
             self._directory = fresh.directory
-            if self._on_reload:
-                self._on_reload(fresh.directory)
             return self._directory
 
 
-def _attr(key: str) -> str:
-    return {"keys": "keys_file", "store": "sqlite_path", "audit": "audit_jsonl", "admission": "admission_names"}.get(key, key)
+#: The parsed settings each top-level key that needs a restart becomes.
+_SETTINGS = {
+    "keys": ("keys_file", "kms_key", "jwks_cache_seconds"),
+    "store": ("sqlite_path", "postgres_dsn", "store_schema"),
+    "audit": ("audit_jsonl",),
+    "admission": ("admission_names",),
+}
 
 
-# Re-exported for callers that validate IDs the same way the config does.
-validate_id = _id
+def _settings(config: IssuerConfig, key: str) -> tuple[Any, ...]:
+    return tuple(getattr(config, name, None) for name in _SETTINGS.get(key, (key,)))

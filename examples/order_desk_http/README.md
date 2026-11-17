@@ -39,4 +39,4 @@ What happens:
 | [`agent.py`](agent.py) | the agent backend |
 | [`run.py`](run.py) | starts both servers on free ports and runs the story |
 
-`tests/test_e2e.py` runs the same thing and checks every line.
+`tests/test_example_order_desk_http.py` runs the same thing and checks every line.

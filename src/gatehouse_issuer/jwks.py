@@ -10,29 +10,29 @@ the issuer can't be reached.
   through an issuer outage; logins and refreshes don't.
 
 Keys are fetched over HTTPS only (plain HTTP to localhost is allowed for
-development), redirects are refused, and the response size is capped.
-Standard library only: no HTTP client dependency.
+development), redirects are refused, and the response size is capped
+(:mod:`gatehouse_issuer._http`).
 """
 
 from __future__ import annotations
 
 import http.client
-import ipaddress
 import json
 import threading
 import time
 import urllib.error
-import urllib.parse
-import urllib.request
 from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
 
 from jwt import PyJWK
 from jwt.exceptions import InvalidKeyError, PyJWKError
 
+from ._http import Fetch, check_fetch_url, check_positive, to_thread
+from ._http import fetch as fetch_url
 from ._jose import Malformed, b64url_decode
 from ._jose import loads as strict_loads
 
 __all__ = [
+    "JWKS_PATH",
     "JWKSCache",
     "KeySource",
     "KeyUnavailable",
@@ -42,7 +42,7 @@ __all__ = [
     "parse_jwks",
 ]
 
-Fetcher = Callable[[str, float, int], bytes]
+JWKS_PATH = "/.well-known/jwks.json"
 
 #: What each algorithm needs a JWK to be.
 _ALG_KTY = {"ES256": ("EC", "P-256"), "RS256": ("RSA", None), "PS256": ("RSA", None)}
@@ -61,35 +61,6 @@ class KeySource(Protocol):
     def get(self, kid: str | None) -> PyJWK: ...
 
     async def aget(self, kid: str | None) -> PyJWK: ...
-
-
-def check_positive(name: str, value: Any, *, zero: bool = False) -> None:
-    """A finite, positive number (or zero, with ``zero``): NaN or infinity
-    would switch a staleness or size check off."""
-    import math
-
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 \
-            or (value == 0 and not zero):
-        raise ValueError(f"{name} must be a finite{'' if zero else ', positive'} number")
-
-
-def check_fetch_url(url: str) -> str:
-    """HTTPS, or HTTP to a loopback host for development. Anything else raises."""
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme == "https" and parts.hostname:
-        return url
-    if parts.scheme == "http" and parts.hostname and _is_loopback(parts.hostname):
-        return url
-    raise ValueError(f"key URLs must be https (or http to localhost), not {url!r}")
-
-
-def _is_loopback(host: str) -> bool:
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def parse_jwks(document: Any, allowed_algs: Iterable[str]) -> dict[str, PyJWK]:
@@ -114,16 +85,7 @@ def parse_jwks(document: Any, allowed_algs: Iterable[str]) -> dict[str, PyJWK]:
             continue
         if "d" in entry or entry.get("use", "sig") != "sig":
             continue
-        alg = entry.get("alg")
-        candidates = [alg] if alg is not None else list(allowed)
-        chosen = None
-        for candidate in candidates:
-            if candidate not in allowed or candidate not in _ALG_KTY:
-                continue
-            kty, crv = _ALG_KTY[candidate]
-            if entry.get("kty") == kty and (crv is None or entry.get("crv") == crv):
-                chosen = candidate
-                break
+        chosen = _algorithm_for(entry, allowed)
         if chosen is None:
             continue
         if entry.get("kty") == "EC" and not all(_coordinate_ok(entry.get(c)) for c in ("x", "y")):
@@ -139,6 +101,18 @@ def parse_jwks(document: Any, allowed_algs: Iterable[str]) -> dict[str, PyJWK]:
     for kid in duplicates:
         del found[kid]
     return found
+
+
+def _algorithm_for(entry: Mapping[str, Any], allowed: tuple[str, ...]) -> str | None:
+    """The allowed algorithm this key is for: its ``alg``, or with none the
+    first allowed one whose key type (and curve) it has."""
+    alg = entry.get("alg")
+    for candidate in [alg] if alg is not None else allowed:
+        if candidate in allowed and candidate in _ALG_KTY:
+            kty, crv = _ALG_KTY[candidate]
+            if entry.get("kty") == kty and (crv is None or entry.get("crv") == crv):
+                return candidate
+    return None
 
 
 #: The prime of P-256's field. A coordinate at or above it names a point only after
@@ -179,25 +153,6 @@ def _pick(keys: Mapping[str, PyJWK], kid: str | None) -> PyJWK:
         raise UnknownKey(f"no published key has kid {kid[:64]!r}") from None
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
-
-
-def _fetch(url: str, timeout: float, max_bytes: int) -> bytes:
-    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "gatehouse-issuer"})
-    with _OPENER.open(request, timeout=timeout) as response:
-        if response.status != 200:
-            raise OSError(f"JWKS fetch returned {response.status}")
-        body = response.read(max_bytes + 1)
-    if len(body) > max_bytes:
-        raise OSError("JWKS response too large")
-    return body
-
-
 class JWKSCache:
     """Keys fetched from a JWKS URL. One instance per URL; safe across threads."""
 
@@ -211,7 +166,7 @@ class JWKSCache:
         max_stale: float = 86_400,
         timeout: float = 5,
         max_bytes: int = 64 * 1024,
-        fetch: Fetcher | None = None,
+        fetch: Fetch | None = None,
         clock: Callable[[], float] = time.time,
         strict: bool = False,
     ) -> None:
@@ -230,7 +185,7 @@ class JWKSCache:
         self._max_stale = max_stale
         self._timeout = timeout
         self._max_bytes = max_bytes
-        self._fetch = fetch or _fetch
+        self._fetch = fetch or fetch_url
         self._clock = clock
         self._lock = threading.Lock()
         self._keys: dict[str, PyJWK] = {}
@@ -252,23 +207,11 @@ class JWKSCache:
             now = self._clock()
             fresh = self._fetched_at is not None and now - self._fetched_at < self._ttl
             may_try = self._last_attempt is None or now - self._last_attempt >= self._refetch_interval
-            if not fresh and may_try:
-                self._refresh(now)
-            elif fresh and kid is not None and kid not in self._keys and may_try:
+            if may_try and (not fresh or (kid is not None and kid not in self._keys)):
                 self._refresh(now)
             if self._fetched_at is None or now - self._fetched_at >= self._max_stale:
                 raise KeyUnavailable("the issuer's keys couldn't be fetched")
             return _pick(self._keys, kid)
 
     async def aget(self, kid: str | None) -> PyJWK:
-        return await _to_thread(self.get, kid)
-
-
-async def _to_thread(fn: Callable[..., Any], *args: Any) -> Any:
-    try:
-        import anyio.to_thread
-    except ImportError:  # pragma: no cover - anyio comes with every ASGI stack we target
-        import asyncio
-
-        return await asyncio.to_thread(fn, *args)
-    return await anyio.to_thread.run_sync(fn, *args)
+        return await to_thread(self.get, kid)

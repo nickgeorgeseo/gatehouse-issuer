@@ -1,4 +1,4 @@
-"""Phase 2: writable membership and the admin API (B19)."""
+"""Writable membership and the admin API (B19)."""
 
 from __future__ import annotations
 
@@ -9,59 +9,19 @@ import pytest
 
 from gatehouse_issuer.keys import generate_es256
 from gatehouse_issuer.server import ConfigError, parse_config
-from gatehouse_issuer.server.membership import Member
 
-from .server_support import AGENT_AUD, API, ASSERTION, ISSUER, MCP, Harness, base_config, jwk_for
-
-ADMIN = ISSUER + "/admin"
-
-
-def overrides(*, store: bool = False, ops_key=None) -> dict:
-    members = [
-        {"id": "alice", "sub_from_upstream": "fb-alice", "groups": ["buyers"], "org": "acme"},
-        {"id": "dana", "sub_from_upstream": "fb-dana", "groups": ["buyers"], "org": "acme"},
-        {"id": "olga", "sub_from_upstream": "fb-olga", "groups": ["org-admins"], "org": "acme"},
-        {"id": "evan", "sub_from_upstream": "fb-evan", "groups": ["buyers"], "org": "beta"},
-        {"id": "root", "sub_from_upstream": "fb-root", "groups": ["admins"]},
-    ]
-    raw = {
-        "audiences": [AGENT_AUD, MCP, API, ADMIN],
-        "clients": {"web": {"type": "public", "audiences": [AGENT_AUD, API, ADMIN]}},
-        "groups": {
-            "buyers": {"sets": ["buyer-basic"], "assignable": True},
-            "org-admins": ["org-admin"],
-            "admins": ["everything"],
-        },
-        "permission_sets": {
-            "buyer-basic": ["order.own.read"],
-            "org-admin": ["member.org.*", "session.org.*", "consent.org.*", "member.own.read"],
-            "everything": ["*"],
-        },
-        "members": [] if store else members,
-    }
-    if store:
-        raw["membership"] = "store"
-    if ops_key is not None:
-        raw["clients"]["ops"] = {"type": "service", "audiences": [ADMIN], "groups": ["admins"], "jwk": jwk_for(ops_key)}
-    return raw
-
-
-SEED = [Member("alice", "fb-alice", ("buyers",), "acme"), Member("dana", "fb-dana", ("buyers",), "acme"),
-        Member("olga", "fb-olga", ("org-admins",), "acme"), Member("evan", "fb-evan", ("buyers",), "beta"),
-        Member("root", "fb-root", ("admins",), None)]
+from .admin_support import ADMIN, admin_overrides, seeded
+from .server_support import API, ASSERTION, ISSUER, MCP, Harness, base_config
 
 
 @pytest.fixture
 def h(tmp_path):
-    return Harness(tmp_path, overrides=overrides())
+    return Harness(tmp_path, overrides=admin_overrides())
 
 
 @pytest.fixture
 def hs(tmp_path):
-    h = Harness(tmp_path, overrides=overrides(store=True))
-    for m in SEED:
-        h.issuer.members.put_member(m, now=int(time.time()))
-    return h
+    return seeded(Harness(tmp_path, overrides=admin_overrides(store=True)))
 
 
 def token(h, sub="fb-root"):
@@ -103,7 +63,7 @@ def test_an_ended_session_ends_admin_access_at_once(h):
 
 def test_automation_with_client_credentials(tmp_path):
     key = generate_es256()
-    h = Harness(tmp_path, overrides=overrides(ops_key=key))
+    h = Harness(tmp_path, overrides=admin_overrides(ops_key=key))
     from gatehouse_issuer.client import make_client_assertion
 
     r = h.post("/token", {"grant_type": "client_credentials", "client_assertion_type": ASSERTION,
@@ -255,7 +215,7 @@ def test_members_import_and_list(tmp_path, capsys):
 
     from gatehouse_issuer.server.cli import main
 
-    h = Harness(tmp_path, overrides=overrides(store=True))
+    h = Harness(tmp_path, overrides=admin_overrides(store=True))
     seed = tmp_path / "people.yaml"
     seed.write_text(yaml.safe_dump({"members": [
         {"id": "alice", "sub_from_upstream": "fb-alice", "groups": ["buyers"], "org": "acme"},
@@ -270,7 +230,7 @@ def test_members_import_and_list(tmp_path, capsys):
     assert main(["members", "import", str(seed), "--config", str(h.config_path)]) == 1
 
 
-# --- found in review: own scope doesn't let an admin change org ---------------------------------
+# --- own scope doesn't let an admin change org --------------------------------------------------
 
 
 def test_an_org_admin_cant_move_themselves_into_another_org(hs):

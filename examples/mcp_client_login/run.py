@@ -23,17 +23,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 import re
 import sys
-import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
 import anyio
 import httpx2
-import yaml
 from mcp import Client
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
@@ -42,8 +39,17 @@ from mcp.shared.auth import AuthorizationCodeResult, OAuthClientInformationFull,
 from gatehouse_issuer.server import build_issuer, create_app, load_config
 from gatehouse_issuer.server.audit import JsonlSink
 
-from ..order_desk_http.run import Background, free_port
 from ..order_desk_http.server import build_server
+from ..support import (
+    Background,
+    free_port,
+    make_workdir,
+    print_gatehouse_log,
+    quiet_sdk_loggers,
+    read_jsonl,
+    tool_result_text,
+    write_config,
+)
 
 HERE = Path(__file__).parent
 CLIENT_ID = "desk-cli"
@@ -129,35 +135,26 @@ async def use_the_desk(mcp_url: str, issuer_url: str) -> dict[str, Any]:
                                     ("add_note", {"order_id": "4417", "note": "from the CLI"}),
                                     ("cancel_order", {"order_id": "4417"})]:
                 result = await client.call_tool(tool, arguments)
-                text = json.dumps(result.structured_content) if result.structured_content is not None else \
-                    " ".join(getattr(c, "text", "") for c in result.content)
-                steps.append({"tool": tool, "arguments": arguments, "error": bool(result.is_error), "text": text})
+                steps.append({"tool": tool, "arguments": arguments, "error": bool(result.is_error),
+                              "text": tool_result_text(result)})
     assert storage.tokens is not None
     return {"steps": steps, "authorize": browser.opened, "consent_page": browser.consent_page,
             "access_token": storage.tokens.access_token, "scope": storage.tokens.scope}
-
-
-def write_config(workdir: Path, issuer_port: int, mcp_port: int) -> Path:
-    text = (HERE / "issuer.yaml").read_text()
-    text = text.replace("127.0.0.1:8000", f"127.0.0.1:{issuer_port}").replace("127.0.0.1:8001", f"127.0.0.1:{mcp_port}")
-    path = workdir / "issuer.yaml"
-    path.write_text(yaml.safe_dump(yaml.safe_load(text), sort_keys=False))
-    return path
 
 
 def run(*, workdir: Path, quiet: bool = False) -> dict[str, Any]:
     issuer_port, mcp_port = free_port(), free_port()
     issuer_url = f"http://127.0.0.1:{issuer_port}"
     mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
-    config = load_config(write_config(workdir, issuer_port, mcp_port), dev=True)
+    config = load_config(write_config(HERE / "issuer.yaml", workdir, issuer_port, mcp_port), dev=True)
     issuer = build_issuer(config, audit=JsonlSink(workdir / "issuer-audit.jsonl"))
     gatehouse_log = workdir / "gatehouse-audit.jsonl"
     mcp = build_server(issuer=issuer_url, resource=mcp_url, audit_path=str(gatehouse_log),
                        approver=lambda request: False, scopes=["orders:read"])
     with Background(create_app(issuer), issuer_port), Background(mcp.streamable_http_app(), mcp_port):
         outcome = anyio.run(use_the_desk, mcp_url, issuer_url)
-    outcome["gatehouse"] = [json.loads(line) for line in gatehouse_log.read_text().splitlines()]
-    outcome["issuer"] = [json.loads(line) for line in (workdir / "issuer-audit.jsonl").read_text().splitlines()]
+    outcome["gatehouse"] = read_jsonl(gatehouse_log)
+    outcome["issuer"] = read_jsonl(workdir / "issuer-audit.jsonl")
     if not quiet:
         report(outcome)
     return outcome
@@ -172,11 +169,7 @@ def report(outcome: dict[str, Any]) -> None:
     for step in outcome["steps"]:
         mark = "refused" if step["error"] else "ok"
         print(f"  {step['tool']}({json.dumps(step['arguments'])}): {mark}: {' '.join(step['text'].split())[:100]}")
-    print("\nThe order desk's audit log (mcp-gatehouse):")
-    for line in outcome["gatehouse"]:
-        caller = line.get("caller", {})
-        reason = f"  {line['reason']}" if "reason" in line else ""
-        print(f"  {line['tool']:<13} {line['outcome']:<7} for {caller.get('subject')!r} via {caller.get('client_id')!r}{reason}")
+    print_gatehouse_log("\nThe order desk's audit log (mcp-gatehouse):", outcome["gatehouse"])
     print("\nThe issuer's audit log:")
     for line in outcome["issuer"]:
         extra = f" act={line['act']!r}" if line.get("act") else ""
@@ -187,13 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--workdir", help="where the config, keys and audit logs go (default: a temp dir)")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.WARNING)
-    for name in ("mcp", "httpx2", "httpx"):
-        logging.getLogger(name).setLevel(logging.ERROR)
-    workdir = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="gatehouse-issuer-mcp-client-"))
-    workdir.mkdir(parents=True, exist_ok=True)
-    print(f"working in {workdir}", file=sys.stderr)
-    run(workdir=workdir)
+    quiet_sdk_loggers()
+    run(workdir=make_workdir(args.workdir, "gatehouse-issuer-mcp-client-"))
     return 0
 
 

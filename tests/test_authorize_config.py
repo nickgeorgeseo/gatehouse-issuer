@@ -1,7 +1,7 @@
-"""Phase 2, step 1: the config /authorize needs. Redirect URIs (B16),
-first-party clients and ceilings (B15, B23), scope ceilings, the policy for
-clients with a metadata document (B16, B24), per-client lifetimes (B17) and
-upstream sign-in (B14). All of it fails closed."""
+"""The config /authorize needs: redirect URIs (B16), first-party clients and
+ceilings (B15, B23), scope ceilings, the policy for clients with a metadata
+document (B16, B24), per-client lifetimes (B17) and upstream sign-in (B14).
+All of it fails closed."""
 
 from __future__ import annotations
 

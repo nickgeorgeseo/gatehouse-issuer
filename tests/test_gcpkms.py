@@ -1,6 +1,6 @@
-"""Phase 2: signing keys in Google Cloud KMS (B20), against a fake of its
-REST API: real P-256 keys per key version, CRC32C both ways, and faults to
-inject. The issuer runs on it end to end."""
+"""Signing keys in Google Cloud KMS (B20), against a fake of its REST API:
+real P-256 keys per key version, CRC32C both ways, and faults to inject.
+The issuer runs on it end to end."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
 from gatehouse_issuer.keys import KeyRing, jwk_thumbprint, public_jwk
 from gatehouse_issuer.keys.gcpkms import API, GcpKmsKeyBackend, KmsError, crc32c
 from gatehouse_issuer.server import ConfigError, parse_config
-from gatehouse_issuer.server.sessions import SqliteSessionStore
+from gatehouse_issuer.server.store import SqliteStore
 
 from .server_support import API as API_AUD
 from .server_support import Harness, base_config
@@ -97,7 +97,7 @@ class FakeKms:
 
 def backend(tmp_path, kms=None):
     kms = kms or FakeKms()
-    store = SqliteSessionStore(tmp_path / "s.db")
+    store = SqliteStore(tmp_path / "s.db")
     return GcpKmsKeyBackend(KEY, records=store, session=kms, sleep=lambda s: None, cache_seconds=0), kms, store
 
 
@@ -118,7 +118,7 @@ def test_only_a_p256_signing_key_will_do(tmp_path, purpose, algorithm):
 
 def test_a_key_name_must_be_a_kms_key(tmp_path):
     with pytest.raises(KmsError, match="projects/P"):
-        GcpKmsKeyBackend("projects/x/keyRings/y", records=SqliteSessionStore(tmp_path / "s.db"), session=FakeKms())
+        GcpKmsKeyBackend("projects/x/keyRings/y", records=SqliteStore(tmp_path / "s.db"), session=FakeKms())
 
 
 def test_create_waits_for_the_version_and_records_it(tmp_path):
@@ -278,7 +278,7 @@ def test_connect_uses_application_default_credentials(tmp_path, monkeypatch):
 
     monkeypatch.setattr(google.auth, "default", lambda scopes: (seen.setdefault("scopes", scopes) and "creds", "p"))
     monkeypatch.setattr(transport, "AuthorizedSession", Session)
-    GcpKmsKeyBackend.connect(KEY, records=SqliteSessionStore(tmp_path / "s.db"))
+    GcpKmsKeyBackend.connect(KEY, records=SqliteStore(tmp_path / "s.db"))
     assert seen == {"scopes": ["https://www.googleapis.com/auth/cloudkms"], "credentials": "creds"}
 
 

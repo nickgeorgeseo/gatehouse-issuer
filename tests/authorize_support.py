@@ -13,7 +13,7 @@ from typing import Any
 from starlette.testclient import TestClient
 
 from gatehouse_issuer.server import create_app
-from gatehouse_issuer.server.clients.cimd import Fetched, MetadataDocuments
+from gatehouse_issuer.server.clients.cimd import DocumentRejected, Fetched, MetadataDocuments
 
 from .server_support import API, IDP, IDP_CLIENT, ISSUER, MCP, Harness
 
@@ -70,8 +70,6 @@ class Flow:
 
         def fetch(url: str) -> Fetched:
             self.fetches.append(url)
-            from gatehouse_issuer.server.clients.cimd import DocumentRejected
-
             if url not in self.docs:
                 raise DocumentRejected("fetching the client's metadata document returned HTTP 404")
             return Fetched(json.dumps(self.docs[url]).encode(), 300)

@@ -14,6 +14,14 @@ pip install "gatehouse-issuer[gatehouse]"   # the mcp-gatehouse adapter
 pip install "gatehouse-issuer[server,postgres,gcp-kms]"   # the issuer on Postgres, keys in Cloud KMS
 ```
 
+Nothing is on PyPI yet, so until 0.1.0 install from a clone, with the
+extras you need. It needs Python 3.10 or later.
+
+```bash
+git clone https://github.com/nickgeorgeseo/gatehouse-issuer
+pip install "./gatehouse-issuer[server]"
+```
+
 Services written in JavaScript or TypeScript validate with the npm package
 in [`js/`](js): the same checks, in the same order, with the same reasons,
 and no runtime dependencies (it's published with 0.1.0).
@@ -83,8 +91,15 @@ members:
 gatehouse-issuer serve --config issuer.yaml --dev
 ```
 
-It generates a signing key, opens a SQLite store under `.gatehouse-issuer/`,
-and writes one audit line per token to stdout.
+It generates a signing key, opens a SQLite store under `.gatehouse-issuer/dev/`
+(dev mode's own, so nothing from it is used without `--dev`), and writes one
+audit line per token to stdout. It runs in the foreground, so
+run the next steps in a second terminal, in the same directory.
+
+If port 8000 is taken, pick another and use it wherever 8000 appears: the
+config's `issuer:`, `--port` here, and the URLs below. They must match,
+because validators fetch the keys from the `issuer:` URL. Without
+`--config`, it reads `$GATEHOUSE_ISSUER_CONFIG`, else `issuer.yaml`.
 
 **3. Sign alice in.** The fake IdP prints an ID token; the issuer exchanges it:
 
@@ -93,32 +108,45 @@ ID_TOKEN=$(gatehouse-issuer dev id-token alice@dev --config issuer.yaml --dev)
 ```
 
 ```bash
-curl -s localhost:8000/token \
+export ACCESS_TOKEN=$(curl -s localhost:8000/token \
   -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
   -d subject_token_type=urn:ietf:params:oauth:token-type:id_token \
   -d client_id=web -d resource=http://localhost:9000/mcp \
-  --data-urlencode "subject_token=$ID_TOKEN"
+  --data-urlencode "subject_token=$ID_TOKEN" |
+  python -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
 ```
+
+The last line keeps the access token from the response. Without it, curl
+prints the whole response:
 
 ```json
 {"access_token": "eyJ0eXAiOiJhdCtqd3Qi…", "token_type": "Bearer", "expires_in": 300,
  "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "refresh_token": "gir_…"}
 ```
 
-**4. Validate it**, anywhere, with the issuer's URL and nothing secret:
+**4. Validate it**, anywhere, with the issuer's URL and nothing secret. Save
+this as `validate.py` and run `python validate.py` in the same terminal:
 
 ```python
+import os
+
 from gatehouse_issuer import TokenValidator
 
 validator = TokenValidator("http://localhost:8000", "http://localhost:9000/mcp", dev=True)
-token = validator.verify(access_token)
-token.subject, token.client_id, token.perms.allows("order.own.cancel")   # ('alice', 'web', True)
+token = validator.verify(os.environ["ACCESS_TOKEN"])
+print(token.subject, token.client_id, token.perms.allows("order.own.cancel"))   # alice web True
 ```
 
 `dev=True` because a dev issuer marks every token `"dev": true`, and
-validators refuse those unless they're in dev mode too.
+validators refuse those unless they're in dev mode too. The token lasts 5
+minutes; after that `verify` raises `InvalidToken("expired")`, and step 3
+gets a new one.
 
-**5. Put it in front of an MCP server** with mcp-gatehouse:
+**5. Put it in front of an MCP server** with mcp-gatehouse, after
+`pip install "gatehouse-issuer[gatehouse]"`. `Order` and `load_order` are
+your app's own record type and loader;
+[`examples/order_desk_http/server.py`](examples/order_desk_http/server.py)
+is a complete file:
 
 ```python
 from typing import Annotated
@@ -149,7 +177,8 @@ token, and every refusal says why: `policy: has order.own.cancel; order
 
 [`examples/order_desk_http`](examples/order_desk_http) runs mcp-gatehouse's
 demo order desk over streamable HTTP on issuer tokens, with an agent backend
-working for alice:
+working for alice. The examples run from a clone, in its root, after
+`pip install -e ".[server,gatehouse]"`:
 
 ```bash
 python -m examples.order_desk_http.run --approve yes
@@ -464,6 +493,55 @@ sign in through `/authorize`, so it needs `upstream.login`. Their sessions
 last 30 minutes idle and 12 hours at most. The pages run no JavaScript,
 and every form is checked against the issuer's origin.
 
+## Embed it in your own app
+
+`gatehouse-issuer serve` is a few lines over the library. To run the issuer
+in your own process, with hooks (here `agreement_v3`, from above) and an
+audit sink in code:
+
+```python
+import logging
+import uvicorn
+from gatehouse_issuer.server import CallableSink, build_issuer, create_app, load_config
+
+config = load_config("issuer.yaml")   # load_config("issuer.yaml", dev=True) for the dev upstream
+issuer = build_issuer(config, hooks=[agreement_v3], audit=CallableSink(logging.getLogger("issuer.audit").info))
+app = create_app(issuer)              # a Starlette app
+uvicorn.run(app, host="127.0.0.1", port=8000, access_log=False, log_level="warning",
+            proxy_headers=False, server_header=False)
+```
+
+`hooks=` adds to the hooks the config names. `audit=` replaces the config's
+`audit.jsonl`: `CallableSink` hands each event to a function, and
+`JsonlSink("issuer-audit.jsonl")` appends JSON lines to a file. `store=` and
+`upstream=` take your own store and identity provider in the same way: the
+protocols are exported from `gatehouse_issuer.server`, and
+[`server/store.py`](src/gatehouse_issuer/server/store.py) says which parts of
+a store each feature needs.
+
+Those are the CLI's uvicorn settings. The access log is off because it
+records URLs, and a token must never reach a log. Proxy headers are off
+because the issuer reads `X-Forwarded-For` itself, and only from
+`trusted_proxies`. And no `Server` header names the software.
+
+Mounted under a path, `issuer:` includes the path (`https://example.com/auth`
+for `Mount("/auth", app)`), and every endpoint is below it, the metadata at
+`/auth/.well-known/oauth-authorization-server` included. RFC 8414 puts the
+metadata at `/.well-known/oauth-authorization-server/auth`, outside the
+mount, so the host app routes that path itself:
+
+```python
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
+
+async def issuer_metadata(request):
+    return JSONResponse(issuer.metadata())
+
+host = Starlette(routes=[Route("/.well-known/oauth-authorization-server/auth", issuer_metadata),
+                         Mount("/auth", app=app)])
+```
+
 ## Configuration
 
 Everything has a secure default; this is the full list.
@@ -499,7 +577,7 @@ Everything has a secure default; this is the full list.
 | `cookies.clients`, `cookies.origins` | off | cookie mode's front ends, and the origins accepted without `Sec-Fetch-Site` |
 | `revocations.enabled` | `false` | serve the revocation list at `/revocations`, for strict-mode validators |
 | `admin_ui` | `false` | the admin console at `/admin/ui/`; needs `<issuer>/admin` in `audiences`, `upstream.login`, and an https issuer |
-| `data_dir` | `.gatehouse-issuer` beside the config, or `$GATEHOUSE_ISSUER_DATA_DIR` | |
+| `data_dir` | `.gatehouse-issuer` beside the config, or `$GATEHOUSE_ISSUER_DATA_DIR` | with `--dev`, its `dev/` folder |
 | `audit.jsonl` | `-` (stdout) | |
 | `rate_limits.per_ip`, `.per_client` | 60 and 120 a minute | token buckets, per process |
 | `trusted_proxies` | `[]` | whose `X-Forwarded-For` counts |
@@ -527,6 +605,11 @@ Nothing is released yet. 0.1.0 publishes the Python and npm packages
 together. Dynamic client registration isn't planned (the MCP spec
 deprecated it). AWS KMS and Vault Transit fit the `KeyBackend` protocol
 when they're wanted.
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) sets up a dev environment, runs the
+tests and the lint, and says where things are.
 
 ## Who built this
 

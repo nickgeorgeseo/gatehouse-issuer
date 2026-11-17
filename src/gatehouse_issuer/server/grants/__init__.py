@@ -1,6 +1,7 @@
-"""``/token`` grants. Each is a :class:`GrantHandler` registered by its
-``grant_type``; phase 2 adds ``authorization_code`` by registering one
-more, without touching these or the token format."""
+"""``/token`` grants. Each is a :class:`GrantHandler` registered on the
+:class:`~..issuer.Issuer` by its ``grant_type``: the three here always, and
+``authorization_code`` when ``/authorize`` is on. A grant of your own is
+one more handler (``Issuer(grants=[...])``)."""
 
 from __future__ import annotations
 
@@ -35,7 +36,6 @@ class TokenRequest:
 
     params: Mapping[str, str]
     resources: tuple[str, ...] = ()
-    client_ip: str = "unknown"
     max_token_bytes: int | None = None
     """A smaller budget than ``tokens.max_bytes`` for this request's token:
     cookie mode's, which must fit a 4 KB cookie. Never from the form."""

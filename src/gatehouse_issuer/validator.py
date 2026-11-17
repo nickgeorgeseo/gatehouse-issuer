@@ -25,31 +25,33 @@ is exactly what the audience is there to prevent.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import time
-import urllib.parse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from ._jose import Malformed, ascii_lower, b64url_decode, es256_ok, loads_object
+from ._http import is_secure_url, issuer_url, to_thread
+from ._jose import ES256, FORBIDDEN_HEADERS, Malformed, ascii_lower, b64url_decode, es256_ok, loads_object
 from .claims import (
     ACCESS_TOKEN_TYP,
     KNOWN_CLAIMS,
+    MAX_LEEWAY,
     REQUIRED_CLAIMS,
     AuthorizationDetail,
     parse_authorization_details,
 )
-from .jwks import JWKSCache, KeySource, KeyUnavailable, UnknownKey, _is_loopback
+from .introspection import Introspector, NotActive
+from .jwks import JWKS_PATH, JWKSCache, KeySource, KeyUnavailable, UnknownKey
 from .permissions import PERMS_VERSION, MalformedPermission, PermissionSet
 from .permsets import PermissionSetCache, PermissionSetSource, PermsRef, SetsUnavailable, parse_perms_ref, resolve
+from .revocations import Refused, RevocationList
 
 __all__ = ["ConfigurationError", "InvalidToken", "TokenValidator", "VerifiedToken"]
 
-ALGORITHM = "ES256"
-_FORBIDDEN_HEADERS = ("crit", "jwk", "jku", "x5u", "x5c")
 _TYPS = (ACCESS_TOKEN_TYP, "application/" + ACCESS_TOKEN_TYP)
-_MAX_LEEWAY = 300
 _SCOPE_TOKEN = r"[\x21\x23-\x5b\x5d-\x7e]+"  # RFC 6749 §3.3
 _SCOPE = re.compile(f"{_SCOPE_TOKEN}(?: {_SCOPE_TOKEN})*")
 
@@ -99,12 +101,9 @@ class VerifiedToken:
 def _check_issuer(issuer: Any, *, dev: bool) -> str:
     if not isinstance(issuer, str) or not issuer:
         raise ConfigurationError("an issuer URL is required")
-    parts = urllib.parse.urlsplit(issuer)
-    if parts.scheme == "https" and parts.hostname:
-        return issuer
-    if parts.scheme == "http" and parts.hostname and (dev or _is_loopback(parts.hostname)):
-        return issuer
-    raise ConfigurationError(f"the issuer must be an https URL (http only to localhost, or in dev mode), not {issuer!r}")
+    if not is_secure_url(issuer, dev=dev):
+        raise ConfigurationError(f"the issuer must be an https URL (http only to localhost, or in dev mode), not {issuer!r}")
+    return issuer
 
 
 def _check_audiences(audience: Any) -> tuple[str, ...]:
@@ -115,6 +114,15 @@ def _check_audiences(audience: Any) -> tuple[str, ...]:
             "Without one, a token minted for any service would be accepted here."
         )
     return values
+
+
+@contextmanager
+def _refused(error: type[Exception], reason: str | None = None) -> Iterator[None]:
+    """Turn ``error`` into :class:`InvalidToken`, with ``reason`` or the error's own."""
+    try:
+        yield
+    except error as exc:
+        raise InvalidToken(reason if reason is not None else exc.reason) from None  # type: ignore[attr-defined]
 
 
 class TokenValidator:
@@ -131,9 +139,9 @@ class TokenValidator:
         dev: bool = False,
         max_token_bytes: int = 16 * 1024,
         clock: Callable[[], float] = time.time,
-        introspect: Any = None,
+        introspect: Introspector | None = None,
         permission_sets: PermissionSetSource | None = None,
-        revocations: Any = None,
+        revocations: RevocationList | None = None,
     ) -> None:
         """``introspect``: an :class:`~gatehouse_issuer.Introspector` for
         strict mode, where the issuer also confirms each token is still live
@@ -148,15 +156,15 @@ class TokenValidator:
         strict mode without a key (B32 to B35): tokens whose session was
         revoked, or whose client was removed, are refused within seconds.
         Off by default. It may be combined with ``introspect``, and is
-        checked first."""
+        checked first. A list given no keys of its own checks its signature
+        with this validator's."""
         self.issuer = _check_issuer(issuer, dev=dev)
         self.introspect = introspect
         if revocations is not None and getattr(revocations, "issuer", self.issuer).rstrip("/") != self.issuer.rstrip("/"):
             raise ConfigurationError("the revocation list is another issuer's")
-        self.revocations = revocations
         self.audiences = _check_audiences(audience)
-        if not isinstance(leeway, int) or not 0 <= leeway <= _MAX_LEEWAY:
-            raise ConfigurationError(f"leeway must be whole seconds between 0 and {_MAX_LEEWAY}")
+        if not isinstance(leeway, int) or not 0 <= leeway <= MAX_LEEWAY:
+            raise ConfigurationError(f"leeway must be whole seconds between 0 and {MAX_LEEWAY}")
         self.leeway = leeway
         self.dev = bool(dev)
         if type(max_token_bytes) is not int or max_token_bytes <= 0:
@@ -164,35 +172,48 @@ class TokenValidator:
         self.max_token_bytes = max_token_bytes
         self._clock = clock
         if keys is None:
-            keys = JWKSCache(jwks_url or self.issuer.rstrip("/") + "/.well-known/jwks.json", allowed_algs=(ALGORITHM,), strict=True)
+            keys = JWKSCache(jwks_url or issuer_url(self.issuer, JWKS_PATH), allowed_algs=(ES256,), strict=True)
         self.keys = keys
+        if revocations is not None:
+            revocations.lend_keys(keys)
+        self.revocations = revocations
         self._permission_sets = permission_sets
 
     # --- public --------------------------------------------------------------------
 
     def verify(self, token: str) -> VerifiedToken:
         header = self._check_shape_and_header(token)
-        try:
+        with _refused(UnknownKey, "unknown kid"), _refused(KeyUnavailable, "issuer keys unavailable"):
             key = self.keys.get(header["kid"])
-        except UnknownKey:
-            raise InvalidToken("unknown kid") from None
-        except KeyUnavailable:
-            raise InvalidToken("issuer keys unavailable") from None
         verified = self._check_claims(token, key)
         if verified.perms_ref is not None:
-            try:
+            with _refused(SetsUnavailable, "permission sets unavailable"):
                 sets = self.permission_sets.get(verified.perms_ref.v)
-            except SetsUnavailable:
-                raise InvalidToken("permission sets unavailable") from None
             verified = self._resolved(verified, sets)
         if self.revocations is not None:
-            from .revocations import Refused
-
-            try:
+            with _refused(Refused):
                 self.revocations.check(verified)
-            except Refused as exc:
-                raise InvalidToken(exc.reason) from None
-        self._strict(token, verified)
+        if self.introspect is not None:
+            with _refused(NotActive):
+                self.introspect.check(token, verified.token_id)
+        return verified
+
+    async def averify(self, token: str) -> VerifiedToken:
+        """:meth:`verify`, with every fetch off the event loop."""
+        header = self._check_shape_and_header(token)
+        with _refused(UnknownKey, "unknown kid"), _refused(KeyUnavailable, "issuer keys unavailable"):
+            key = await self.keys.aget(header["kid"])
+        verified = self._check_claims(token, key)
+        if verified.perms_ref is not None:
+            with _refused(SetsUnavailable, "permission sets unavailable"):
+                sets = await self.permission_sets.aget(verified.perms_ref.v)
+            verified = self._resolved(verified, sets)
+        if self.revocations is not None:
+            with _refused(Refused):
+                await self.revocations.acheck(verified)
+        if self.introspect is not None:
+            with _refused(NotActive):
+                await to_thread(self.introspect.check, token, verified.token_id)
         return verified
 
     @property
@@ -208,54 +229,12 @@ class TokenValidator:
 
     @staticmethod
     def _resolved(verified: VerifiedToken, sets: Mapping[str, PermissionSet]) -> VerifiedToken:
-        import dataclasses
-
         assert verified.perms_ref is not None
-        try:
+        with _refused(KeyError, "unknown permission set"):
             perms = resolve(sets, verified.perms_ref, verified.perms)
-        except KeyError:
-            raise InvalidToken("unknown permission set") from None
         return dataclasses.replace(verified, perms=perms)
 
-    def _strict(self, token: str, verified: VerifiedToken) -> None:
-        if self.introspect is None:
-            return
-        from .introspection import NotActive
-
-        try:
-            self.introspect.check(token, verified.token_id)
-        except NotActive as exc:
-            raise InvalidToken(exc.reason) from None
-
-    async def averify(self, token: str) -> VerifiedToken:
-        header = self._check_shape_and_header(token)
-        try:
-            key = await self.keys.aget(header["kid"])
-        except UnknownKey:
-            raise InvalidToken("unknown kid") from None
-        except KeyUnavailable:
-            raise InvalidToken("issuer keys unavailable") from None
-        verified = self._check_claims(token, key)
-        if verified.perms_ref is not None:
-            try:
-                sets = await self.permission_sets.aget(verified.perms_ref.v)
-            except SetsUnavailable:
-                raise InvalidToken("permission sets unavailable") from None
-            verified = self._resolved(verified, sets)
-        if self.revocations is not None:
-            from .revocations import Refused
-
-            try:
-                await self.revocations.acheck(verified)
-            except Refused as exc:
-                raise InvalidToken(exc.reason) from None
-        if self.introspect is not None:
-            from .jwks import _to_thread
-
-            await _to_thread(self._strict, token, verified)
-        return verified
-
-    # --- checks --------------------------------------------------------------------
+    # --- checks, in spec/tokens.md section 4.2's order -----------------------------------
 
     def _check_shape_and_header(self, token: Any) -> dict[str, Any]:
         if not isinstance(token, str) or not token:
@@ -266,16 +245,14 @@ class TokenValidator:
             raise InvalidToken("token too large")
         if token.count(".") != 2:
             raise InvalidToken("malformed token")
-        try:
+        with _refused(Malformed, "malformed header"):
             header = loads_object(b64url_decode(token.split(".", 1)[0]))
-        except Malformed:
-            raise InvalidToken("malformed header") from None
-        if header.get("alg") != ALGORITHM:
+        if header.get("alg") != ES256:
             raise InvalidToken("algorithm not allowed")
         typ = header.get("typ")
         if not isinstance(typ, str) or ascii_lower(typ) not in _TYPS:
             raise InvalidToken("not an access token (typ)")
-        if any(name in header for name in _FORBIDDEN_HEADERS):
+        if any(name in header for name in FORBIDDEN_HEADERS):
             raise InvalidToken("forbidden header parameter")
         if not isinstance(header.get("kid"), str) or not header["kid"]:
             raise InvalidToken("no kid")
@@ -283,30 +260,32 @@ class TokenValidator:
 
     def _check_claims(self, token: str, key: Any) -> VerifiedToken:
         now = int(self._clock())
-        signing_input, _, signature_segment = token.rpartition(".")
-        try:
-            signature = b64url_decode(signature_segment)
-        except Malformed:
-            raise InvalidToken("bad signature") from None
-        if not es256_ok(key, signing_input.encode("ascii"), signature):
-            raise InvalidToken("bad signature")
-        try:
-            claims = loads_object(b64url_decode(signing_input.split(".")[1]))
-        except Malformed:
-            raise InvalidToken("malformed token") from None
+        claims = _signed_claims(token, key)
+        _check_claim_set(claims)
+        audience = self._matched_audience(claims)
+        self._check_lifetime(claims, now)
+        perms, perms_ref = _permissions(claims)
+        details = self._optional_claims(claims)
+        frozen = _freeze(claims)
+        return VerifiedToken(
+            claims=frozen,
+            issuer=claims["iss"],
+            subject=claims["sub"],
+            client_id=claims["client_id"],
+            audience=audience,
+            session_id=claims["sid"],
+            token_id=claims["jti"],
+            expires_at=claims["exp"],
+            scopes=tuple(claims["scope"].split(" ")) if claims.get("scope") else (),
+            org=claims.get("org"),
+            act=frozen.get("act"),
+            authorization_details=details,
+            perms=perms,
+            dev="dev" in claims,
+            perms_ref=perms_ref,
+        )
 
-        if any(name not in KNOWN_CLAIMS for name in claims):
-            raise InvalidToken("unknown claim")
-        for name in REQUIRED_CLAIMS:
-            if name not in claims:
-                raise InvalidToken(f"missing claim {name}")
-        for name in ("exp", "iat", "nbf"):
-            if type(claims[name]) is not int:
-                raise InvalidToken(f"claim {name} must be an integer")
-        for name in ("sub", "jti", "client_id", "sid"):
-            if not isinstance(claims[name], str) or not claims[name]:
-                raise InvalidToken(f"claim {name} must be a non-empty string")
-
+    def _matched_audience(self, claims: Mapping[str, Any]) -> str:
         if claims["iss"] != self.issuer:
             raise InvalidToken("wrong issuer")
         aud = claims["aud"]
@@ -316,7 +295,9 @@ class TokenValidator:
         matched = next((a for a in self.audiences if a in token_audiences), None)
         if matched is None:
             raise InvalidToken("wrong audience")
+        return matched
 
+    def _check_lifetime(self, claims: Mapping[str, Any], now: int) -> None:
         if claims["nbf"] > now + self.leeway:
             raise InvalidToken("not yet valid")
         if claims["exp"] <= now - self.leeway:
@@ -326,19 +307,9 @@ class TokenValidator:
         if claims["exp"] <= claims["iat"] or claims["nbf"] > claims["exp"]:
             raise InvalidToken("inconsistent lifetime")
 
-        if type(claims["perms_v"]) is not int or claims["perms_v"] != PERMS_VERSION:
-            raise InvalidToken("unsupported perms_v")
-        try:
-            perms = PermissionSet.from_claim(claims["perms"])
-        except MalformedPermission:
-            raise InvalidToken("malformed permission") from None
-        perms_ref = None
-        if "perms_ref" in claims:
-            try:
-                perms_ref = parse_perms_ref(claims["perms_ref"])
-            except ValueError:
-                raise InvalidToken("malformed perms_ref") from None
-
+    def _optional_claims(self, claims: Mapping[str, Any]) -> tuple[AuthorizationDetail, ...] | None:
+        """Check ``scope``, ``org``, ``act``, ``authorization_details`` and
+        ``dev``; return the parsed ``authorization_details``."""
         scope = claims.get("scope")
         if scope is not None and (not isinstance(scope, str) or not _SCOPE.fullmatch(scope)):
             raise InvalidToken("malformed scope")
@@ -346,40 +317,59 @@ class TokenValidator:
         if org is not None and (not isinstance(org, str) or not org):
             raise InvalidToken("malformed org")
         act = claims.get("act")
-        if act is not None:
-            if not isinstance(act, dict) or set(act) != {"sub"} or not isinstance(act["sub"], str) or not act["sub"]:
-                # Only {"sub": ...}: a nested act (a delegation chain) is refused.
-                raise InvalidToken("malformed act")
+        # Only {"sub": ...}: a nested act (a delegation chain) is refused.
+        if act is not None and (not isinstance(act, dict) or set(act) != {"sub"} or not isinstance(act["sub"], str)
+                                or not act["sub"]):
+            raise InvalidToken("malformed act")
         details = None
         if "authorization_details" in claims:
-            try:
+            with _refused(ValueError, "malformed authorization_details"):
                 details = parse_authorization_details(claims["authorization_details"])
-            except ValueError:
-                raise InvalidToken("malformed authorization_details") from None
         if "dev" in claims:
             if claims["dev"] is not True:
                 raise InvalidToken("malformed dev claim")
             if not self.dev:
                 raise InvalidToken("dev-mode token refused outside dev mode")
+        return details
 
-        frozen = _freeze(claims)
-        return VerifiedToken(
-            claims=frozen,
-            issuer=claims["iss"],
-            subject=claims["sub"],
-            client_id=claims["client_id"],
-            audience=matched,
-            session_id=claims["sid"],
-            token_id=claims["jti"],
-            expires_at=claims["exp"],
-            scopes=tuple(scope.split(" ")) if scope else (),
-            org=org,
-            act=frozen.get("act"),
-            authorization_details=details,
-            perms=perms,
-            dev="dev" in claims,
-            perms_ref=perms_ref,
-        )
+
+def _signed_claims(token: str, key: Any) -> dict[str, Any]:
+    """The claims, once the signature over the raw text checks out."""
+    signing_input, _, signature_segment = token.rpartition(".")
+    with _refused(Malformed, "bad signature"):
+        signature = b64url_decode(signature_segment)
+    if not es256_ok(key, signing_input.encode("ascii"), signature):
+        raise InvalidToken("bad signature")
+    with _refused(Malformed, "malformed token"):
+        return loads_object(b64url_decode(signing_input.split(".")[1]))
+
+
+def _check_claim_set(claims: Mapping[str, Any]) -> None:
+    """No claim outside the format, and every required one there with its type."""
+    if any(name not in KNOWN_CLAIMS for name in claims):
+        raise InvalidToken("unknown claim")
+    for name in REQUIRED_CLAIMS:
+        if name not in claims:
+            raise InvalidToken(f"missing claim {name}")
+    for name in ("exp", "iat", "nbf"):
+        if type(claims[name]) is not int:
+            raise InvalidToken(f"claim {name} must be an integer")
+    for name in ("sub", "jti", "client_id", "sid"):
+        if not isinstance(claims[name], str) or not claims[name]:
+            raise InvalidToken(f"claim {name} must be a non-empty string")
+
+
+def _permissions(claims: Mapping[str, Any]) -> tuple[PermissionSet, PermsRef | None]:
+    """``perms`` (a version this validator speaks, every pattern parsing) and ``perms_ref``."""
+    if type(claims["perms_v"]) is not int or claims["perms_v"] != PERMS_VERSION:
+        raise InvalidToken("unsupported perms_v")
+    with _refused(MalformedPermission, "malformed permission"):
+        perms = PermissionSet.from_claim(claims["perms"])
+    perms_ref = None
+    if "perms_ref" in claims:
+        with _refused(ValueError, "malformed perms_ref"):
+            perms_ref = parse_perms_ref(claims["perms_ref"])
+    return perms, perms_ref
 
 
 def _freeze(value: Any) -> Any:

@@ -21,6 +21,7 @@ cookie is ignored.
 
 from __future__ import annotations
 
+import json
 from http.cookies import CookieError, SimpleCookie
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 
@@ -94,7 +95,7 @@ class CookieBearer:
         try:
             check_csrf(scope.get("method", "GET"), headers, self.origins)
         except CsrfRefused as exc:
-            body = ('{"error": "invalid_request", "error_description": "' + exc.reason + '"}').encode()
+            body = json.dumps({"error": "invalid_request", "error_description": exc.reason}).encode()
             await send({"type": "http.response.start", "status": 403,
                         "headers": [(b"content-type", b"application/json"),
                                     (b"content-length", str(len(body)).encode())]})

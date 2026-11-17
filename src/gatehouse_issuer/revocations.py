@@ -25,26 +25,29 @@ issuer answers again. ``spec/tokens.md`` section 4.6 is the format.
 
 from __future__ import annotations
 
+import functools
 import http.client
 import threading
 import time
 import urllib.error
-import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
 
-from ._jose import Malformed, b64url_decode, es256_ok, loads_object
-from .jwks import JWKSCache, KeySource, KeyUnavailable, UnknownKey, check_fetch_url
+from ._http import Fetch, check_fetch_url, check_positive, issuer_url, to_thread
+from ._http import fetch as fetch_list
+from ._jose import ES256, FORBIDDEN_HEADERS, Malformed, b64url_decode, es256_ok, loads_object
+from .claims import MAX_LEEWAY
+from .jwks import JWKS_PATH, JWKSCache, KeySource, KeyUnavailable, UnknownKey
+
+if TYPE_CHECKING:
+    from .validator import VerifiedToken
 
 __all__ = ["REVOCATIONS_PATH", "REVOCATIONS_TYP", "Refused", "RevocationList", "Revocations", "parse_revocation_list"]
 
 REVOCATIONS_PATH = "/revocations"
 REVOCATIONS_TYP = "revocations+jwt"
-_FORBIDDEN_HEADERS = ("crit", "jwk", "jku", "x5u", "x5c")
 _MAX_LIST = 2 * 1024 * 1024
 _MAX_STALE = 60
-
-Fetcher = Callable[[str, float, int], bytes]
 
 
 class Refused(Exception):
@@ -81,9 +84,9 @@ def parse_revocation_list(text: str, *, issuer: str, keys: KeySource, now: int, 
         payload_bytes = b64url_decode(body)
     except Malformed:
         raise ValueError("not strict base64url or JSON") from None
-    if header.get("alg") != "ES256" or header.get("typ") != REVOCATIONS_TYP:
+    if header.get("alg") != ES256 or header.get("typ") != REVOCATIONS_TYP:
         raise ValueError("not a revocation list")
-    if any(name in header for name in _FORBIDDEN_HEADERS):
+    if any(name in header for name in FORBIDDEN_HEADERS):
         raise ValueError("forbidden header parameter")
     kid = header.get("kid")
     if not isinstance(kid, str) or not kid:
@@ -113,19 +116,6 @@ def parse_revocation_list(text: str, *, issuer: str, keys: KeySource, now: int, 
     return Revocations(iat, since, frozenset(sids), dict(clients))
 
 
-def _fetch(url: str, timeout: float, max_bytes: int) -> bytes:
-    from .jwks import _OPENER
-
-    request = urllib.request.Request(url, headers={"Accept": "application/jwt", "User-Agent": "gatehouse-issuer"})
-    with _OPENER.open(request, timeout=timeout) as response:
-        if response.status != 200:
-            raise OSError(f"revocation list fetch returned {response.status}")
-        body = response.read(max_bytes + 1)
-    if len(body) > max_bytes:
-        raise OSError("revocation list too large")
-    return body
-
-
 class RevocationList:
     """The issuer's revocation list, polled. One instance per issuer; it can
     be shared by every validator of that issuer. Safe across threads.
@@ -145,34 +135,47 @@ class RevocationList:
         leeway: int = 30,
         timeout: float = 5,
         max_bytes: int = _MAX_LIST,
-        fetch: Fetcher | None = None,
+        fetch: Fetch | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        """``keys``: what the list's signature is checked with. Left out, a
+        :class:`~gatehouse_issuer.TokenValidator` given this list lends it
+        its own keys, so the two share one JWKS cache; a list that never
+        meets a validator fetches the issuer's JWKS itself."""
         if not 0 < max_stale <= _MAX_STALE:
             raise ValueError(f"max_stale must be more than 0 and at most {_MAX_STALE} seconds: a list older than that "
                              "defeats strict mode")
         if not 0 < poll_seconds < max_stale:
             raise ValueError("poll_seconds must be more than 0 and less than max_stale")
-        if type(leeway) is not int or not 0 <= leeway <= 300:
-            raise ValueError("leeway must be whole seconds between 0 and 300")
-        from .jwks import check_positive
-
+        if type(leeway) is not int or not 0 <= leeway <= MAX_LEEWAY:
+            raise ValueError(f"leeway must be whole seconds between 0 and {MAX_LEEWAY}")
         check_positive("timeout", timeout)
         check_positive("max_bytes", max_bytes)
         self.issuer = issuer
-        self.url = check_fetch_url(url or issuer.rstrip("/") + REVOCATIONS_PATH)
-        self.keys: KeySource = keys or JWKSCache(issuer.rstrip("/") + "/.well-known/jwks.json", strict=True)
+        self.url = check_fetch_url(url or issuer_url(issuer, REVOCATIONS_PATH))
+        self._keys: KeySource | None = keys
         self._max_stale = max_stale
         self._poll = poll_seconds
         self._leeway = leeway
         self._timeout = timeout
         self._max_bytes = max_bytes
-        self._fetch = fetch or _fetch
+        self._fetch = fetch or functools.partial(fetch_list, accept="application/jwt")
         self._clock = clock
         self._cond = threading.Condition()
         self._current: Revocations | None = None
         self._last_attempt: float | None = None
         self._fetching = False
+
+    @property
+    def keys(self) -> KeySource:
+        if self._keys is None:
+            self._keys = JWKSCache(issuer_url(self.issuer, JWKS_PATH), strict=True)
+        return self._keys
+
+    def lend_keys(self, keys: KeySource) -> None:
+        """Check the list with ``keys`` (a validator's), unless it already has its own."""
+        if self._keys is None:
+            self._keys = keys
 
     def _usable(self, now: float) -> bool:
         return self._current is not None and now - self._current.issued_at <= self._max_stale
@@ -181,13 +184,13 @@ class RevocationList:
         now = self._clock()
         try:
             text = self._fetch(self.url, self._timeout, self._max_bytes).decode("ascii")
-            fresh = parse_revocation_list(text.strip(" \t\r\n"), issuer=self.issuer, keys=self.keys, now=int(now),
-                                          leeway=self._leeway)
+            fetched = parse_revocation_list(text.strip(" \t\r\n"), issuer=self.issuer, keys=self.keys, now=int(now),
+                                            leeway=self._leeway)
         except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
             return
         with self._cond:
-            if self._current is None or fresh.issued_at >= self._current.issued_at:
-                self._current = fresh
+            if self._current is None or fetched.issued_at >= self._current.issued_at:
+                self._current = fetched
 
     def current(self) -> Revocations:
         """The newest good list, fetching one when it's due: every
@@ -204,8 +207,8 @@ class RevocationList:
                         return self._current  # type: ignore[return-value]
                     self._cond.wait(self._timeout + 1)
                     continue
-                since = None if self._last_attempt is None else now - self._last_attempt
-                if since is not None and since < (self._poll if usable else 1.0):
+                since_attempt = None if self._last_attempt is None else now - self._last_attempt
+                if since_attempt is not None and since_attempt < (self._poll if usable else 1.0):
                     if usable:
                         return self._current  # type: ignore[return-value]
                     raise Refused("revocation list unavailable")
@@ -223,10 +226,9 @@ class RevocationList:
                 return self._current  # type: ignore[return-value]
         raise Refused("revocation list unavailable")
 
-    def check(self, verified: Any) -> None:
-        """Refuse ``verified`` (a :class:`~gatehouse_issuer.VerifiedToken`)
-        if the list names its session, or its client as removed since it
-        was issued."""
+    def check(self, verified: VerifiedToken) -> None:
+        """Refuse ``verified`` if the list names its session, or its client
+        as removed since it was issued."""
         revocations = self.current()
         if verified.claims["iat"] < revocations.since:
             # Revoked before the list begins would no longer be named: the token can't be cleared.
@@ -237,7 +239,5 @@ class RevocationList:
         if removed is not None and verified.claims["iat"] <= removed:
             raise Refused("client removed")
 
-    async def acheck(self, verified: Any) -> None:
-        from .jwks import _to_thread
-
-        await _to_thread(self.check, verified)
+    async def acheck(self, verified: VerifiedToken) -> None:
+        await to_thread(self.check, verified)

@@ -14,6 +14,17 @@ Bun. It's ESM only; Node 22.12+ can `require()` it.
 
 > Not on npm yet: it's published with gatehouse-issuer 0.1.0.
 
+Until then, build it in a clone and depend on the folder:
+
+```bash
+git clone https://github.com/nickgeorgeseo/gatehouse-issuer
+cd gatehouse-issuer/js && npm ci --ignore-scripts && npm run build   # writes dist/
+cd /path/to/your-app && npm install /path/to/gatehouse-issuer/js
+```
+
+npm links the folder rather than copying it, so your app picks up the next
+`npm run build` there.
+
 ## Validate a token
 
 ```ts
@@ -39,6 +50,14 @@ It holds no secret. Keys come from `<issuer>/.well-known/jwks.json`. They're
 cached for 5 minutes, refetched on an unknown `kid` at most every 30 s, and
 the last good keys stay in use for up to 24 h while the issuer can't be
 reached.
+
+A `--dev` issuer, like the one in the
+[quickstart](../README.md#five-minute-quickstart), marks every token
+`"dev": true`, and the validator refuses those unless it's in dev mode too:
+
+```ts
+new TokenValidator({ issuer: "http://localhost:8000", audience: "http://localhost:9000/mcp", dev: true });
+```
 
 ## Strict mode
 

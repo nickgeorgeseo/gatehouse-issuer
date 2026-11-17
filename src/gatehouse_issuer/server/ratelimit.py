@@ -1,8 +1,9 @@
-"""Token buckets for ``/token`` and ``/revoke``, per client and per IP.
+"""Token buckets, per client and per IP, for every endpoint that takes a
+form: ``/token``, ``/revoke``, ``/introspect``, cookie mode, ``/authorize``
+and the admin UI.
 
 Counted in this process. Replicas each keep their own counts, so the
-effective limit is the per-replica limit times the replica count; shared
-limits need a shared store, which comes with phase 2's Redis option.
+effective limit is the per-replica limit times the replica count.
 """
 
 from __future__ import annotations
