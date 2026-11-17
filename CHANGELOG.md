@@ -29,8 +29,9 @@ Phase 3 of [`docs/design.md`](docs/design.md), built to decisions B26 to B49.
   revoked, and the clients and agents removed from the config, within the
   longest token lifetime.
   `TokenValidator(..., revocations=RevocationList(issuer))` polls it every
-  5 s and refuses those tokens. With no list newer than `max_stale` (30 s),
-  it refuses every token. When the config changes, the issuer now revokes
+  5 s and refuses those tokens. The list says where it begins, and a token
+  issued before then is refused, whatever the validator's leeway or clock.
+  With no list newer than `max_stale` (30 s), it refuses every token. When the config changes, the issuer now revokes
   the live sessions of members removed from the YAML, and of clients the
   `client_metadata` policy no longer accepts.
 - **Permission sets by reference**, for tokens too big to carry them. Mark
@@ -50,6 +51,10 @@ Phase 3 of [`docs/design.md`](docs/design.md), built to decisions B26 to B49.
 - The Docker image takes `--build-arg EXTRAS=server,postgres,gcp-kms`.
 - Fixed: a JWKS with a key whose point isn't on the curve raised PyJWT's
   `InvalidKeyError` instead of skipping that key.
+- A JWKS key with a coordinate at or above P-256's field prime is skipped,
+  as WebCrypto does. `/introspect` reports what a token by reference
+  allows, with its `perms_ref`. Numeric settings that would switch a check
+  off (NaN, infinity) are refused.
 - The store moves to schema 3 in place (SQLite from 1 or 2, Postgres from 2).
 
 ## Unreleased: phase 2

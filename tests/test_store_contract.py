@@ -157,6 +157,16 @@ def test_removed_clients_and_agents(store):
     assert store.removed_principals(0) == {}, "dropped once no token from before can be live"
 
 
+def test_a_removal_and_a_re_add_in_the_same_second(store):
+    """One replica removes X while another, on the old config, still names it:
+    a later removal must still be seen."""
+    store.reconcile_principals({"x": "client"}, now=NOW, prune_before=0)
+    store.reconcile_principals({}, now=NOW + 200, prune_before=0)
+    store.reconcile_principals({"x": "client"}, now=NOW + 200, prune_before=0)
+    store.reconcile_principals({}, now=NOW + 300, prune_before=0)
+    assert store.removed_principals(0) == {"x": NOW + 300}
+
+
 # --- what only a shared database shows -------------------------------------------------------
 
 

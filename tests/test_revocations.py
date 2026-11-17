@@ -29,10 +29,11 @@ class Clock:
         return self.now
 
 
-def signed_list(minter, *, iat=None, sids=None, clients=None, header=None, **extra):
+def signed_list(minter, *, iat=None, since=None, sids=None, clients=None, header=None, **extra):
     now = int(time.time()) if iat is None else iat
-    payload = {"iss": V_ISSUER, "iat": now, "sids": [] if sids is None else sids,
-               "clients": {} if clients is None else clients, **extra}
+    begins = (now if isinstance(now, int) else int(time.time())) - 330
+    payload = {"iss": V_ISSUER, "iat": now, "since": begins if since is None else since,
+               "sids": [] if sids is None else sids, "clients": {} if clients is None else clients, **extra}
     payload = {k: v for k, v in payload.items() if v is not ...}
     return sign_jwt({"typ": REVOCATIONS_TYP, **(header or {})}, payload, ring=minter.ring, now=int(time.time()))
 
@@ -60,6 +61,9 @@ def test_a_good_list_parses(minter):
     lambda m: signed_list(m, clients=["bot"]),
     lambda m: signed_list(m, iat=int(time.time()) + 120),
     lambda m: signed_list(m, iat=...),
+    lambda m: signed_list(m, since=...),
+    lambda m: signed_list(m, since=int(time.time()) + 1),
+    lambda m: signed_list(m, since="0"),
     lambda m: signed_list(m, header={"jku": "https://evil.example.com"}),
     lambda m: signed_list(m).rsplit(".", 1)[0] + "." + b64url(b"\0" * 64),
     lambda m: m.raw({"alg": "none", "typ": REVOCATIONS_TYP, "kid": "x"}, {"iss": V_ISSUER}),
@@ -92,12 +96,14 @@ class Served:
         self.minter, self.clock, self.calls, self.down = minter, clock, 0, False
         self.sids: list[str] = []
         self.clients: dict[str, int] = {}
+        self.since: int | None = None
 
     def __call__(self, url, timeout, max_bytes):
         self.calls += 1
         if self.down:
             raise OSError("down")
-        return signed_list(self.minter, iat=int(self.clock.now), sids=self.sids, clients=self.clients).encode()
+        return signed_list(self.minter, iat=int(self.clock.now), since=self.since, sids=self.sids,
+                           clients=self.clients).encode()
 
 
 def strict(minter, clock=None, **kwargs):
@@ -206,6 +212,20 @@ def test_a_removed_clients_older_tokens_are_refused_and_newer_ones_pass(minter):
     assert v.verify(minter.token(iat=now + 1, nbf=now + 1)), "issued after the client was back"
 
 
+def test_a_token_older_than_the_list_is_refused(minter):
+    """However long the validator's leeway, a token issued before the list
+    begins can't be cleared by it: its session might have dropped off."""
+    rl, served, clock = strict(minter)
+    now = int(clock.now)
+    served.since = now - 330
+    v = TokenValidator(V_ISSUER, V_MCP, keys=minter.keys, revocations=rl, leeway=300, clock=clock)
+    old = minter.token(iat=now - 400, nbf=now - 400, exp=now - 100)  # expired 100 s ago: inside 300 s of leeway
+    with pytest.raises(InvalidToken) as info:
+        v.verify(old)
+    assert info.value.reason == "older than the revocation list"
+    assert v.verify(minter.token(iat=now - 330, nbf=now - 330, exp=now + 10)), "issued at since: covered"
+
+
 def test_async_check(minter):
     rl, served, _ = strict(minter)
     served.sids = ["s-1"]
@@ -289,6 +309,11 @@ def test_reuse_detection_is_listed(h):
                                                                                        refresh_grace_seconds=0))
     assert h.refresh(first["refresh_token"]).status_code == 400
     assert sid in listed(h).sids
+
+
+def test_the_list_begins_one_token_lifetime_plus_leeway_ago(h):
+    got = listed(h)
+    assert got.issued_at - got.since == 330
 
 
 def test_old_revocations_drop_off_the_list(tmp_path):

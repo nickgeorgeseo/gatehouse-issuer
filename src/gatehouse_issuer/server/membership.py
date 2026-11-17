@@ -502,6 +502,8 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         _id(agent_id, "agents")
         if agent_id in clients:
             raise ConfigError(f"{where}: an agent and a client can't share the ID {agent_id!r}")
+        if agent_id in RESERVED_CLIENT_IDS:
+            raise ConfigError(f"{where}: {agent_id!r} is reserved for the issuer's own admin UI")
         entry = _mapping(entry, where)
         _only(entry, {"audience", "resources", "ceiling", "scopes", "jwk", "jwks", "jwks_url"}, where)
         audience = entry.get("audience")

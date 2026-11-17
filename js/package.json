@@ -45,7 +45,7 @@
     "prepack": "npm run build"
   },
   "peerDependencies": {
-    "@modelcontextprotocol/server": "^2.3.0"
+    "@modelcontextprotocol/server": "^2.4.0"
   },
   "peerDependenciesMeta": {
     "@modelcontextprotocol/server": {

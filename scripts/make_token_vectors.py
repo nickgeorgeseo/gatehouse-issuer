@@ -34,6 +34,22 @@ NOW = 1_767_225_600  # 2026-01-01T00:00:00Z
 N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551  # the order of P-256
 MAX_SAFE = 2**53 - 1
 
+P256 = 2**256 - 2**224 + 2**192 + 2**96 - 1
+_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+
+
+def _small_point() -> tuple[int, int]:
+    """A point on P-256 with a small x, so x + p still fits in 32 bytes."""
+    for x in range(1, 1000):
+        rhs = (x**3 - 3 * x + _B) % P256
+        y = pow(rhs, (P256 + 1) // 4, P256)
+        if y * y % P256 == rhs:
+            return x, y
+    raise AssertionError("no small point")
+
+
+SMALL_X, SMALL_Y = _small_point()
+
 MAIN = generate_es256()
 SECOND = generate_es256()
 NO_USE = generate_es256()
@@ -72,6 +88,7 @@ JWKS = {
         skipped("x-padded", base=MAIN, x=public_jwk(MAIN)["x"] + "="),
         skipped("x-31-bytes", x=b64url(b"\x07" * 31)),
         skipped("off-curve", x=b64url((1).to_bytes(32, "big")), y=b64url((1).to_bytes(32, "big"))),
+        skipped("x-not-reduced", x=b64url((SMALL_X + P256).to_bytes(32, "big")), y=b64url(SMALL_Y.to_bytes(32, "big"))),
         {"kty": "EC", "crv": "P-256", **{k: public_jwk(MAIN)[k] for k in ("x", "y")}},
         "not an object",
     ]
@@ -346,7 +363,8 @@ def build() -> None:
 
     # --- 10: the key ---------------------------------------------------------------------------------------------------
     refuse("kid-unknown", token(header(kid="nope")), "unknown kid", "No published key has this kid.")
-    for kid in ("duplicate", "use-enc", "has-d", "p-384", "alg-es384", "kty-rsa", "x-padded", "x-31-bytes", "off-curve"):
+    for kid in ("duplicate", "use-enc", "has-d", "p-384", "alg-es384", "kty-rsa", "x-padded", "x-31-bytes", "off-curve",
+                "x-not-reduced"):
         refuse(f"kid-skipped-{kid}", token(header(kid=kid)), "unknown kid", f"The JWKS entry {kid!r} is skipped.")
 
     # --- 11: the signature -----------------------------------------------------------------------------------------------
@@ -577,8 +595,11 @@ def build() -> None:
            "Without the document, no set can be known.")
 
     # --- the revocation list (section 4.6) --------------------------------------------------------------------------
-    def revocations(iat: int = NOW, sids: Any = ("s-other",), clients: Any = None, h: Any = None, **payload: Any) -> str:
-        body = {"iss": ISSUER, "iat": iat, "sids": list(sids) if isinstance(sids, tuple) else sids,
+    def revocations(iat: int = NOW, sids: Any = ("s-other",), clients: Any = None, h: Any = None, since: Any = None,
+                    **payload: Any) -> str:
+        begins = (iat if isinstance(iat, int) else NOW) - 330
+        body = {"iss": ISSUER, "iat": iat, "since": begins if since is None else since,
+                "sids": list(sids) if isinstance(sids, tuple) else sids,
                 "clients": {"other": NOW} if clients is None else clients, **payload}
         body = {k: v for k, v in body.items() if v is not ...}
         head = {"alg": "ES256", "typ": "revocations+jwt", "kid": KIDS["main"], **(h or {})}
@@ -618,6 +639,9 @@ def build() -> None:
         ("other-issuer", revocations(iss="https://evil.example.com")),
         ("extra-member", revocations(x=1)),
         ("missing-clients", revocations(clients=...)),
+        ("missing-since", revocations(since=...)),
+        ("since-after-iat", revocations(since=NOW + 1)),
+        ("since-string", revocations(since=str(NOW - 330))),
         ("duplicate-sids", revocations(sids=("s-1", "s-1"))),
         ("empty-sid", revocations(sids=("",))),
         ("sids-string", revocations(sids="s-1")),
@@ -636,6 +660,16 @@ def build() -> None:
     refuse("revocations-bad-signature", token(), "revocation list unavailable",
            "A list not signed by the issuer's key.",
            validator=strict(f"{h_}.{b_}." + b64url(es256_sign(OTHER, f"{h_}.{b_}".encode()))))
+    old = token(c=claims(iat=NOW - 400, nbf=NOW - 400, exp=NOW - 100))
+    refuse("revocations-older-than-the-list", old, "older than the revocation list",
+           "Expired 100 s ago but inside a 300 s leeway, and issued before the list begins: it can't be cleared.",
+           validator=strict(revocations(), leeway=300))
+    accept("accept-revocations-list-reaches-back", old,
+           "The same token, against a list that begins before it was issued.",
+           validator=strict(revocations(since=NOW - 400), leeway=300))
+    refuse("order-older-before-session", old, "older than the revocation list",
+           "Being older than the list is checked before the session.",
+           validator=strict(revocations(sids=("s-1",)), leeway=300))
     refuse("order-session-before-client", token(), "session revoked", "The session is checked before the client.",
            validator=strict(revocations(sids=("s-1",), clients={"web": NOW})))
     refuse("order-dev-before-revocations", token(c=claims(dev=True)), "dev-mode token refused outside dev mode",

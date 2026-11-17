@@ -25,6 +25,8 @@ export class Refused extends Error {
 
 export interface Revocations {
   issuedAt: number;
+  /** Everything revoked at or after this is listed; a token issued before it is refused. */
+  since: number;
   sids: ReadonlySet<string>;
   /** Client or agent ID → when it was removed. */
   clients: ReadonlyMap<string, number>;
@@ -60,18 +62,19 @@ export async function parseRevocationList(text: string, options: { issuer: strin
     throw error;
   }
   const names = Object.keys(claims);
-  if (names.length !== 4 || !["iss", "iat", "sids", "clients"].every((n) => hasOwn(claims, n)) || claims["iss"] !== options.issuer) {
+  if (names.length !== 5 || !["iss", "iat", "since", "sids", "clients"].every((n) => hasOwn(claims, n)) || claims["iss"] !== options.issuer) {
     throw new TypeError("not this issuer's list");
   }
-  const { iat, sids, clients } = claims as { iat: unknown; sids: unknown; clients: unknown };
+  const { iat, since, sids, clients } = claims as { iat: unknown; since: unknown; sids: unknown; clients: unknown };
   if (typeof iat !== "number" || !Number.isInteger(iat) || iat > options.now + leeway) throw new TypeError("issued in the future");
+  if (typeof since !== "number" || !Number.isInteger(since) || since > iat) throw new TypeError("since is when the list begins, no later than iat");
   if (!Array.isArray(sids) || !sids.every((s) => typeof s === "string" && s.length > 0) || new Set(sids).size !== sids.length) {
     throw new TypeError("sids is an array of distinct session IDs");
   }
   if (!isObject(clients) || !Object.entries(clients).every(([c, at]) => c.length > 0 && typeof at === "number" && Number.isInteger(at))) {
     throw new TypeError("clients maps IDs to when they were removed");
   }
-  return { issuedAt: iat, sids: new Set(sids as string[]), clients: new Map(Object.entries(clients) as [string, number][]) };
+  return { issuedAt: iat, since, sids: new Set(sids as string[]), clients: new Map(Object.entries(clients) as [string, number][]) };
 }
 
 export interface RevocationListOptions {
@@ -182,9 +185,11 @@ export class RevocationList {
   /** Refuse a verified token whose session is listed, or whose client was removed since it was issued. */
   async check(verified: Checkable): Promise<void> {
     const list = await this.current();
+    const iat = verified.claims.iat;
+    // Revoked before the list begins would no longer be named: such a token can't be cleared.
+    if (typeof iat !== "number" || iat < list.since) throw new Refused("older than the revocation list");
     if (list.sids.has(verified.sessionId)) throw new Refused("session revoked");
     const removed = list.clients.get(verified.clientId);
-    const iat = verified.claims.iat;
     if (removed !== undefined && typeof iat === "number" && iat <= removed) throw new Refused("client removed");
   }
 }

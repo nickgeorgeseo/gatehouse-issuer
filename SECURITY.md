@@ -38,7 +38,7 @@ the reasons [`spec/tokens.md`](spec/tokens.md) gives. Both languages pass
 | Dev mode | the token carries `"dev": true` and the validator isn't in dev mode |
 | Parsing | a segment isn't strict base64url (RFC 7515: no padding, no `+` or `/`, canonical bits), or the header or claims aren't I-JSON (RFC 7493) with integer-only numbers: no duplicate names, no `NaN`, no `1.0`, no lone surrogates |
 | Permission sets by reference | with `perms_ref`: the document for its version can't be fetched, doesn't hash to the version, or doesn't name every set the token does. The token then allows only what both the named sets and its inline `perms` allow |
-| Strict mode, by revocation list | the list names the token's session, or its client as removed at or after the token was issued, or the newest good list is older than `max_stale` (30 s, at most 60) |
+| Strict mode, by revocation list | the list names the token's session, or its client as removed at or after the token was issued; the token was issued before the list begins (`since`), so a revocation older than the list can't be missed whatever the validator's leeway or clock; or the newest good list is older than `max_stale` (30 s, at most 60) |
 
 **By the issuer**, on every request to `/token`:
 
@@ -115,7 +115,9 @@ by `client_metadata` for that audience.
 **At `/revocations`:** the list is signed with the issuer's own key and
 `typ: revocations+jwt`, so a list can't pass as an access token or the
 reverse. It names sessions by their random `sid` and clients and agents by
-ID, and nothing else; it's public, and the same for everyone. A validator
+ID, and nothing else; it's public, and the same for everyone. It says
+where it begins (`since`), and a validator refuses tokens issued before
+then. A validator
 checks its signature, issuer and age, and treats a list that doesn't check
 out as one it never got.
 
@@ -125,8 +127,10 @@ document, and the signed token names it, so a validator needs no other
 signature to know the document is the issuer's.
 
 **At `/admin/ui/`:** the same checks as the admin API, made by the same
-code (`AdminService`), plus `policy.any.read` for the policy view and
-`key.any.read` for the keys view. The token and refresh token sit in
+code (`AdminService`). Its built-in client, `gatehouse-issuer-admin`, gets
+tokens only through `/authorize` with PKCE (the ID-token exchange refuses
+it), and no YAML client, agent or cookie-mode client can take its ID. The
+policy view needs `policy.any.read` and the keys view `key.any.read`. The token and refresh token sit in
 `HttpOnly`, `Secure`, `SameSite=Strict` cookies scoped to `/admin/ui`. The
 pending sign-in is bound to the browser that started it by a `SameSite=Lax`
 cookie holding its `state` and PKCE verifier, and the callback checks

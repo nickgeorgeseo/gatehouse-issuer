@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import re
 import threading
@@ -212,8 +213,11 @@ class PermissionSetCache:
         fetch: Fetcher | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        from .jwks import check_fetch_url
+        from .jwks import check_fetch_url, check_positive
 
+        for name, value, zero in (("timeout", timeout, False), ("max_bytes", max_bytes, False),
+                                  ("max_entries", max_entries, False), ("retry_seconds", retry_seconds, True)):
+            check_positive(name, value, zero=zero)
         self.base_url = check_fetch_url(base_url or issuer.rstrip("/") + PERMISSION_SETS_PATH)
         if not self.base_url.endswith("/"):
             self.base_url += "/"
@@ -241,9 +245,10 @@ class PermissionSetCache:
         # Fetched outside the lock, so a slow issuer doesn't hold up versions already kept.
         try:
             sets = parse_document(self._fetch(self.base_url + version, self._timeout, self._max_bytes), version)
-        except (OSError, ValueError, urllib.error.URLError, SetsUnavailable):
+        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException, SetsUnavailable):
             with self._lock:
-                self._failed[version] = now
+                # Timed from when it failed, so a fetch that hung for its whole timeout still waits out the retry.
+                self._failed[version] = self._clock()
                 while len(self._failed) > self._max_entries:
                     self._failed.pop(next(iter(self._failed)))
             raise SetsUnavailable("the document couldn't be fetched") from None

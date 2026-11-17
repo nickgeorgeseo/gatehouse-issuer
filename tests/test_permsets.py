@@ -164,6 +164,29 @@ def test_the_cache_keeps_only_so_many_versions():
     assert len(cache._sets) == 3
 
 
+def test_the_retry_wait_starts_when_a_fetch_fails():
+    version, _ = doc({"a": ["*"]})
+    clock = FakeClock()
+    calls = []
+
+    def hangs(url, timeout, max_bytes):
+        calls.append(url)
+        clock.now += 5  # its whole timeout
+        raise OSError("timed out")
+
+    cache = PermissionSetCache("https://auth.example.com", fetch=hangs, clock=clock, retry_seconds=5)
+    for _ in range(2):
+        with pytest.raises(SetsUnavailable):
+            cache.get(version)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("kwargs", [{"timeout": float("nan")}, {"max_bytes": 0}, {"retry_seconds": float("inf")}])
+def test_settings_that_would_switch_a_check_off_are_refused(kwargs):
+    with pytest.raises(ValueError):
+        PermissionSetCache("https://auth.example.com", **kwargs)
+
+
 def test_the_cache_fetches_over_https_only():
     with pytest.raises(ValueError):
         PermissionSetCache("http://auth.example.com")
@@ -410,6 +433,21 @@ def test_versions_unused_past_every_tokens_life_are_dropped(big):
     assert store.permission_sets(v2) == b2
     store.put_permission_sets(v2, b2, now=now - 900, prune_before=now - 500)
     assert store.permission_sets(v2) == b2, "an older touch never moves last use back"
+
+
+def test_introspection_reports_what_a_referencing_token_allows(tmp_path):
+    from .server_support import ASSERTION
+
+    h = make_big(tmp_path, change=lambda raw: raw["clients"]["billing"].__setitem__("introspects", [API]))
+    token = h.sign_in(resource=API).json()["access_token"]
+    assert claims_of(token)["perms"] == ["*"]
+    r = h.post("/introspect", {"token": token, "client_assertion_type": ASSERTION,
+                               "client_assertion": h.assertion("billing")})
+    body = r.json()
+    assert body["active"] is True
+    assert body["perms_ref"] == claims_of(token)["perms_ref"]
+    perms = PermissionSet.from_claim(body["perms"])
+    assert perms.allows("r001.own.read.f001") and not perms.allows("anything.any.at"), "not the ceiling"
 
 
 def test_the_issuer_validates_its_own_referencing_tokens(big):

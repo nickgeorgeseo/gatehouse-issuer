@@ -144,7 +144,7 @@ test("the retry wait starts when a fetch fails, not when it began", async () => 
 test("a revocation list that starts with a byte-order mark is refused", async () => {
   const key = await signer();
   const clock = new FakeClock();
-  const list = await sign(key, { typ: "revocations+jwt" }, { iss: ISSUER, iat: clock.now, sids: [], clients: {} });
+  const list = await sign(key, { typ: "revocations+jwt" }, { iss: ISSUER, iat: clock.now, since: clock.now - 330, sids: [], clients: {} });
   const rl = new RevocationList(ISSUER, {
     keys: new StaticKeys({ keys: [key.jwk] }), clock: clock.read,
     fetch: async () => new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(list)]),

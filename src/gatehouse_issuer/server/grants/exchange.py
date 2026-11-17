@@ -30,8 +30,8 @@ from ...permissions import PermissionSet
 from ...validator import InvalidToken
 from ..admission import Reject, run_hooks
 from ..client_auth import AssertionRejected
-from ..errors import OAuthError, access_denied, invalid_client, invalid_grant, invalid_request
-from ..membership import PublicClient
+from ..errors import OAuthError, access_denied, invalid_client, invalid_grant, invalid_request, unauthorized_client
+from ..membership import RESERVED_CLIENT_IDS, PublicClient
 from ..upstream import UpstreamRejected
 from ..permsets import PermsBasis
 from . import ACCESS_TOKEN_TYPE, ID_TOKEN_TYPE, JWT_TOKEN_TYPE, TOKEN_EXCHANGE, TokenRequest
@@ -73,6 +73,10 @@ class TokenExchangeGrant:
         client = directory.client(client_id)
         if not isinstance(client, PublicClient):
             raise invalid_client("unknown client, or not a public client", audit_reason="not a public client")
+        if client_id in RESERVED_CLIENT_IDS:
+            # The admin UI's tokens come only from /authorize with PKCE, into its cookies (B42).
+            raise unauthorized_client("this client signs in only at /authorize").with_audit(
+                grant="id_token", client_id=client_id)
         audit = {"grant": "id_token", "client_id": client_id}
         target = issuer.target(request, client.audiences, audit)
         scope = issuer.grant_scope(request.get("scope"), client.scopes, audit)

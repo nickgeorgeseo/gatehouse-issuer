@@ -25,6 +25,7 @@ issuer answers again. ``spec/tokens.md`` section 4.6 is the format.
 
 from __future__ import annotations
 
+import http.client
 import threading
 import time
 import urllib.error
@@ -60,6 +61,8 @@ class Revocations:
     """One list that checked out."""
 
     issued_at: int
+    since: int
+    """Everything revoked at or after this is listed; a token issued before it is refused."""
     sids: frozenset[str]
     clients: Mapping[str, int]
     """Client or agent ID → when it was removed."""
@@ -95,17 +98,19 @@ def parse_revocation_list(text: str, *, issuer: str, keys: KeySource, now: int, 
         claims = loads_object(payload_bytes)
     except Malformed:
         raise ValueError("not strict JSON") from None
-    if set(claims) != {"iss", "iat", "sids", "clients"} or claims["iss"] != issuer:
+    if set(claims) != {"iss", "iat", "since", "sids", "clients"} or claims["iss"] != issuer:
         raise ValueError("not this issuer's list")
-    iat, sids, clients = claims["iat"], claims["sids"], claims["clients"]
+    iat, since, sids, clients = claims["iat"], claims["since"], claims["sids"], claims["clients"]
     if type(iat) is not int or iat > now + leeway:
         raise ValueError("issued in the future")
+    if type(since) is not int or since > iat:
+        raise ValueError("since is when the list begins, no later than iat")
     if not isinstance(sids, list) or not all(isinstance(s, str) and s for s in sids) or len(set(sids)) != len(sids):
         raise ValueError("sids is an array of distinct session IDs")
     if not isinstance(clients, dict) or not all(isinstance(c, str) and c and type(at) is int
                                                  for c, at in clients.items()):
         raise ValueError("clients maps IDs to when they were removed")
-    return Revocations(iat, frozenset(sids), dict(clients))
+    return Revocations(iat, since, frozenset(sids), dict(clients))
 
 
 def _fetch(url: str, timeout: float, max_bytes: int) -> bytes:
@@ -148,6 +153,12 @@ class RevocationList:
                              "defeats strict mode")
         if not 0 < poll_seconds < max_stale:
             raise ValueError("poll_seconds must be more than 0 and less than max_stale")
+        if type(leeway) is not int or not 0 <= leeway <= 300:
+            raise ValueError("leeway must be whole seconds between 0 and 300")
+        from .jwks import check_positive
+
+        check_positive("timeout", timeout)
+        check_positive("max_bytes", max_bytes)
         self.issuer = issuer
         self.url = check_fetch_url(url or issuer.rstrip("/") + REVOCATIONS_PATH)
         self.keys: KeySource = keys or JWKSCache(issuer.rstrip("/") + "/.well-known/jwks.json", strict=True)
@@ -172,7 +183,7 @@ class RevocationList:
             text = self._fetch(self.url, self._timeout, self._max_bytes).decode("ascii")
             fresh = parse_revocation_list(text.strip(" \t\r\n"), issuer=self.issuer, keys=self.keys, now=int(now),
                                           leeway=self._leeway)
-        except (OSError, ValueError, urllib.error.URLError):
+        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
             return
         with self._cond:
             if self._current is None or fresh.issued_at >= self._current.issued_at:
@@ -217,6 +228,9 @@ class RevocationList:
         if the list names its session, or its client as removed since it
         was issued."""
         revocations = self.current()
+        if verified.claims["iat"] < revocations.since:
+            # Revoked before the list begins would no longer be named: the token can't be cleared.
+            raise Refused("older than the revocation list")
         if verified.session_id in revocations.sids:
             raise Refused("session revoked")
         removed = revocations.clients.get(verified.client_id)

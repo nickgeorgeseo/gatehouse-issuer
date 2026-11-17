@@ -81,9 +81,11 @@ these hold; any other entry is skipped, never an error:
 
 1. it is an object, with a non-empty string `kid`;
 2. it has no `d` (no private material), and its `use`, if present, is `sig`;
-3. its `alg`, if present, is `ES256`;
+3. its `alg`, if present and not null, is `ES256`;
 4. its `kty` is `EC` and its `crv` is `P-256`;
-5. its `x` and `y` are each exactly 32 bytes of strict base64url, and the
+5. its `x` and `y` are each exactly 32 bytes of strict base64url, each less
+   than the field prime p = 2^256 − 2^224 + 2^192 + 2^96 − 1 (WebCrypto
+   refuses a coordinate that names a point only after reduction), and the
    point they name is on the curve.
 
 If two usable keys share a `kid`, both are skipped: which one a token meant
@@ -147,17 +149,18 @@ value taken from it.
 | 23 | `perms_v` is the integer 1 | `unsupported perms_v` |
 | 24 | `perms` is an array and every entry parses ([`permissions.md`](permissions.md) section 6) | `malformed permission` |
 | 25 | `perms_ref`, if present, is as section 4.5 says | `malformed perms_ref` |
-| 26 | `scope`, if present, is a string of scope tokens (`%x21 / %x23-5B / %x5D-7E`, one or more each) separated by single spaces | `malformed scope` |
-| 27 | `org`, if present, is a non-empty string | `malformed org` |
-| 28 | `act`, if present, is an object whose only member is `sub`, a non-empty string. A nested `act` (a delegation chain) is refused. | `malformed act` |
+| 26 | `scope`, if present and not null, is a string of scope tokens (`%x21 / %x23-5B / %x5D-7E`, one or more each) separated by single spaces | `malformed scope` |
+| 27 | `org`, if present and not null, is a non-empty string | `malformed org` |
+| 28 | `act`, if present and not null, is an object whose only member is `sub`, a non-empty string. A nested `act` (a delegation chain) is refused. | `malformed act` |
 | 29 | `authorization_details`, if present, is as section 4.4 says | `malformed authorization_details` |
 | 30 | `dev`, if present, is `true` | `malformed dev claim` |
 | 31 | `dev` is absent, or the validator is in dev mode | `dev-mode token refused outside dev mode` |
 | 32 | With `perms_ref`: the document for its `v` can be had, and checks out (section 4.5) | `permission sets unavailable` |
 | 33 | With `perms_ref`: the document has every set the token names | `unknown permission set` |
 | 34 | With a revocation list (section 4.6): the validator holds one that checked out and is no older than `max_stale` | `revocation list unavailable` |
-| 35 | With a revocation list: it doesn't name the token's `sid` | `session revoked` |
-| 36 | With a revocation list: it doesn't name the token's `client_id` as removed at or after the token's `iat` | `client removed` |
+| 35 | With a revocation list: the token's `iat` is at or after the list's `since` | `older than the revocation list` |
+| 36 | With a revocation list: it doesn't name the token's `sid` | `session revoked` |
+| 37 | With a revocation list: it doesn't name the token's `client_id` as removed at or after the token's `iat` | `client removed` |
 
 ### 4.3 What a verified token gives
 
@@ -187,7 +190,8 @@ these members:
 
 Any other member (`locations`, `datatypes`, `privileges`, ...) makes the
 claim malformed: a field the issuer can't enforce is refused, never passed
-along as if it were enforced.
+along as if it were enforced. An `identifier` or `actions` that is null
+counts as absent, as an optional claim that is null does (checks 26 to 28).
 
 ### 4.5 Permission sets by reference
 
@@ -249,20 +253,26 @@ of these hold; a list that doesn't is treated as one never received:
 3. the signature is a valid ES256 signature, as in check 11, by the
    issuer's key with that `kid` (section 3);
 4. the payload has exactly these members: `iss`, equal to the configured
-   issuer; `iat`, an integer no later than `now` + 30; `sids`, an array of
-   distinct non-empty strings; and `clients`, an object whose every member
-   is a non-empty string naming an integer.
+   issuer; `iat`, an integer no later than `now` + 30; `since`, an integer
+   no later than `iat`; `sids`, an array of distinct non-empty strings; and
+   `clients`, an object whose every member is a non-empty string naming an
+   integer.
 
 **Using it.** A list is usable while `now` − `iat` ≤ `max_stale`; of two
 lists that checked out, the one with the later `iat` is kept. A token is
-refused if its `sid` is in `sids`, or if `clients` names its `client_id`
-with a time at or after the token's `iat`: a client or agent removed from
-the issuer's config, whose tokens from before then are refused, while
-tokens issued after it was put back are not.
+refused if its `iat` is before `since`, if its `sid` is in `sids`, or if
+`clients` names its `client_id` with a time at or after the token's
+`iat`: a client or agent removed from the issuer's config, whose tokens
+from before then are refused, while tokens issued after it was put back
+are not.
 
-The issuer lists every session revoked, and every client and agent
-removed, within the longest token lifetime plus leeway, since nothing
-older can refuse a live token.
+The list names every session revoked, and every client and agent removed,
+at or after `since`, which the issuer sets to the longest token lifetime
+plus its leeway ago. A token issued before `since` could have been revoked
+before the list begins, so the list can't clear it. A validator with the
+default leeway has refused such a token as expired already; one with more
+leeway, or a clock running behind the issuer's, refuses it here instead
+of trusting a list that no longer reaches it.
 
 ## 5. Test vectors
 

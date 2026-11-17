@@ -559,7 +559,7 @@ class SqliteSessionStore:
                     (pid, kind, now),
                 )
             known = [r["id"] for r in db.execute(
-                "SELECT id FROM principals WHERE removed_at IS NULL OR removed_at < present_at")]
+                "SELECT id FROM principals WHERE removed_at IS NULL OR removed_at <= present_at")]
             for pid in known:
                 if pid not in present:
                     db.execute("UPDATE principals SET removed_at = ? WHERE id = ?", (now, pid))

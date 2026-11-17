@@ -18,7 +18,8 @@ class Issuer {
     this.calls++;
     if (this.gate) await this.gate;
     if (this.down) throw new Error("down");
-    return body(await sign(this.key, { typ: "revocations+jwt" }, { iss: ISSUER, iat: Math.floor(this.clock.now), sids: this.sids, clients: {} }));
+    const iat = Math.floor(this.clock.now);
+    return body(await sign(this.key, { typ: "revocations+jwt" }, { iss: ISSUER, iat, since: iat - 330, sids: this.sids, clients: {} }));
   };
 }
 

@@ -16,6 +16,7 @@ Standard library only: no HTTP client dependency.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import threading
@@ -60,6 +61,16 @@ class KeySource(Protocol):
     def get(self, kid: str | None) -> PyJWK: ...
 
     async def aget(self, kid: str | None) -> PyJWK: ...
+
+
+def check_positive(name: str, value: Any, *, zero: bool = False) -> None:
+    """A finite, positive number (or zero, with ``zero``): NaN or infinity
+    would switch a staleness or size check off."""
+    import math
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 \
+            or (value == 0 and not zero):
+        raise ValueError(f"{name} must be a finite{'' if zero else ', positive'} number")
 
 
 def check_fetch_url(url: str) -> str:
@@ -130,11 +141,17 @@ def parse_jwks(document: Any, allowed_algs: Iterable[str]) -> dict[str, PyJWK]:
     return found
 
 
+#: The prime of P-256's field. A coordinate at or above it names a point only after
+#: reduction; WebCrypto refuses such a key, so the Python validator does too.
+_P256_PRIME = 2**256 - 2**224 + 2**192 + 2**96 - 1
+
+
 def _coordinate_ok(value: Any) -> bool:
     try:
-        return len(b64url_decode(value)) == 32
+        raw = b64url_decode(value)
     except Malformed:
         return False
+    return len(raw) == 32 and int.from_bytes(raw, "big") < _P256_PRIME
 
 
 class StaticKeys:
@@ -202,6 +219,10 @@ class JWKSCache:
         validators of this issuer's tokens do. Off for other parties' key
         sets, such as an upstream identity provider's."""
         self.url = check_fetch_url(url)
+        for name, value, zero in (("ttl", ttl, False), ("refetch_interval", refetch_interval, True),
+                                  ("max_stale", max_stale, False), ("timeout", timeout, False),
+                                  ("max_bytes", max_bytes, False)):
+            check_positive(name, value, zero=zero)
         self._loads = strict_loads if strict else json.loads
         self._allowed = tuple(allowed_algs)
         self._ttl = ttl
@@ -222,7 +243,7 @@ class JWKSCache:
         try:
             document = self._loads(self._fetch(self.url, self._timeout, self._max_bytes))
             keys = parse_jwks(document, self._allowed)
-        except (OSError, ValueError, urllib.error.URLError):
+        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
             return
         self._keys, self._fetched_at = keys, now
 

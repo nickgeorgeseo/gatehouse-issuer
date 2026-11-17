@@ -124,6 +124,28 @@ def test_the_ui_client_id_is_reserved(tmp_path):
         parse_config(raw, base_dir=tmp_path)
 
 
+def test_the_ui_client_signs_in_only_at_authorize(h):
+    """An upstream ID token can't be swapped for an admin token as the UI's
+    client: its tokens come only from /authorize with PKCE (B42)."""
+    r = h.sign_in("fb-root", resource=ADMIN, client_id="gatehouse-issuer-admin")
+    assert r.status_code == 400 and r.json()["error"] == "unauthorized_client"
+
+
+@pytest.mark.parametrize("where", ["agents", "cookies"])
+def test_the_ui_client_id_is_reserved_everywhere(tmp_path, where):
+    from gatehouse_issuer.keys import generate_es256
+
+    from .server_support import jwk_for
+
+    raw = base_config(generate_es256(), generate_es256())
+    if where == "agents":
+        raw["agents"]["gatehouse-issuer-admin"] = {**raw["agents"]["support-bot"], "jwk": jwk_for(generate_es256())}
+    else:
+        raw = {**raw, **ui_overrides(), "cookies": {"clients": ["gatehouse-issuer-admin"]}}
+    with pytest.raises(ConfigError, match="reserved|admin UI"):
+        parse_config(raw, base_dir=tmp_path)
+
+
 def test_the_ui_client_is_first_party_with_short_sessions(h):
     client = h.issuer.directory.client("gatehouse-issuer-admin")
     assert client.first_party and client.audiences == {ADMIN}

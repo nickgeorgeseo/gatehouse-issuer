@@ -30,6 +30,8 @@ from .errors import OAuthError, invalid_client, invalid_request, invalid_scope, 
 from .grants import ACCESS_TOKEN_TYPE, GrantHandler, TokenRequest, default_grants
 from .clients.cimd import DocumentRejected, MetadataClient, MetadataDocuments, is_client_id_url
 from .membership import ClientTokens, Directory, Member, PublicClient, ServiceClient
+from ..permsets import SetsUnavailable, parse_perms_ref
+from ..permsets import resolve as resolve_perms
 from .permsets import TOUCH_SECONDS, OwnPermissionSets, PermsBasis, retention_seconds
 from .sessions import AuthorizationStore, SessionStore
 from .upstream import Upstream
@@ -525,9 +527,17 @@ class Issuer:
                 return inactive
         body = {"active": True, "token_type": "Bearer"}
         for name in ("iss", "sub", "aud", "exp", "iat", "nbf", "jti", "client_id", "sid", "scope", "org", "act",
-                     "perms", "perms_v", "authorization_details"):
+                     "perms", "perms_v", "authorization_details", "perms_ref"):
             if name in claims:
                 body[name] = claims[name]
+        if "perms_ref" in claims:
+            # perms is only the ceiling here: report what the token allows (B40), or nothing.
+            try:
+                ref = parse_perms_ref(claims["perms_ref"])
+                sets = await OwnPermissionSets(self).aget(ref.v)
+                body["perms"] = resolve_perms(sets, ref, PermissionSet.from_claim(claims["perms"])).to_claim()
+            except (ValueError, KeyError, SetsUnavailable):
+                return inactive
         return body
 
     async def _introspection_client(self, request: TokenRequest) -> ServiceClient:

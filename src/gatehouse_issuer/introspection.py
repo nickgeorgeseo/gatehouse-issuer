@@ -21,6 +21,7 @@ token.
 
 from __future__ import annotations
 
+import http.client
 import json
 import threading
 import time
@@ -104,7 +105,7 @@ class Introspector:
         }
         try:
             status, body = self._post(self.endpoint, form)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             raise NotActive("the issuer couldn't be reached to confirm the token") from None
         try:
             answer = json.loads(body) if len(body) <= 64 * 1024 else None

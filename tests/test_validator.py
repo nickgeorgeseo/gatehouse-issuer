@@ -44,6 +44,20 @@ def test_the_issuer_must_be_https():
     TokenValidator("http://issuer:8000", MCP, keys=StaticKeys({"keys": []}), dev=True)
 
 
+@pytest.mark.parametrize("kwargs", [{"max_stale": float("nan")}, {"ttl": float("inf")}, {"max_bytes": -1}])
+def test_jwks_settings_that_would_switch_a_check_off_are_refused(kwargs):
+    from gatehouse_issuer.jwks import JWKSCache
+
+    with pytest.raises(ValueError):
+        JWKSCache("https://auth.example.com/jwks", **kwargs)
+
+
+@pytest.mark.parametrize("value", [float("nan"), 0, 1.5])
+def test_max_token_bytes_is_a_positive_whole_number(value):
+    with pytest.raises(ConfigurationError):
+        TokenValidator(ISSUER, MCP, keys=StaticKeys({"keys": []}), max_token_bytes=value)
+
+
 def test_leeway_is_bounded():
     with pytest.raises(ConfigurationError):
         TokenValidator(ISSUER, MCP, keys=StaticKeys({"keys": []}), leeway=3600)

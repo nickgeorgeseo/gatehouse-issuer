@@ -3,13 +3,14 @@
 ``GET /revocations`` (with ``revocations: {enabled: true}``) returns a JWT
 signed with the issuer's own key, ``typ: revocations+jwt``::
 
-    {"iss": "https://auth.example.com", "iat": 1767225600,
+    {"iss": "https://auth.example.com", "iat": 1767225600, "since": 1767225270,
      "sids": ["s_...", ...], "clients": {"support-bot": 1767225500}}
 
 ``sids`` are the sessions revoked, and ``clients`` the clients and agents
-removed from the config (with when), within the longest token lifetime
-plus leeway: anything older can't matter, since every token it could
-refuse has expired. A process signs a fresh list at most every
+removed from the config (with when), at or after ``since``: the longest
+token lifetime plus leeway ago. A strict-mode validator refuses any token
+issued before ``since``, so whatever its own leeway or clock, nothing the
+list no longer names can get through. A process signs a fresh list at most every
 :data:`LIST_SECONDS`, so a key in Cloud KMS isn't asked for a signature on
 every poll.
 
@@ -93,7 +94,7 @@ async def revocation_list(issuer: Issuer) -> str:
     sids = await issuer.db(issuer.sessions.revoked_since, since)
     removed = getattr(issuer.sessions, "removed_principals", None)
     clients = {} if removed is None else await issuer.db(removed, since)
-    payload: dict[str, Any] = {"iss": issuer.config.issuer, "iat": now, "sids": sorted(set(sids)),
+    payload: dict[str, Any] = {"iss": issuer.config.issuer, "iat": now, "since": since, "sids": sorted(set(sids)),
                                "clients": dict(sorted(clients.items()))}
     token = sign_jwt({"typ": REVOCATIONS_TYP}, payload, ring=issuer.keys, now=now)
     issuer._revocation_list = (now, token)

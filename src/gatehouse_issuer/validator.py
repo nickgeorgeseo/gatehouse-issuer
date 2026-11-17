@@ -159,6 +159,8 @@ class TokenValidator:
             raise ConfigurationError(f"leeway must be whole seconds between 0 and {_MAX_LEEWAY}")
         self.leeway = leeway
         self.dev = bool(dev)
+        if type(max_token_bytes) is not int or max_token_bytes <= 0:
+            raise ConfigurationError("max_token_bytes must be a positive whole number")
         self.max_token_bytes = max_token_bytes
         self._clock = clock
         if keys is None:

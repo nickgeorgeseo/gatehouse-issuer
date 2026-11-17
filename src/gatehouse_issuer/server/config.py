@@ -363,7 +363,11 @@ def _cookies(raw: Any, issuer: str, directory: Directory, dev: bool) -> CookieSe
     section = _mapping(raw, "cookies")
     _only(section, {"clients", "origins"}, "cookies")
     clients = _strings(section.get("clients"), "cookies.clients")
+    from .membership import RESERVED_CLIENT_IDS
+
     for client_id in clients:
+        if client_id in RESERVED_CLIENT_IDS:
+            raise ConfigError(f"cookies.clients: {client_id!r} is the admin UI's own client")
         if not isinstance(directory.client(client_id), PublicClient):
             raise ConfigError(f"cookies.clients: {client_id!r} isn't a public client in clients:")
     origins = []

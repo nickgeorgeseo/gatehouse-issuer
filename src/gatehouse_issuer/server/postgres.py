@@ -335,7 +335,7 @@ class PostgresStore:
                     (pid, kind, now),
                 )
             known = [r["id"] for r in conn.execute(
-                "SELECT id FROM principals WHERE removed_at IS NULL OR removed_at < present_at").fetchall()]
+                "SELECT id FROM principals WHERE removed_at IS NULL OR removed_at <= present_at").fetchall()]
             for pid in known:
                 if pid not in present:
                     conn.execute("UPDATE principals SET removed_at = %s WHERE id = %s", (now, pid))
