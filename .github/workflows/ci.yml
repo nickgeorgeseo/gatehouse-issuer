@@ -269,3 +269,13 @@ jobs:
       - name: Issuer logs
         if: always()
         run: docker logs issuer 2>&1 | tail -50 || true
+      # B44: the same image with every extra, named at build time.
+      - name: Build with every extra
+        run: |
+          docker build --build-arg EXTRAS=server,postgres,gcp-kms -t gatehouse-issuer:ci-all .
+          docker run --rm --entrypoint python gatehouse-issuer:ci-all -c "import psycopg, psycopg_pool, google.auth; print('extras ok')"
+      - name: A bad EXTRAS is refused
+        run: |
+          if docker build --build-arg 'EXTRAS=server]; rm -rf /' -t gatehouse-issuer:ci-bad . ; then
+            echo "::error::the build took an EXTRAS that isn't a list of extras"; exit 1
+          fi
