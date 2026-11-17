@@ -239,7 +239,7 @@ def test_the_dev_form(tmp_path):
 # --- the store ----------------------------------------------------------------------------------
 
 
-def test_a_schema_1_store_moves_to_schema_2(tmp_path):
+def test_a_schema_1_store_moves_to_the_current_schema(tmp_path):
     path = tmp_path / "old.db"
     db = sqlite3.connect(path)
     db.executescript(_SCHEMA)
@@ -251,7 +251,7 @@ def test_a_schema_1_store_moves_to_schema_2(tmp_path):
     db.close()
     store = SqliteSessionStore(path)
     assert store.session("s_old").origin == "id_token"
-    assert store._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()["value"] == "2"
+    assert store._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()["value"] == "3"
     store.create_pending(binding="b", request={}, upstream={}, state=None, now=now, expires_at=now + 60)
     store.close()
     assert SqliteSessionStore(path).session("s_old") is not None, "and opens again"
@@ -261,10 +261,10 @@ def test_a_store_from_a_newer_version_is_refused(tmp_path):
     path = tmp_path / "new.db"
     SqliteSessionStore(path).close()
     db = sqlite3.connect(path)
-    db.execute("UPDATE meta SET value = '3' WHERE key = 'schema'")
+    db.execute("UPDATE meta SET value = '4' WHERE key = 'schema'")
     db.commit()
     db.close()
-    with pytest.raises(RuntimeError, match="schema 3"):
+    with pytest.raises(RuntimeError, match="schema 4"):
         SqliteSessionStore(path)
 
 

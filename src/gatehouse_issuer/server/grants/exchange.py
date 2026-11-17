@@ -33,6 +33,7 @@ from ..client_auth import AssertionRejected
 from ..errors import OAuthError, access_denied, invalid_client, invalid_grant, invalid_request
 from ..membership import PublicClient
 from ..upstream import UpstreamRejected
+from ..permsets import PermsBasis
 from . import ACCESS_TOKEN_TYPE, ID_TOKEN_TYPE, JWT_TOKEN_TYPE, TOKEN_EXCHANGE, TokenRequest
 
 if TYPE_CHECKING:
@@ -104,8 +105,9 @@ class TokenExchangeGrant:
             upstream_claims=json.loads(json.dumps(stored, default=str)), now=now, expires_at=now + most,
         )
         refresh = await issuer.db(issuer.sessions.issue_refresh, session.sid, client_id, now=now, idle_seconds=idle)
-        token, claims = issuer.mint(
+        token, claims = await issuer.mint(
             sub=member.id, aud=target, client_id=client_id, sid=session.sid, perms=perms, scope=scope, org=member.org,
+            basis=PermsBasis(directory.set_names_for(member.groups)), budget=request.max_token_bytes,
         )
         issuer.record("token_issued", outcome="ok", grant="id_token", jti=claims.jti, sid=session.sid, sub=member.id,
                       client_id=client_id, aud=target, scope=scope)
@@ -165,8 +167,16 @@ class TokenExchangeGrant:
                 raise OAuthError("invalid_authorization_details", str(exc)).with_audit(**audit) from None
 
         perms = subject.perms.intersect(agent.ceiling)
+        narrowing = agent.ceiling
         if details:
-            perms = perms.intersect(PermissionSet.parse([p for d in details for p in d.patterns()]))
+            pinned = PermissionSet.parse([p for d in details for p in d.patterns()])
+            perms = perms.intersect(pinned)
+            narrowing = narrowing.intersect(pinned)
+        basis = None
+        if subject.perms_ref is not None:
+            # The same sets at the same version, under the subject's ceiling and the agent's (B36).
+            ceiling = PermissionSet.from_claim(subject.claims["perms"]).intersect(narrowing)
+            basis = PermsBasis(subject.perms_ref.sets, ceiling, subject.perms_ref.v)
         allowed_scopes = set(subject.scopes) & agent.scopes
         scope = issuer.grant_scope(request.get("scope") or " ".join(subject.scopes), allowed_scopes, audit, strict=False)
         expires = min(subject.expires_at, now + issuer.config.tokens.agent_seconds)
@@ -174,9 +184,9 @@ class TokenExchangeGrant:
             raise invalid_grant("the subject token has expired").with_audit(**audit)
 
         act = {"sub": agent_subject(agent_id)}
-        token, claims = issuer.mint(
+        token, claims = await issuer.mint(
             sub=subject.subject, aud=target, client_id=agent_id, sid=subject.session_id, perms=perms, scope=scope,
-            org=subject.org, act=act, details=details, exp=expires,
+            org=subject.org, act=act, details=details, exp=expires, basis=basis, budget=request.max_token_bytes,
         )
         issuer.record(
             "token_exchanged", outcome="ok", grant="agent_exchange", jti=claims.jti, sid=subject.session_id,

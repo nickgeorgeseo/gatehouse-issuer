@@ -151,7 +151,7 @@ def test_a_token_too_big_for_a_cookie_is_refused(tmp_path):
                                      "groups": raw["groups"], "members": raw["members"]})
     browser = TestClient(create_app(h.issuer), base_url="https://testserver")
     r = sign_in(h, browser)
-    assert r.status_code == 500 and "too large for a cookie" in r.json()["error_description"]
+    assert r.status_code == 500 and "over the 3800-byte budget" in r.json()["error_description"]
     assert h.sign_in(resource=API).status_code == 200, "the same token is fine as a bearer token"
 
 

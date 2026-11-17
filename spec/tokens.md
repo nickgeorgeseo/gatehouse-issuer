@@ -31,8 +31,9 @@ Its claims are exactly these, and no others:
 | `jti` | non-empty string | unique token ID, for the audit trail | yes |
 | `client_id` | non-empty string | the application the token was issued to | yes |
 | `sid` | non-empty string | the session, for revocation | yes |
-| `perms` | array of permission patterns | merged grants and denials ([`permissions.md`](permissions.md)) | yes, may be empty |
+| `perms` | array of permission patterns | merged grants and denials ([`permissions.md`](permissions.md)); with `perms_ref`, a ceiling on the named sets | yes, may be empty |
 | `perms_v` | integer `1` | the permission language's version | yes |
+| `perms_ref` | `{"sets": [...], "v": <version>}` | permission sets by reference, for a token too big to carry them; see section 4.5 | no |
 | `scope` | string | OAuth scopes (RFC 6749 §3.3), separated by single spaces | no |
 | `org` | non-empty string | the active organisation | no |
 | `act` | `{"sub": <non-empty string>}` | `agent:<id>` on an agent's token, `client:<id>` on a token `/authorize` gave a client that isn't first-party | no |
@@ -144,12 +145,15 @@ value taken from it.
 | 22 | `exp` > `iat`, and `nbf` ≤ `exp` | `inconsistent lifetime` |
 | 23 | `perms_v` is the integer 1 | `unsupported perms_v` |
 | 24 | `perms` is an array and every entry parses ([`permissions.md`](permissions.md) section 6) | `malformed permission` |
-| 25 | `scope`, if present, is a string of scope tokens (`%x21 / %x23-5B / %x5D-7E`, one or more each) separated by single spaces | `malformed scope` |
-| 26 | `org`, if present, is a non-empty string | `malformed org` |
-| 27 | `act`, if present, is an object whose only member is `sub`, a non-empty string. A nested `act` (a delegation chain) is refused. | `malformed act` |
-| 28 | `authorization_details`, if present, is as section 4.4 says | `malformed authorization_details` |
-| 29 | `dev`, if present, is `true` | `malformed dev claim` |
-| 30 | `dev` is absent, or the validator is in dev mode | `dev-mode token refused outside dev mode` |
+| 25 | `perms_ref`, if present, is as section 4.5 says | `malformed perms_ref` |
+| 26 | `scope`, if present, is a string of scope tokens (`%x21 / %x23-5B / %x5D-7E`, one or more each) separated by single spaces | `malformed scope` |
+| 27 | `org`, if present, is a non-empty string | `malformed org` |
+| 28 | `act`, if present, is an object whose only member is `sub`, a non-empty string. A nested `act` (a delegation chain) is refused. | `malformed act` |
+| 29 | `authorization_details`, if present, is as section 4.4 says | `malformed authorization_details` |
+| 30 | `dev`, if present, is `true` | `malformed dev claim` |
+| 31 | `dev` is absent, or the validator is in dev mode | `dev-mode token refused outside dev mode` |
+| 32 | With `perms_ref`: the document for its `v` can be had, and checks out (section 4.5) | `permission sets unavailable` |
+| 33 | With `perms_ref`: the document has every set the token names | `unknown permission set` |
 
 ### 4.3 What a verified token gives
 
@@ -162,7 +166,8 @@ value taken from it.
 | `org`, `act` | the claims, or none |
 | `agent` | `act.sub`, or none |
 | `authorization_details` | the parsed entries, or none |
-| `perms` | the permission set |
+| `perms` | what the token allows: `perms`, or with `perms_ref` the named sets ∩ `perms` (section 4.5) |
+| `perms_ref` | the parsed claim, or none |
 | `dev` | whether `dev` was present |
 
 ### 4.4 `authorization_details`
@@ -180,6 +185,43 @@ Any other member (`locations`, `datatypes`, `privileges`, ...) makes the
 claim malformed: a field the issuer can't enforce is refused, never passed
 along as if it were enforced.
 
+### 4.5 Permission sets by reference
+
+A token whose permissions won't fit (design decisions B36 to B39) names
+permission sets instead of spelling them out:
+
+```json
+"perms_ref": {"sets": ["buyer-basic", "ops"], "v": "Zm9v...43 characters"},
+"perms": ["*"]
+```
+
+**The claim.** An object with exactly two members: `sets`, an array of 1
+to 256 distinct strings, each 1 to 128 code points long; and `v`, exactly
+43 characters of canonical base64url that decode to 32 bytes (a SHA-256).
+Anything else is `malformed perms_ref`.
+
+**What it allows.** A request is allowed only when the union of the named
+sets allows it **and** `perms` allows it, each as
+[`permissions.md`](permissions.md) decides. This is their intersection:
+`perms` is a ceiling, `["*"]` when nothing narrows the sets (a first-party
+token), and an agent's or client's ceiling otherwise.
+
+**The document.** The validator gets the document for `v` from
+`<issuer>/permission-sets/<v>`, fetched like the JWKS (https only, plain
+http to a loopback host for development, no redirects), at most 512 KiB.
+It checks out only if all of these hold, and otherwise the token is refused
+with `permission sets unavailable`:
+
+1. the SHA-256 of the exact bytes received, in base64url, is `v`;
+2. the bytes are strict JSON (section 2): an object with exactly
+   `perms_v`, the integer 1, and `permission_sets`, an object;
+3. every member of `permission_sets` is a permission set: an array of
+   patterns that parses.
+
+A version is the hash of its document, so a document that checked out
+never changes: a validator keeps it as long as it likes. A fetch that
+failed is not retried for the same version for 5 seconds.
+
 ## 5. Test vectors
 
 [`token-vectors.json`](token-vectors.json) is an object with:
@@ -189,6 +231,7 @@ along as if it were enforced.
 | `version` | `1` |
 | `jwks` | the key set every case is checked against, including entries section 3 says to skip |
 | `validator` | the settings every case uses, unless the case overrides some: `issuer`, `audience`, `leeway`, `dev`, `max_token_bytes`, and `now`, the clock |
+| `permission_sets` | the documents a validator can fetch, by version: each is the document's exact text, and a document that doesn't check out is one the validator can't use |
 | `cases` | the cases |
 
 Each case has:
@@ -200,7 +243,7 @@ Each case has:
 | `validator` | optional: settings that replace the defaults for this case |
 | `expect` | `"accept"` or `"refuse"` |
 | `reason` | for `"refuse"`, the reason, exactly as section 4.2 gives it |
-| `verified` | for `"accept"`: the fields of section 4.3 the case pins, with `perms` as the token's `perms` claim |
+| `verified` | for `"accept"`: the fields of section 4.3 the case pins, with `perms` as the token's `perms` claim, and `requests`, an object of requests and whether the verified token's permissions `"allow"` or `"deny"` each |
 | `note` | why, in a sentence |
 
 An implementation passes when every case is accepted or refused as its

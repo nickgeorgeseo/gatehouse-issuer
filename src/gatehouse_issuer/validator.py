@@ -45,6 +45,7 @@ from .claims import (
 )
 from .jwks import JWKSCache, KeySource, KeyUnavailable, UnknownKey, _is_loopback
 from .permissions import PERMS_VERSION, MalformedPermission, PermissionSet
+from .permsets import PermissionSetCache, PermissionSetSource, PermsRef, SetsUnavailable, parse_perms_ref, resolve
 
 __all__ = ["ConfigurationError", "InvalidToken", "TokenValidator", "VerifiedToken"]
 
@@ -88,7 +89,10 @@ class VerifiedToken:
     act: Mapping[str, str] | None
     authorization_details: tuple[AuthorizationDetail, ...] | None
     perms: PermissionSet
+    """What the token allows: its ``perms``, or with ``perms_ref`` the named
+    sets ∩ ``perms`` (decision B36)."""
     dev: bool
+    perms_ref: PermsRef | None = None
 
     @property
     def agent(self) -> str | None:
@@ -132,10 +136,16 @@ class TokenValidator:
         max_token_bytes: int = 16 * 1024,
         clock: Callable[[], float] = time.time,
         introspect: Any = None,
+        permission_sets: PermissionSetSource | None = None,
     ) -> None:
         """``introspect``: an :class:`~gatehouse_issuer.Introspector` for
         strict mode, where the issuer also confirms each token is still live
-        (RFC 7662, decision B22). Off by default: validation stays offline."""
+        (RFC 7662, decision B22). Off by default: validation stays offline.
+
+        ``permission_sets``: where to get the sets a token names in
+        ``perms_ref`` (B37). By default they're fetched from the issuer's
+        ``/permission-sets/<v>`` the first time a version is seen, checked
+        against the version's hash, and kept."""
         self.issuer = _check_issuer(issuer, dev=dev)
         self.introspect = introspect
         self.audiences = _check_audiences(audience)
@@ -148,6 +158,7 @@ class TokenValidator:
         if keys is None:
             keys = JWKSCache(jwks_url or self.issuer.rstrip("/") + "/.well-known/jwks.json", allowed_algs=(ALGORITHM,), strict=True)
         self.keys = keys
+        self._permission_sets = permission_sets
 
     # --- public --------------------------------------------------------------------
 
@@ -160,8 +171,36 @@ class TokenValidator:
         except KeyUnavailable:
             raise InvalidToken("issuer keys unavailable") from None
         verified = self._check_claims(token, key)
+        if verified.perms_ref is not None:
+            try:
+                sets = self.permission_sets.get(verified.perms_ref.v)
+            except SetsUnavailable:
+                raise InvalidToken("permission sets unavailable") from None
+            verified = self._resolved(verified, sets)
         self._strict(token, verified)
         return verified
+
+    @property
+    def permission_sets(self) -> PermissionSetSource:
+        """Made the first time a token needs it, so a validator that never
+        meets ``perms_ref`` never needs an https issuer URL to fetch from."""
+        if self._permission_sets is None:
+            try:
+                self._permission_sets = PermissionSetCache(self.issuer)
+            except ValueError:
+                raise InvalidToken("permission sets unavailable") from None
+        return self._permission_sets
+
+    @staticmethod
+    def _resolved(verified: VerifiedToken, sets: Mapping[str, PermissionSet]) -> VerifiedToken:
+        import dataclasses
+
+        assert verified.perms_ref is not None
+        try:
+            perms = resolve(sets, verified.perms_ref, verified.perms)
+        except KeyError:
+            raise InvalidToken("unknown permission set") from None
+        return dataclasses.replace(verified, perms=perms)
 
     def _strict(self, token: str, verified: VerifiedToken) -> None:
         if self.introspect is None:
@@ -182,6 +221,12 @@ class TokenValidator:
         except KeyUnavailable:
             raise InvalidToken("issuer keys unavailable") from None
         verified = self._check_claims(token, key)
+        if verified.perms_ref is not None:
+            try:
+                sets = await self.permission_sets.aget(verified.perms_ref.v)
+            except SetsUnavailable:
+                raise InvalidToken("permission sets unavailable") from None
+            verified = self._resolved(verified, sets)
         if self.introspect is not None:
             from .jwks import _to_thread
 
@@ -265,6 +310,12 @@ class TokenValidator:
             perms = PermissionSet.from_claim(claims["perms"])
         except MalformedPermission:
             raise InvalidToken("malformed permission") from None
+        perms_ref = None
+        if "perms_ref" in claims:
+            try:
+                perms_ref = parse_perms_ref(claims["perms_ref"])
+            except ValueError:
+                raise InvalidToken("malformed perms_ref") from None
 
         scope = claims.get("scope")
         if scope is not None and (not isinstance(scope, str) or not _SCOPE.fullmatch(scope)):
@@ -305,6 +356,7 @@ class TokenValidator:
             authorization_details=details,
             perms=perms,
             dev="dev" in claims,
+            perms_ref=perms_ref,
         )
 
 

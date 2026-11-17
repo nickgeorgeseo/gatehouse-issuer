@@ -13,6 +13,7 @@ import pytest
 
 from gatehouse_issuer import InvalidToken, TokenValidator
 from gatehouse_issuer.jwks import StaticKeys
+from gatehouse_issuer.permsets import StaticPermissionSets
 
 SPEC = Path(__file__).parent.parent / "spec"
 VECTORS = json.loads((SPEC / "token-vectors.json").read_text(encoding="utf-8"))
@@ -46,6 +47,7 @@ def _validator(case):
         dev=settings["dev"],
         max_token_bytes=settings["max_token_bytes"],
         clock=lambda: settings["now"],
+        permission_sets=StaticPermissionSets(VECTORS["permission_sets"]),
     )
 
 
@@ -106,6 +108,11 @@ def test_vector(case):
         assert info.value.reason == case["reason"], case["note"]
         assert case["token"] == "" or case["token"] not in info.value.reason
     else:
-        fields = _fields(validator.verify(case["token"]))
+        verified = validator.verify(case["token"])
+        fields = _fields(verified)
         for name, expected in case["verified"].items():
-            assert fields[name] == expected, (name, case["note"])
+            if name == "requests":
+                for request, outcome in expected.items():
+                    assert ("allow" if verified.perms.allows(request) else "deny") == outcome, (request, case["note"])
+            else:
+                assert fields[name] == expected, (name, case["note"])

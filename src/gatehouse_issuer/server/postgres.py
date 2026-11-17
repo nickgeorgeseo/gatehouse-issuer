@@ -50,7 +50,7 @@ from .sessions import (
 __all__ = ["PostgresStore"]
 
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -87,7 +87,12 @@ CREATE INDEX IF NOT EXISTS members_org ON members (org);
 CREATE TABLE IF NOT EXISTS signing_keys (
     kid TEXT PRIMARY KEY, record TEXT NOT NULL, created_at BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS permission_set_documents (
+    version TEXT PRIMARY KEY, body BYTEA NOT NULL, last_used_at BIGINT NOT NULL
+);
 """
+#: Earlier schemas this one is a superset of: its tables are all created IF NOT EXISTS.
+_UPGRADES_FROM = ("2",)
 
 
 def dsn_has_password(dsn: str) -> bool:
@@ -133,6 +138,8 @@ class PostgresStore:
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
             if row is None:
                 conn.execute("INSERT INTO meta (key, value) VALUES ('schema', %s)", (_SCHEMA_VERSION,))
+            elif row["value"] in _UPGRADES_FROM:
+                conn.execute("UPDATE meta SET value = %s WHERE key = 'schema'", (_SCHEMA_VERSION,))
             elif row["value"] != _SCHEMA_VERSION:
                 raise RuntimeError(f"the Postgres store has schema {row['value']}, this version needs {_SCHEMA_VERSION}")
 
@@ -294,6 +301,20 @@ class PostgresStore:
                                  " ON CONFLICT DO NOTHING", (client_id, jti, expires_at)).rowcount == 1
             self._maybe_purge(conn, now)
             return spent
+
+    def put_permission_sets(self, version: str, body: bytes, *, now: int, prune_before: int) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO permission_set_documents (version, body, last_used_at) VALUES (%s, %s, %s) "
+                "ON CONFLICT (version) DO UPDATE SET last_used_at = "
+                "GREATEST(permission_set_documents.last_used_at, EXCLUDED.last_used_at)",
+                (version, body, now),
+            )
+            conn.execute("DELETE FROM permission_set_documents WHERE last_used_at < %s", (prune_before,))
+
+    def permission_sets(self, version: str) -> bytes | None:
+        row = self._one("SELECT body FROM permission_set_documents WHERE version = %s", (version,))
+        return None if row is None else bytes(row["body"])
 
     def ping(self) -> None:
         self._one("SELECT 1 AS ok")

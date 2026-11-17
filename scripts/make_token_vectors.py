@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from gatehouse_issuer.keys import b64url, es256_sign, generate_es256, jwk_thumbprint, public_jwk  # noqa: E402
+from gatehouse_issuer.permissions import PermissionSet  # noqa: E402
+from gatehouse_issuer.permsets import document_version, encode_document  # noqa: E402
 
 ISSUER = "https://auth.example.com"
 MCP = "https://mcp.example.com/mcp"
@@ -74,6 +76,27 @@ JWKS = {
         "not an object",
     ]
 }
+
+
+def document(sets: dict[str, list[str]]) -> tuple[str, str]:
+    body = encode_document({name: PermissionSet.parse(p) for name, p in sets.items()})
+    return document_version(body), body.decode("utf-8")
+
+
+SETS_A = {"buyer": ["order.*", "-order.own.read.cost"], "ops": ["invoice.org.read"], "admin": ["*"]}
+V_A, DOC_A = document(SETS_A)
+V_UNPUBLISHED, _ = document({"buyer": ["*"]})
+V_MISMATCH, _ = document({"never": ["*"]})
+# Documents that hash to their version but don't check out (spec/tokens.md section 4.5).
+BAD_DOCS = {
+    "perms-v-2": '{"perms_v":2,"permission_sets":{"buyer":["*"]}}',
+    "bad-pattern": '{"perms_v":1,"permission_sets":{"buyer":["order.own"]}}',
+    "duplicate-set": '{"perms_v":1,"permission_sets":{"buyer":["*"],"buyer":["order.*"]}}',
+    "extra-member": '{"perms_v":1,"permission_sets":{"buyer":["*"]},"x":1}',
+    "not-json": "buyer: ['*']",
+}
+PERMISSION_SETS = {V_A: DOC_A, V_MISMATCH: DOC_A,
+                   **{document_version(body.encode()): body for body in BAD_DOCS.values()}}
 
 
 def claims(**overrides: Any) -> dict[str, Any]:
@@ -485,6 +508,67 @@ def build() -> None:
     refuse("order-scope-before-dev", token(c=claims(scope=" a", dev=True)), "malformed scope",
            "The optional claims come before dev.")
 
+    # --- permission sets by reference (section 4.5) ----------------------------------------------------------------
+    def ref(sets: Any = ("buyer",), v: Any = V_A, perms: Any = ("*",), **more: Any) -> str:
+        value = {"sets": list(sets), "v": v} if not isinstance(sets, dict) else sets
+        return token(c=claims(perms=list(perms), perms_ref=value, **more))
+
+    accept("accept-perms-ref", ref(), "The named set, with nothing on top.", perms=["*"],
+           requests={"order.own.read": "allow", "order.any.cancel": "allow", "order.own.read.cost": "deny",
+                     "order.own.read.status": "allow", "invoice.org.read": "deny"})
+    accept("accept-perms-ref-ceiling", ref(sets=("buyer", "ops"), perms=("order.own.read", "invoice.org.read")),
+           "Two sets, under a ceiling: only what both allow.",
+           requests={"order.own.read": "allow", "order.own.cancel": "deny", "order.org.read": "deny",
+                     "invoice.org.read": "allow", "invoice.org.read.total": "allow", "invoice.any.read": "deny"})
+    accept("accept-perms-ref-ceiling-denial", ref(perms=("*", "-order.own.cancel")),
+           "A denial in the ceiling holds, at its scope and below.",
+           requests={"order.own.cancel": "deny", "order.org.cancel": "allow"})
+    accept("accept-perms-ref-everything-set", ref(sets=("admin", "buyer")), "A set allowing everything.",
+           requests={"anything.any.at": "allow", "order.own.read.cost": "deny"})
+    for name, value in (
+        ("no-v", {"sets": ["buyer"]}),
+        ("no-sets", {"v": V_A}),
+        ("extra-member", {"sets": ["buyer"], "v": V_A, "x": 1}),
+        ("empty-sets", {"sets": [], "v": V_A}),
+        ("duplicate-sets", {"sets": ["buyer", "buyer"], "v": V_A}),
+        ("empty-name", {"sets": [""], "v": V_A}),
+        ("number-name", {"sets": [1], "v": V_A}),
+        ("name-129-code-points", {"sets": ["😀" * 129], "v": V_A}),
+        ("257-sets", {"sets": [f"s{i}" for i in range(257)], "v": V_A}),
+        ("sets-string", {"sets": "buyer", "v": V_A}),
+        ("v-42", {"sets": ["buyer"], "v": V_A[:42]}),
+        ("v-44", {"sets": ["buyer"], "v": V_A + "A"}),
+        ("v-plus", {"sets": ["buyer"], "v": "+" + V_A[1:]}),
+        ("v-non-canonical", {"sets": ["buyer"], "v": non_canonical(V_A)}),
+        ("v-number", {"sets": ["buyer"], "v": 7}),
+    ):
+        if name == "v-non-canonical" and non_canonical(V_A) == V_A:
+            continue
+        refuse(f"perms-ref-{name}", ref(sets=value), "malformed perms_ref", f"perms_ref: {name.replace('-', ' ')}.")
+    refuse("perms-ref-string", token(c=claims(perms=["*"], perms_ref="buyer")), "malformed perms_ref",
+           "perms_ref is an object.")
+    refuse("perms-ref-null", token(c=claims(perms=["*"], perms_ref=None)), "malformed perms_ref",
+           "A null perms_ref is malformed, not absent.")
+    refuse("perms-ref-name-128-code-points", ref(sets=("😀" * 128,)), "unknown permission set",
+           "A name of 128 code points is well formed (it just isn't in the document).")
+    refuse("perms-ref-unknown-set", ref(sets=("buyer", "ghost")), "unknown permission set",
+           "A set the document doesn't have.")
+    refuse("perms-ref-unpublished", ref(v=V_UNPUBLISHED), "permission sets unavailable",
+           "No document has this version.")
+    refuse("perms-ref-mismatch", ref(v=V_MISMATCH), "permission sets unavailable",
+           "The document served for this version doesn't hash to it.")
+    for name, body in BAD_DOCS.items():
+        refuse(f"perms-ref-document-{name}", ref(v=document_version(body.encode())), "permission sets unavailable",
+               f"A document that hashes to its version but doesn't check out: {name.replace('-', ' ')}.")
+    refuse("order-perms-before-perms-ref", ref(sets={"sets": []}, perms=("order.own",)), "malformed permission",
+           "perms is checked before perms_ref.")
+    refuse("order-perms-ref-before-scope", token(c=claims(perms=["*"], perms_ref={"v": V_A}, scope=" a")),
+           "malformed perms_ref", "perms_ref is checked before scope.")
+    refuse("order-dev-before-fetch", ref(v=V_UNPUBLISHED, dev=True), "dev-mode token refused outside dev mode",
+           "The document is fetched only for a token every other check accepts.")
+    refuse("order-unavailable-before-unknown-set", ref(v=V_UNPUBLISHED, sets=("ghost",)), "permission sets unavailable",
+           "Without the document, no set can be known.")
+
 
 def main() -> None:
     build()
@@ -502,6 +586,7 @@ def main() -> None:
         "jwks": JWKS,
         "validator": {"issuer": ISSUER, "audience": [MCP], "leeway": 30, "dev": False, "max_token_bytes": 16384,
                       "now": NOW},
+        "permission_sets": PERMISSION_SETS,
         "cases": CASES,
     }
     out = ROOT / "spec" / "token-vectors.json"

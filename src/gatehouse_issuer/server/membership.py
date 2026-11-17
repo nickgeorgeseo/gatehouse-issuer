@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import cached_property
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Protocol, Union, runtime_checkable
 
 from ..jwks import JWKSCache, KeySource, StaticKeys, check_fetch_url, parse_jwks
 from ..permissions import MalformedPermission, PermissionSet
+from ..permsets import document_version, encode_document
 
 __all__ = [
     "Agent",
@@ -229,6 +231,9 @@ class Directory:
     """OAuth scope → the most a token granted that scope may hold (B15)."""
     client_metadata: MetadataPolicy = MetadataPolicy()
     authorize: AuthorizeSettings = AuthorizeSettings()
+    reference_audiences: frozenset[str] = frozenset()
+    """Audiences marked ``perms_by_reference``, whose validators take a
+    token's permission sets by reference when it won't fit (B38)."""
 
     def member(self, member_id: str) -> Member | None:
         return self.members.get(member_id)
@@ -248,6 +253,18 @@ class Directory:
         unexpanded; patterns another one already covers are dropped."""
         sets = [self.permission_sets[s] for g in groups for s in self.groups.get(g, ())]
         return PermissionSet.merge(sets)
+
+    def set_names_for(self, groups: Iterable[str]) -> tuple[str, ...]:
+        """The permission sets behind these groups, by name: what a token
+        carries in ``perms_ref`` (B36). Their union is ``permissions_for``."""
+        return tuple(sorted({s for g in groups for s in self.groups.get(g, ())}))
+
+    @cached_property
+    def permission_set_document(self) -> tuple[str, bytes]:
+        """``(version, body)``: every permission set, as validators fetch
+        them by version (B37, B39). Computed once per snapshot."""
+        body = encode_document(self.permission_sets)
+        return document_version(body), body
 
     def scope_ceiling(self, scopes: Iterable[str]) -> PermissionSet:
         """The union of the ceilings of these scopes. A scope with no
@@ -376,8 +393,35 @@ def _keys(entry: dict[str, Any], where: str) -> KeySource:
     return StaticKeys(document, allowed_algs=CLIENT_ASSERTION_ALGS)
 
 
+def _audiences(value: Any) -> tuple[frozenset[str], frozenset[str]]:
+    """``audiences:`` entries are URLs, or ``{url: ..., perms_by_reference:
+    true}`` for an audience whose validators take permission sets by
+    reference (B38). Returns (every audience, those by reference)."""
+    if value is None:
+        return frozenset(), frozenset()
+    if not isinstance(value, list):
+        raise ConfigError("audiences must be a list")
+    every, by_reference = [], []
+    for i, entry in enumerate(value):
+        if isinstance(entry, dict):
+            _only(entry, {"url", "perms_by_reference"}, f"audiences[{i}]")
+            url, flag = entry.get("url"), entry.get("perms_by_reference", False)
+            if not isinstance(flag, bool):
+                raise ConfigError(f"audiences[{i}].perms_by_reference must be true or false")
+            if flag:
+                by_reference.append(url)
+        else:
+            url = entry
+        if not isinstance(url, str) or not url:
+            raise ConfigError(f"audiences[{i}] must be a URL, or {{url: ..., perms_by_reference: true}}")
+        if url in every:
+            raise ConfigError(f"audiences: {url!r} is listed twice")
+        every.append(url)
+    return frozenset(every), frozenset(by_reference)
+
+
 def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
-    audiences = frozenset(_strings(raw.get("audiences"), "audiences"))
+    audiences, reference_audiences = _audiences(raw.get("audiences"))
     if not audiences:
         raise ConfigError("audiences: list at least one service or MCP server URL")
     if issuer in audiences:
@@ -525,6 +569,7 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         members_in_store=membership == "store",
         client_metadata=client_metadata,
         authorize=AuthorizeSettings(default_scopes, consent_days),
+        reference_audiences=reference_audiences,
     )
 
 

@@ -13,8 +13,11 @@ An access token is a JWT signed ES256, with header ``typ: at+jwt``
 ``sid``                  the session, for revocation
 ``scope``                coarse OAuth scopes, space-separated (optional)
 ``org``                  the active organisation (optional)
-``perms``                merged grant and deny patterns, unexpanded
+``perms``                merged grant and deny patterns, unexpanded; with ``perms_ref``,
+                         a ceiling on the named sets
 ``perms_v``              ``1``
+``perms_ref``            ``{"sets": [...], "v": "<version>"}``: permission sets by reference,
+                         for a token too big to carry them (optional; B36)
 ``act``                  ``{"sub": "agent:<id>"}`` on an agent's token, ``{"sub": "client:<id>"}`` on
                          a token ``/authorize`` gave a client that isn't first-party (optional)
 ``authorization_details`` RFC 9396 entries pinning the token to records (optional)
@@ -44,7 +47,7 @@ __all__ = [
 
 ACCESS_TOKEN_TYP = "at+jwt"
 REQUIRED_CLAIMS = ("iss", "sub", "aud", "exp", "iat", "nbf", "jti", "client_id", "sid", "perms", "perms_v")
-OPTIONAL_CLAIMS = ("scope", "org", "act", "authorization_details", "dev")
+OPTIONAL_CLAIMS = ("scope", "org", "act", "authorization_details", "dev", "perms_ref")
 KNOWN_CLAIMS = frozenset(REQUIRED_CLAIMS + OPTIONAL_CLAIMS)
 
 #: The issuance size budget (design G11). A token over it is refused when
@@ -153,6 +156,7 @@ class AccessTokenClaims:
     authorization_details: tuple[AuthorizationDetail, ...] | None = None
     dev: bool = False
     nbf: int | None = field(default=None)
+    perms_ref: Mapping[str, Any] | None = None
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -172,6 +176,8 @@ class AccessTokenClaims:
             payload["org"] = self.org
         payload["perms"] = list(self.perms)
         payload["perms_v"] = PERMS_VERSION
+        if self.perms_ref is not None:
+            payload["perms_ref"] = {"sets": list(self.perms_ref["sets"]), "v": self.perms_ref["v"]}
         if self.act is not None:
             payload["act"] = dict(self.act)
         if self.authorization_details:

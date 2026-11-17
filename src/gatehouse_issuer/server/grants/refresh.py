@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..admission import Reject, run_hooks
 from ..errors import invalid_grant, invalid_scope, invalid_target
+from ..permsets import PermsBasis
 from . import TokenRequest
 
 if TYPE_CHECKING:
@@ -77,11 +78,13 @@ class RefreshTokenGrant:
 
         if session.origin == "authorization_code":
             perms, act = issuer.authorization_grant(client, member, scope)
+            basis = issuer.authorization_basis(client, member, scope)
         else:
             perms, act = directory.permissions_for(member.groups), None
-        token, claims = issuer.mint(
+            basis = PermsBasis(directory.set_names_for(member.groups))
+        token, claims = await issuer.mint(
             sub=member.id, aud=target, client_id=client_id, sid=session.sid, perms=perms, scope=scope,
-            org=member.org, act=act,
+            org=member.org, act=act, basis=basis, budget=request.max_token_bytes,
         )
         issuer.record("token_issued", outcome="ok", jti=claims.jti, aud=target, scope=scope,
                       act=act["sub"] if act else None,

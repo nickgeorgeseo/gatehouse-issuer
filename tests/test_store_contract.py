@@ -120,6 +120,17 @@ def test_key_records(store):
     assert [r["kid"] for r in store.key_records()] == ["k2"]
 
 
+def test_permission_set_documents(store):
+    """Phase 3 (B37): kept by version, marked used, dropped once unused."""
+    store.put_permission_sets("v1", b'{"a":1}', now=NOW - 1000, prune_before=0)
+    store.put_permission_sets("v2", b'{"b":2}', now=NOW, prune_before=NOW - 500)
+    assert store.permission_sets("v1") is None
+    assert store.permission_sets("v2") == b'{"b":2}'
+    store.put_permission_sets("v2", b'{"b":2}', now=NOW - 900, prune_before=NOW - 500)
+    assert store.permission_sets("v2") == b'{"b":2}', "an older touch never moves last use back"
+    assert store.permission_sets("nope") is None
+
+
 # --- what only a shared database shows -------------------------------------------------------
 
 
@@ -167,6 +178,25 @@ def test_replicas_starting_together_share_one_schema():
     assert b.session(s.sid).member_id == "alice"
     for x in stores:
         x.close()
+
+
+def test_a_schema_2_postgres_store_moves_to_schema_3():
+    if not POSTGRES:
+        pytest.skip("set GATEHOUSE_ISSUER_TEST_POSTGRES to run the Postgres store")
+    from gatehouse_issuer.server.postgres import PostgresStore
+
+    schema = "m_" + secrets.token_hex(6)
+    first = PostgresStore(POSTGRES, schema=schema, max_size=2)
+    with first._pool.connection() as conn:
+        conn.execute("DROP TABLE permission_set_documents")
+        conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema'")
+        conn.commit()
+    first.close()
+    again = PostgresStore(POSTGRES, schema=schema, max_size=2)
+    assert again._one("SELECT value FROM meta WHERE key = 'schema'")["value"] == "3"
+    again.put_permission_sets("v", b"{}", now=NOW, prune_before=0)
+    assert again.permission_sets("v") == b"{}"
+    again.close()
 
 
 # --- config ------------------------------------------------------------------------------------

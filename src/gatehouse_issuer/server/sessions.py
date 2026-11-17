@@ -49,7 +49,7 @@ __all__ = [
 
 REFRESH_PREFIX = "gir_"
 CODE_PREFIX = "gic_"
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"
 
 RotateStatus = Literal["rotated", "sibling", "reused", "expired", "unknown", "revoked", "wrong_client"]
 
@@ -181,6 +181,18 @@ class SessionStore(Protocol):
     def ping(self) -> None: ...
 
 
+@runtime_checkable
+class PermissionSetStore(Protocol):
+    """Permission-set documents by version (decision B37), so every replica
+    can serve a version another one minted tokens for."""
+
+    def put_permission_sets(self, version: str, body: bytes, *, now: int, prune_before: int) -> None:
+        """Keep ``body`` under ``version``, marked used at ``now``, and drop
+        versions last used before ``prune_before``."""
+
+    def permission_sets(self, version: str) -> bytes | None: ...
+
+
 def hash_refresh_token(token: str) -> str:
     # A 256-bit random secret needs no slow hash: there's nothing to guess.
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -273,6 +285,15 @@ CREATE TABLE IF NOT EXISTS consents (
 );
 """
 
+# Phase 3 (schema 3). Applied to a new database, and to a schema 1 or 2 one.
+_SCHEMA_3 = """
+CREATE TABLE IF NOT EXISTS permission_set_documents (
+    version TEXT PRIMARY KEY,
+    body BLOB NOT NULL,
+    last_used_at INTEGER NOT NULL
+);
+"""
+
 
 class SqliteSessionStore:
     """One SQLite file. Writes are serialised in-process and use
@@ -298,9 +319,9 @@ class SqliteSessionStore:
             row = None
             if self._db.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
                 row = self._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
-            if row is not None and row["value"] not in ("1", _SCHEMA_VERSION):
+            if row is not None and row["value"] not in ("1", "2", _SCHEMA_VERSION):
                 raise RuntimeError(f"{self.path} has schema {row['value']}, this version needs {_SCHEMA_VERSION}")
-            self._db.executescript("BEGIN;" + _SCHEMA + _SCHEMA_2 + "COMMIT;")
+            self._db.executescript("BEGIN;" + _SCHEMA + _SCHEMA_2 + _SCHEMA_3 + "COMMIT;")
             columns = {r["name"] for r in self._db.execute("PRAGMA table_info(sessions)")}
             if "origin" not in columns:
                 self._db.execute("ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'id_token'")
@@ -485,6 +506,20 @@ class SqliteSessionStore:
                 return False
             self._maybe_purge(db, now)
             return True
+
+    def put_permission_sets(self, version: str, body: bytes, *, now: int, prune_before: int) -> None:
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO permission_set_documents (version, body, last_used_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (version) DO UPDATE SET last_used_at = MAX(last_used_at, excluded.last_used_at)",
+                (version, body, now),
+            )
+            db.execute("DELETE FROM permission_set_documents WHERE last_used_at < ?", (prune_before,))
+
+    def permission_sets(self, version: str) -> bytes | None:
+        with self._lock:
+            row = self._db.execute("SELECT body FROM permission_set_documents WHERE version = ?", (version,)).fetchone()
+        return None if row is None else bytes(row["body"])
 
     def ping(self) -> None:
         with self._lock:

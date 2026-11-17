@@ -5,6 +5,7 @@ can run several issuers side by side (design goal 7).
 
 from __future__ import annotations
 
+import dataclasses
 import secrets
 import sys
 import time
@@ -28,6 +29,7 @@ from .errors import OAuthError, invalid_client, invalid_request, invalid_scope, 
 from .grants import ACCESS_TOKEN_TYPE, GrantHandler, TokenRequest, default_grants
 from .clients.cimd import DocumentRejected, MetadataClient, MetadataDocuments, is_client_id_url
 from .membership import ClientTokens, Directory, Member, PublicClient, ServiceClient
+from .permsets import TOUCH_SECONDS, OwnPermissionSets, PermsBasis, retention_seconds
 from .sessions import AuthorizationStore, SessionStore
 from .upstream import Upstream
 
@@ -35,6 +37,9 @@ from .upstream import Upstream
 UserClient = Union[PublicClient, MetadataClient]
 
 __all__ = ["Issuer"]
+
+#: How ``["*"]`` comes out of ``PermissionSet.to_claim()``.
+_EVERYTHING = PermissionSet.parse(["*"]).to_claim()
 
 
 class _RingKeys:
@@ -99,6 +104,8 @@ class Issuer:
         self.members = members
         """Where members live with ``membership: store`` (B19); else ``None``."""
         self.documents = documents or MetadataDocuments(clock=clock)
+        self._touched: dict[str, int] = {}
+        """Permission-set versions this process wrote to the store, and when (B37)."""
         self.grants: dict[str, GrantHandler] = {}
         for grant in default_grants() if grants is None else grants:
             self.register_grant(grant)
@@ -142,8 +149,33 @@ class Issuer:
     def own_validator(self, audience: str) -> TokenValidator:
         return TokenValidator(
             self.config.issuer, audience, keys=self._own_keys, leeway=self.config.tokens.leeway_seconds,
-            dev=self.dev, clock=self._clock,
+            dev=self.dev, clock=self._clock, permission_sets=OwnPermissionSets(self),
         )
+
+    def permission_set_body(self, version: str) -> bytes | None:
+        """The permission-set document for ``version``: the directory's
+        current one, or one a replica recorded in the store (B37)."""
+        current, body = self.directory.permission_set_document
+        if version == current:
+            return body
+        lookup = getattr(self.sessions, "permission_sets", None)
+        return None if lookup is None else lookup(version)
+
+    async def _touch_version(self, version: str, body: bytes) -> None:
+        """Record that a token names ``version``, at most once a minute, so
+        every replica can serve it until no token naming it can be valid."""
+        now = self.now()
+        last = self._touched.get(version)
+        if last is not None and now - last < TOUCH_SECONDS:
+            return
+        put = getattr(self.sessions, "put_permission_sets", None)
+        if put is None:
+            raise OAuthError("server_error", "this store can't keep permission sets by reference", status=500)
+        await self.db(put, version, body, now=now, prune_before=now - retention_seconds(self))
+        self._touched[version] = now
+        for old in [v for v, at in self._touched.items() if now - at >= TOUCH_SECONDS]:
+            if old != version:
+                del self._touched[old]
 
     def target(
         self, request: TokenRequest, allowed: Iterable[str], audit: Mapping[str, Any], *, default: str | None = None
@@ -273,7 +305,19 @@ class Issuer:
             perms = perms.intersect(client.ceiling)
         return perms, {"sub": client_subject(client.id)}
 
-    def mint(
+    def authorization_basis(self, client: UserClient, member: Member, scope: str) -> PermsBasis:
+        """How :meth:`authorization_grant`'s permissions are made, for a
+        token that names its sets by reference (B36)."""
+        directory = self.directory
+        sets = directory.set_names_for(member.groups)
+        if client.first_party:
+            return PermsBasis(sets)
+        ceiling = directory.scope_ceiling(scope.split())
+        if client.ceiling is not None:
+            ceiling = ceiling.intersect(client.ceiling)
+        return PermsBasis(sets, ceiling)
+
+    async def mint(
         self,
         *,
         sub: str,
@@ -286,7 +330,14 @@ class Issuer:
         act: Mapping[str, str] | None = None,
         details: Sequence[AuthorizationDetail] | None = None,
         exp: int | None = None,
+        basis: PermsBasis | None = None,
+        budget: int | None = None,
     ) -> tuple[str, AccessTokenClaims]:
+        """Sign an access token. ``perms`` is what it allows; ``basis`` says
+        how they were made, so a token over its budget (``tokens.max_bytes``,
+        or ``budget`` when that's smaller, as in cookie mode) can name its
+        permission sets instead, for an audience that takes them by
+        reference (B38). Anything still over the budget is refused."""
         now = self.now()
         claims = AccessTokenClaims(
             iss=self.config.issuer, sub=sub, aud=aud, iat=now, exp=exp or now + self.config.tokens.access_seconds,
@@ -294,20 +345,38 @@ class Issuer:
             scope=scope or None, org=org, act=act, authorization_details=tuple(details) if details else None,
             dev=self.dev,
         )
-        try:
-            token = sign_jwt({"typ": ACCESS_TOKEN_TYP}, claims.to_payload(), ring=self.keys, now=now)
-        except NoSigningKey as exc:
-            raise OAuthError("temporarily_unavailable", "the issuer has no signing key", status=503,
-                             audit_reason=str(exc)) from None
-        budget = self.config.tokens.max_bytes
-        if len(token) > budget:
+        limit = self.config.tokens.max_bytes if budget is None else min(budget, self.config.tokens.max_bytes)
+        token = self._sign(claims, now)
+        by_reference = aud in self.directory.reference_audiences
+        if len(token) > limit and basis is not None and by_reference:
+            if basis.version is None:
+                version, body = self.directory.permission_set_document
+            else:
+                version, body = basis.version, await self.db(self.permission_set_body, basis.version)
+            if body is not None:
+                ceiling = ["*"] if basis.ceiling is None else basis.ceiling.simplified().to_claim()
+                if ceiling == _EVERYTHING:
+                    ceiling = ["*"]  # written as B36 writes it
+                claims = dataclasses.replace(claims, perms=ceiling, perms_ref={"sets": list(basis.sets), "v": version})
+                token = self._sign(claims, now)
+                if len(token) <= limit:
+                    await self._touch_version(version, body)
+        if len(token) > limit:
+            hint = "" if by_reference else f", or mark {aud} perms_by_reference in audiences"
             raise OAuthError(
                 "server_error",
-                f"the token would be {len(token)} bytes, over the {budget}-byte budget; "
-                "the member's permission sets need trimming",
+                f"the token would be {len(token)} bytes, over the {limit}-byte budget; "
+                f"the member's permission sets need trimming{hint}",
                 status=500,
             ).with_audit(sub=sub, client_id=client_id)
         return token, claims
+
+    def _sign(self, claims: AccessTokenClaims, now: int) -> str:
+        try:
+            return sign_jwt({"typ": ACCESS_TOKEN_TYP}, claims.to_payload(), ring=self.keys, now=now)
+        except NoSigningKey as exc:
+            raise OAuthError("temporarily_unavailable", "the issuer has no signing key", status=503,
+                             audit_reason=str(exc)) from None
 
     def token_response(
         self, token: str, claims: AccessTokenClaims, *, refresh_token: str | None = None, exchange: bool = False

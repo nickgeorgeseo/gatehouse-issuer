@@ -174,6 +174,9 @@ def create_app(issuer: Issuer) -> Starlette:
         from .admin import admin_routes
 
         routes.extend(admin_routes(issuer))
+    from .permsets import permission_set_routes
+
+    routes.extend(permission_set_routes(issuer))
     if issuer.config.cookies.enabled:
         from .cookies import cookie_routes
 
