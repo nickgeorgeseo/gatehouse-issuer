@@ -42,6 +42,7 @@ __all__ = [
     "ConfigError",
     "ConfigSource",
     "IssuerConfig",
+    "LoginSettings",
     "RateLimits",
     "TokenSettings",
     "UpstreamSettings",
@@ -49,7 +50,9 @@ __all__ = [
     "parse_config",
 ]
 
-DIRECTORY_KEYS = ("audiences", "clients", "agents", "groups", "permission_sets", "members")
+DIRECTORY_KEYS = (
+    "audiences", "clients", "agents", "groups", "permission_sets", "members", "scopes", "client_metadata", "authorize",
+)
 TOP_KEYS = (
     "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",
     "rate_limits", "trusted_proxies", *DIRECTORY_KEYS,
@@ -82,6 +85,28 @@ class TokenSettings:
 
 
 @dataclass(frozen=True)
+class LoginSettings:
+    """How ``/authorize`` signs a user in at the upstream (decision B14).
+
+    - ``oidc``: the issuer is the provider's OIDC client and sends the
+      browser there. It authenticates with ``private_key_file``
+      (``private_key_jwt``) or ``client_secret_file``.
+    - ``handoff``: a sign-in page you host (``handoff_url``) signs the user
+      in, Firebase for example, and posts the ID token back.
+    - ``dev``: the ``--dev`` sign-in form.
+
+    Only file paths are kept here, never the secrets themselves.
+    """
+
+    kind: str
+    client_id: str | None = None
+    private_key_file: Path | None = None
+    client_secret_file: Path | None = None
+    scopes: tuple[str, ...] = ("openid",)
+    handoff_url: str | None = None
+
+
+@dataclass(frozen=True)
 class UpstreamSettings:
     kind: str  # "oidc", "firebase" or "dev"
     issuer: str | None = None
@@ -89,6 +114,8 @@ class UpstreamSettings:
     algorithms: tuple[str, ...] = ("RS256", "ES256", "PS256")
     session_claims: tuple[str, ...] = ()
     key_file: Path | None = None
+    login: LoginSettings | None = None
+    """``None``: no sign-in at ``/authorize``, which is then off."""
 
 
 @dataclass(frozen=True)
@@ -145,9 +172,75 @@ def _check_issuer(value: Any, dev: bool) -> str:
     raise ConfigError("issuer must be https (http only to localhost, or with --dev)")
 
 
+def _secret_file(value: Any, base: Path, where: str) -> Path:
+    import stat
+
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{where} must be a path")
+    path = Path(value).expanduser()
+    path = path if path.is_absolute() else base / path
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        raise ConfigError(f"{where}: no file at {path}") from None
+    if not stat.S_ISREG(mode):
+        raise ConfigError(f"{where}: {path} isn't a file")
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise ConfigError(f"{where}: {path} is readable by others (mode {stat.S_IMODE(mode):o}); chmod 600 it")
+    return path
+
+
+def _handoff_url(value: Any, dev: bool, where: str) -> str:
+    if isinstance(value, str):
+        parts = urllib.parse.urlsplit(value)
+        if not parts.fragment and parts.hostname and (
+            parts.scheme == "https" or (parts.scheme == "http" and (dev or _is_loopback(parts.hostname)))
+        ):
+            return value
+    raise ConfigError(f"{where} must be the https URL of your sign-in page (http only to localhost, or with --dev)")
+
+
+def _login(raw: Any, kind: str, client_id: str | None, base: Path, dev: bool) -> LoginSettings | None:
+    if kind == "dev":
+        if raw is not None:
+            raise ConfigError("upstream.login: the dev upstream signs in with its own form; leave login out")
+        return LoginSettings("dev")
+    if raw is None:
+        return None
+    where = "upstream.login"
+    section = _mapping(raw, where)
+    if "handoff" in section:
+        _only(section, {"handoff"}, where)
+        return LoginSettings("handoff", handoff_url=_handoff_url(section["handoff"], dev, f"{where}.handoff"))
+    if kind == "firebase":
+        raise ConfigError(
+            f"{where}: Firebase has no authorize endpoint for other servers; use handoff: <your sign-in page>"
+        )
+    _only(section, {"client_id", "private_key_file", "client_secret_file", "scopes"}, where)
+    login_client = section.get("client_id", client_id)
+    if not isinstance(login_client, str) or not login_client:
+        raise ConfigError(f"{where}.client_id must be the issuer's client ID at the provider")
+    given = [k for k in ("private_key_file", "client_secret_file") if k in section]
+    if len(given) != 1:
+        raise ConfigError(
+            f"{where}: give exactly one of private_key_file (private_key_jwt, preferred) or client_secret_file"
+        )
+    scopes = tuple(dict.fromkeys(_strings(section.get("scopes"), f"{where}.scopes"))) or ("openid",)
+    if "openid" not in scopes:
+        raise ConfigError(f"{where}.scopes must include openid")
+    return LoginSettings(
+        "oidc", client_id=login_client,
+        private_key_file=_secret_file(section["private_key_file"], base, f"{where}.private_key_file")
+        if "private_key_file" in section else None,
+        client_secret_file=_secret_file(section["client_secret_file"], base, f"{where}.client_secret_file")
+        if "client_secret_file" in section else None,
+        scopes=scopes,
+    )
+
+
 def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettings:
     section = _mapping(raw, "upstream")
-    _only(section, {"oidc", "client_id", "firebase", "dev", "algorithms", "session_claims"}, "upstream")
+    _only(section, {"oidc", "client_id", "firebase", "dev", "algorithms", "session_claims", "login"}, "upstream")
     kinds = [k for k in ("oidc", "firebase", "dev") if k in section]
     if len(kinds) != 1:
         raise ConfigError("upstream: give exactly one of oidc, firebase or dev")
@@ -158,7 +251,8 @@ def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettin
             raise ConfigError("upstream.dev must be true")
         if not dev:
             raise ConfigError("upstream.dev is the fake identity provider: it only runs with --dev")
-        return UpstreamSettings("dev", session_claims=session_claims, key_file=data_dir / "dev-upstream-keys.json")
+        return UpstreamSettings("dev", session_claims=session_claims, key_file=data_dir / "dev-upstream-keys.json",
+                                login=_login(section.get("login"), "dev", None, base, dev))
     if kind == "firebase":
         project = section["firebase"]
         if not isinstance(project, str) or not project:
@@ -166,6 +260,7 @@ def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettin
         return UpstreamSettings(
             "firebase", issuer=f"https://securetoken.google.com/{project}", client_id=project,
             algorithms=("RS256",), session_claims=session_claims,
+            login=_login(section.get("login"), "firebase", project, base, dev),
         )
     issuer = section["oidc"]
     if not isinstance(issuer, str) or not issuer.startswith(("https://", "http://localhost", "http://127.0.0.1")):
@@ -178,7 +273,8 @@ def _upstream(raw: Any, base: Path, data_dir: Path, dev: bool) -> UpstreamSettin
         if alg not in ("RS256", "ES256", "PS256"):
             raise ConfigError(f"upstream.algorithms: {alg!r} isn't allowed (RS256, ES256 or PS256 only)")
     return UpstreamSettings("oidc", issuer=issuer.rstrip("/"), client_id=client_id, algorithms=algorithms,
-                            session_claims=session_claims)
+                            session_claims=session_claims,
+                            login=_login(section.get("login"), "oidc", client_id, base, dev))
 
 
 def _hooks(raw: Any) -> tuple[tuple[Callable[..., Any], ...], tuple[str, ...]]:
