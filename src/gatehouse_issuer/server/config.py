@@ -59,7 +59,7 @@ DIRECTORY_KEYS = (
 )
 TOP_KEYS = (
     "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",
-    "rate_limits", "trusted_proxies", "cookies", "revocations", *DIRECTORY_KEYS,
+    "rate_limits", "trusted_proxies", "cookies", "revocations", "admin_ui", *DIRECTORY_KEYS,
 )
 
 
@@ -169,6 +169,8 @@ class IssuerConfig:
     source: Path | None = None
     cookies: CookieSettings = CookieSettings()
     revocations: RevocationSettings = RevocationSettings()
+    admin_ui: bool = False
+    """The admin UI at ``/admin/ui/`` (decisions B41 to B43, B48, B49)."""
     kms_key: str | None = None
     """``keys.gcp_kms``: signing keys are Cloud KMS key versions (B20)."""
     postgres_dsn: str | None = None
@@ -324,6 +326,37 @@ def _revocations(raw: Any) -> RevocationSettings:
     return RevocationSettings(enabled)
 
 
+def _admin_ui(raw: Any, issuer: str, directory: Directory, upstream: UpstreamSettings, dev: bool) -> tuple[bool, Directory]:
+    """``admin_ui: true`` turns on the admin UI. It needs the admin API's
+    audience, Secure cookies, and a way to sign admins in at ``/authorize``.
+    Its client is built in, first-party, and lives 30 minutes idle and 12
+    hours at most (B49)."""
+    if raw is None or raw is False:
+        return False, directory
+    if raw is not True:
+        raise ConfigError("admin_ui must be true or false")
+    from .admin import admin_audience
+    from .membership import ADMIN_UI_CLIENT, ClientTokens, PublicClient
+
+    audience = admin_audience(issuer)
+    if audience not in directory.audiences:
+        raise ConfigError(f"admin_ui: add {audience} to audiences (the admin API the UI signs in to)")
+    parts = urllib.parse.urlsplit(issuer)
+    if parts.scheme != "https" and not (dev or _is_loopback(parts.hostname or "")):
+        raise ConfigError("admin_ui needs an https issuer (its cookies are Secure)")
+    if upstream.login is None:
+        raise ConfigError("admin_ui: set upstream.login, so admins can sign in at /authorize")
+    client = PublicClient(
+        ADMIN_UI_CLIENT, audiences=frozenset({audience}), scopes=frozenset(),
+        redirect_uris=(issuer.rstrip("/") + "/admin/ui/callback",), first_party=True, name="gatehouse-issuer admin",
+        tokens=ClientTokens(refresh_idle_seconds=30 * 60, session_max_seconds=12 * 3600),
+    )
+    import dataclasses
+    from types import MappingProxyType
+
+    return True, dataclasses.replace(directory, clients=MappingProxyType({**directory.clients, ADMIN_UI_CLIENT: client}))
+
+
 def _cookies(raw: Any, issuer: str, directory: Directory, dev: bool) -> CookieSettings:
     from .membership import PublicClient
 
@@ -450,6 +483,8 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
 
     hooks, hook_names = _hooks(raw.get("admission"))
     directory = parse_directory(raw, issuer=issuer)
+    upstream = _upstream(raw.get("upstream"), base_dir, data_dir, dev)
+    admin_ui, directory = _admin_ui(raw.get("admin_ui"), issuer, directory, upstream, dev)
 
     return IssuerConfig(
         issuer=issuer,
@@ -458,7 +493,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         jwks_cache_seconds=jwks_cache,
         sqlite_path=path(store.get("sqlite"), data_dir / "issuer.db"),
         tokens=tokens,
-        upstream=_upstream(raw.get("upstream"), base_dir, data_dir, dev),
+        upstream=upstream,
         admission=hooks,
         admission_names=hook_names,
         audit_jsonl=audit_jsonl,
@@ -469,6 +504,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         source=source,
         cookies=_cookies(raw.get("cookies"), issuer, directory, dev),
         revocations=_revocations(raw.get("revocations")),
+        admin_ui=admin_ui,
         postgres_dsn=postgres,
         store_schema=schema,
         kms_key=kms_key,

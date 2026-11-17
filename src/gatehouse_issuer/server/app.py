@@ -174,6 +174,10 @@ def create_app(issuer: Issuer) -> Starlette:
         from .admin import admin_routes
 
         routes.extend(admin_routes(issuer))
+        if issuer.config.admin_ui:
+            from .admin.ui import admin_ui_routes
+
+            routes.extend(admin_ui_routes(issuer, limit=limit_ip))
     from .permsets import permission_set_routes
 
     routes.extend(permission_set_routes(issuer))

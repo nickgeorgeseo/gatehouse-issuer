@@ -46,6 +46,10 @@ __all__ = [
     "parse_directory",
 ]
 
+#: Client IDs the issuer keeps for itself: the admin UI's (decisions B42, B49).
+ADMIN_UI_CLIENT = "gatehouse-issuer-admin"
+RESERVED_CLIENT_IDS = frozenset({ADMIN_UI_CLIENT})
+
 #: Client, agent and member IDs: they end up in tokens and audit lines.
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
 _SCOPE = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")  # RFC 6749 scope-token
@@ -466,6 +470,8 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
     for client_id, entry in _mapping(raw.get("clients"), "clients").items():
         where = f"clients.{client_id}"
         _id(client_id, "clients")
+        if client_id in RESERVED_CLIENT_IDS:
+            raise ConfigError(f"{where}: {client_id!r} is reserved for the issuer's own admin UI")
         entry = _mapping(entry, where)
         kind = entry.get("type")
         if kind == "public":
