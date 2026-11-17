@@ -75,11 +75,18 @@ def cmd_keys(args: argparse.Namespace) -> int:
 
     config = _config(args)
     now = int(time.time())
-    if args.action == "init":
+    if args.action == "init" and config.kms_key is None:
         LocalFileKeyBackend.initialise(config.keys_file, now=now)
         print(f"created {config.keys_file} with one signing key")
         return 0
     ring = key_ring(config)
+    if args.action == "init":
+        if ring.backend.records():
+            print("the key already has versions in the store; use keys rotate to add one", file=sys.stderr)
+            return 1
+        key = ring.backend.create(now=now, activate_at=now)
+        print(f"created {key.kid} in Cloud KMS; it signs now")
+        return 0
     if args.action == "list":
         for s in ring.status(now):
             print(f"{s.kid}  {s.state:<8}  activates {_when(s.activate_at)}  retires {_when(s.retire_at)}  "

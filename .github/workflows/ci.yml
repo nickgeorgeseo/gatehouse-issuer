@@ -66,6 +66,7 @@ jobs:
         pyyaml==6.0.1
         psycopg==3.2.1
         psycopg-pool==3.2.0
+        google-auth==2.29.0
       # A throwaway database in this job's service container; the password reaches libpq the usual way.
       GATEHOUSE_ISSUER_TEST_POSTGRES: postgresql://issuer@127.0.0.1:5432/issuer
       PGPASSWORD: ci-only
@@ -77,7 +78,7 @@ jobs:
         with:
           python-version: "3.12"
       # Our own requirements keep their extras ([crypto], [binary]); the pins only set versions.
-      - run: pip install -e ".[server,gatehouse,postgres,dev]" $FLOORS
+      - run: pip install -e ".[server,gatehouse,postgres,gcp-kms,dev]" $FLOORS
       - name: The pins are pyproject.toml's floors
         shell: python
         run: |
@@ -123,8 +124,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
-      - run: pip install -e ".[server,gatehouse,postgres,dev]"
-      - run: pip list | grep -iE "^(psycopg|psycopg-binary|psycopg-pool) "
+      - run: pip install -e ".[server,gatehouse,postgres,gcp-kms,dev]"
+      - run: pip list | grep -iE "^(psycopg|psycopg-binary|psycopg-pool|google-auth) "
       - run: pytest -q
 
   lint:

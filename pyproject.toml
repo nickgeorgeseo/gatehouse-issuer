@@ -31,6 +31,8 @@ server = ["starlette>=0.40", "uvicorn>=0.31.1", "pyyaml>=6.0.1", "anyio>=4.1"]
 gatehouse = ["mcp-gatehouse>=0.6,<0.7"]
 # The store in Postgres (decision B20). psycopg 3.2.0's metadata pins a dev build of psycopg-binary, so 3.2.1.
 postgres = ["psycopg[binary]>=3.2.1", "psycopg-pool>=3.2"]
+# Signing keys in Google Cloud KMS, over its REST API (decision B20).
+gcp-kms = ["google-auth[requests]>=2.29"]
 dev = [
     "pytest>=8",
     "anyio>=4",

@@ -159,6 +159,8 @@ class IssuerConfig:
     dev: bool
     source: Path | None = None
     cookies: CookieSettings = CookieSettings()
+    kms_key: str | None = None
+    """``keys.gcp_kms``: signing keys are Cloud KMS key versions (B20)."""
     postgres_dsn: str | None = None
     """``store.postgres``: the store is Postgres, not SQLite (B20)."""
     store_schema: str | None = None
@@ -362,7 +364,15 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
     data_dir = path(raw.get("data_dir"), Path(default_data) if default_data else base_dir / ".gatehouse-issuer")
 
     keys = _mapping(raw.get("keys"), "keys")
-    _only(keys, {"file", "jwks_cache_seconds"}, "keys")
+    _only(keys, {"file", "jwks_cache_seconds", "gcp_kms"}, "keys")
+    kms_key = keys.get("gcp_kms")
+    if kms_key is not None:
+        from ..keys.gcpkms import KMS_KEY_NAME
+
+        if "file" in keys:
+            raise ConfigError("keys: give file or gcp_kms, not both")
+        if not isinstance(kms_key, str) or not KMS_KEY_NAME.fullmatch(kms_key):
+            raise ConfigError("keys.gcp_kms must be projects/P/locations/L/keyRings/R/cryptoKeys/K")
     jwks_cache = _int(keys, "jwks_cache_seconds", 300, "keys")
     if not 60 <= jwks_cache <= 3600:
         raise ConfigError("keys.jwks_cache_seconds must be between 60 and 3600")
@@ -441,6 +451,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         cookies=_cookies(raw.get("cookies"), issuer, directory, dev),
         postgres_dsn=postgres,
         store_schema=schema,
+        kms_key=kms_key,
     )
 
 
