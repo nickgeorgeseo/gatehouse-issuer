@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ..admission import Reject, run_hooks
-from ..errors import invalid_grant, invalid_scope
+from ..errors import invalid_grant, invalid_scope, invalid_target
 from . import TokenRequest
 
 if TYPE_CHECKING:
@@ -63,6 +63,11 @@ class RefreshTokenGrant:
             raise invalid_grant(f"sign in again: {outcome.reason}").with_audit(recorded=True)
 
         target = issuer.target(request, client.audiences, audit, default=session.audience)
+        if session.origin == "authorization_code" and not client.first_party and target != session.audience:
+            # The user consented to this client for one resource (B14); a
+            # refresh can't carry that consent somewhere else.
+            raise invalid_target(f"this session is for {session.audience} only: the user consented to that "
+                                 "resource").with_audit(**audit)
         original = set(session.scope.split())
         requested = request.get("scope")
         if requested is not None and not set(requested.split()) <= original:

@@ -89,7 +89,17 @@ class _Caller:
         return "any"
 
     def require(self, resource: str, action: str, member: Member | None, member_id: str) -> None:
-        scope = self.scope_for(member, member_id)
+        self._need(resource, self.scope_for(member, member_id), action)
+
+    def require_destination(self, member: Member) -> None:
+        """Where a record lands (a new member, or one moving org) is judged by
+        its org alone, never as ``own``: otherwise ``member.org.manage``,
+        which covers ``own``, would let an admin move themselves into another
+        org and manage that one."""
+        scope = "org" if member.org is not None and self.org is not None and member.org == self.org else "any"
+        self._need("member", scope, "manage")
+
+    def _need(self, resource: str, scope: str, action: str) -> None:
         if not self.perms.allows_action(resource, scope, action):
             raise _Refused(403, "insufficient_scope", f"needs {resource}.{scope}.{action}")
 
@@ -193,9 +203,12 @@ def admin_routes(issuer: Issuer) -> list[Route]:
         directory = issuer.directory
         existing = directory.member(member_id)
         new = Member(member_id, upstream, tuple(groups), org, MappingProxyType(metadata))
-        caller.require("member", "manage", new, member_id)
-        if existing is not None:
+        if existing is None:
+            caller.require_destination(new)
+        else:
             caller.require("member", "manage", existing, member_id)
+            if new.org != existing.org:
+                caller.require_destination(new)
         for group in groups:
             if group not in directory.groups:
                 raise _Refused(400, "invalid_request", f"no group named {group!r}")

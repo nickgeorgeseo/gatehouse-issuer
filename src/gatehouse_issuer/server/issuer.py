@@ -8,6 +8,7 @@ from __future__ import annotations
 import secrets
 import sys
 import time
+import urllib.parse
 from typing import Any, Callable, Iterable, Mapping, Sequence, Union
 
 import anyio
@@ -437,7 +438,13 @@ class Issuer:
             agent = act.get("sub", "") if isinstance(act, dict) else ""
             if agent.startswith("agent:") and directory.agent(agent[len("agent:"):]) is None:
                 return inactive
-            if not is_client_id_url(client_id) and directory.client(client_id) is None and directory.agent(client_id) is None:
+            if is_client_id_url(client_id):
+                # No fetch here: the policy as it is now must still accept this client and audience.
+                policy = directory.client_metadata
+                host = urllib.parse.urlsplit(client_id).hostname or ""
+                if not policy.enabled or not policy.host_allowed(host) or claims.get("aud") not in policy.audiences:
+                    return inactive
+            elif directory.client(client_id) is None and directory.agent(client_id) is None:
                 return inactive
         body = {"active": True, "token_type": "Bearer"}
         for name in ("iss", "sub", "aud", "exp", "iat", "nbf", "jti", "client_id", "sid", "scope", "org", "act",

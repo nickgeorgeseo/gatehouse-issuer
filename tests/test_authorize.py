@@ -551,3 +551,52 @@ def test_pages_are_not_cacheable_or_frameable(flow):
     csp = page.headers["content-security-policy"]
     assert "frame-ancestors 'none'" in csp and "script-src" not in csp and "default-src 'none'" in csp
     assert f"form-action 'self' {urllib.parse.urlsplit(PARTNER_CB).scheme}://partner.example.com" in csp
+
+
+# --- found in review: the hand-off must be finished in the browser that started ---------------
+
+
+def test_a_handoff_link_sent_to_someone_else_cant_be_finished_by_the_sender(flow):
+    """The attacker starts a sign-in, sends the hand-off link to alice, whose
+    page signs her in and posts her ID token. Neither browser may go on:
+    the attacker's has the binding but not the proof, alice's the proof but
+    not the binding."""
+    attacker, alice = flow.new_browser(), flow.new_browser()
+    verifier, challenge = pkce()
+    handle = flow.handle_from_handoff(flow.authorize("spa", SPA_CB, None, challenge=challenge, resource=API,
+                                                     browser=attacker))
+    done = flow.complete(handle, sub="fb-alice", browser=alice)
+    assert done.status_code == 303
+    r = attacker.get(f"/authorize/continue?request={handle}")
+    assert r.status_code == 403 and "another browser" in html.unescape(r.text)
+    assert flow.resume(done, browser=alice).status_code in (400, 403)
+    assert flow.resume(done, browser=attacker).status_code in (400, 403), "the request is spent"
+    assert flow.h.events("code_issued") == []
+
+
+def test_a_wrong_proof_ends_the_request(flow):
+    _, challenge = pkce()
+    handle = flow.handle_from_handoff(flow.authorize(challenge=challenge))
+    done = flow.complete(handle)
+    r = flow.browser.get(f"/authorize/continue?request={handle}&proof=guess")
+    assert r.status_code == 403
+    assert flow.resume(done).status_code == 400, "a guess kills it; start again"
+
+
+# --- found in review: a refresh stays on the resource the user consented to ------------------
+
+
+def test_a_partner_cant_refresh_into_another_resource(tmp_path):
+    f = make_flow(tmp_path)
+    f.h.edit_config(lambda raw: raw["clients"]["partner"].__setitem__("audiences", [MCP, API]))
+    body = f.tokens()
+    r = f.h.refresh(body["refresh_token"], client_id="partner", resource=API)
+    assert r.status_code == 400 and r.json()["error"] == "invalid_target"
+    assert "consented" in r.json()["error_description"]
+    assert f.h.refresh(body["refresh_token"], client_id="partner", resource=MCP).status_code == 200
+
+
+def test_a_first_party_client_may_still_switch_resource(flow):
+    body = flow.tokens("spa", SPA_CB, scope=None, resource=API)
+    r = flow.h.refresh(body["refresh_token"], client_id="spa", resource=MCP)
+    assert r.status_code == 200, "as the phase 1 sign-in allows (B23)"

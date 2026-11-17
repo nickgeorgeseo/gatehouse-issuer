@@ -9,6 +9,7 @@ import http.server
 import json
 import ssl
 import threading
+import time
 
 import pytest
 from cryptography import x509
@@ -403,3 +404,102 @@ def test_loopback_is_refused_by_default(tls_server):
     fetch = GuardedFetcher(resolve=lambda host, p: ["127.0.0.1"])
     with pytest.raises(DocumentRejected, match="won't fetch from"):
         fetch(base + "/c.json")
+
+
+# --- found in review: the whole fetch has one deadline ---------------------------------------
+
+
+@pytest.fixture
+def slow_tls_server(tmp_path):
+    """A TLS server that answers one byte every 0.25 s, or nothing at all."""
+    import socket as _socket
+
+    cert, key = _certificate(tmp_path, "cimd.test")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    listener = _socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    mode = {"kind": "drip"}
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                raw, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                conn = context.wrap_socket(raw, server_side=True)
+                conn.recv(4096)
+                if mode["kind"] == "silent":
+                    stop.wait(10)
+                else:
+                    body = b'{"client_id": "https://cimd.test/c.json", "padding": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}'
+                    head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
+                    for chunk in (head + body):
+                        if stop.is_set():
+                            break
+                        conn.sendall(bytes([chunk]))
+                        time.sleep(0.25)
+                conn.close()
+            except OSError:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    fetch = GuardedFetcher(resolve=lambda h, p: ["127.0.0.1"], address_allowed=lambda a: True,
+                           context=ssl.create_default_context(cafile=str(cert)), timeout=1.0)
+    yield mode, fetch, f"https://cimd.test:{listener.getsockname()[1]}/c.json"
+    stop.set()
+    listener.close()
+
+
+@pytest.mark.parametrize("kind", ["drip", "silent"])
+def test_a_slow_server_cant_hold_the_fetch_past_its_deadline(slow_tls_server, kind):
+    mode, fetch, url = slow_tls_server
+    mode["kind"] = kind
+    started = time.monotonic()
+    with pytest.raises(DocumentRejected, match="timed out"):
+        fetch(url)
+    assert time.monotonic() - started < 1.6
+
+
+def test_no_thread_waits_for_another_fetch_of_the_same_url():
+    gate, entered = threading.Event(), threading.Event()
+
+    def slow(url):
+        entered.set()
+        gate.wait(5)
+        return Fetched(body(), 300)
+
+    docs = MetadataDocuments(fetch=slow)
+    first = threading.Thread(target=lambda: docs.client(URL, POLICY))
+    first.start()
+    entered.wait(5)
+    with pytest.raises(DocumentRejected, match="being fetched"):
+        docs.client(URL, POLICY)
+    gate.set()
+    first.join()
+    assert docs.client(URL, POLICY).name == "Example MCP Client", "and from the cache once it's in"
+
+
+def test_at_most_a_few_fetches_at_once():
+    gate, started = threading.Event(), threading.Semaphore(0)
+
+    def slow(url):
+        started.release()
+        gate.wait(5)
+        return Fetched(json.dumps(document(client_id=url)).encode(), 300)
+
+    docs = MetadataDocuments(fetch=slow, max_in_flight=2)
+    threads = [threading.Thread(target=lambda i=i: docs.client(f"https://client.example.com/c{i}.json", POLICY))
+               for i in range(2)]
+    for t in threads:
+        t.start()
+    started.acquire(timeout=5)
+    started.acquire(timeout=5)
+    with pytest.raises(DocumentRejected, match="busy"):
+        docs.client("https://client.example.com/c9.json", POLICY)
+    gate.set()
+    for t in threads:
+        t.join()

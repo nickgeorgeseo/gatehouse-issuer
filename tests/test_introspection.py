@@ -352,3 +352,21 @@ def test_the_cli_command(tmp_path, capsys, monkeypatch):
     code = main(["check-resource", MCP + "/mcp", "--config", str(h.config_path)])
     out = capsys.readouterr().out
     assert code == 1 and "PROBLEM" in out and "not this issuer" in out
+
+
+# --- found in review: a metadata-document client must still be accepted -------------------------
+
+
+def test_a_metadata_clients_token_goes_inactive_when_the_policy_drops_it(tmp_path):
+    from .authorize_support import CIMD_CB, CIMD_URL, Flow
+
+    raw = authorize_overrides()
+    f = Flow(Harness(tmp_path, overrides=raw))
+    key = with_resource_server(f.h, introspects=[MCP])
+    page, verifier = f.sign_in(CIMD_URL, CIMD_CB)
+    token = f.redeem(f.returned(page)["code"], verifier, CIMD_URL, CIMD_CB).json()["access_token"]
+    assert introspect(f.h, token, key).json()["active"] is True
+    f.h.edit_config(lambda r: r.__setitem__("client_metadata", {"audiences": [MCP], "allow_hosts": ["claude.ai"]}))
+    assert introspect(f.h, token, key).json() == {"active": False}
+    f.h.edit_config(lambda r: r.pop("client_metadata"))
+    assert introspect(f.h, token, key).json() == {"active": False}

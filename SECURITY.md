@@ -54,6 +54,8 @@ validator can also forge.
 - **`client_credentials`:** a `private_key_jwt` assertion, checked the same way.
 - **Every grant:** the `resource` is one the client (or agent) may have,
   scopes are only ones it may have, and the token fits the 8 KB budget.
+- **A refresh** of a session that `/authorize` started for a client that
+  isn't first-party stays on the resource the user consented to.
 - **`authorization_code`:** the code exists, is unused and under 60 s old,
   and was issued to this client for this `redirect_uri` and `resource`;
   the PKCE `code_verifier` hashes to its challenge (S256 only); the member
@@ -74,7 +76,10 @@ validator can also forge.
   `__Host-` cookie, lives ten minutes, and is used once. The consent form
   and the dev form must be posted from the issuer's own pages
   (`Sec-Fetch-Site: same-origin`, or the issuer's `Origin`). The hand-off
-  page's post must carry that page's `Origin`.
+  page's post must carry that page's `Origin`, and its answer is a one-time
+  proof that only the posting browser sees: going on needs that proof and
+  the binding cookie together, so the browser that signed in and the one
+  that started must be the same.
 - Sign-in at an OIDC provider uses the issuer's own PKCE, `state` and
   `nonce`, and checks `iss` on the callback (RFC 9207). The ID token gets
   the sign-in checks above, plus its `nonce`.
@@ -86,8 +91,11 @@ so the fetch is guarded: https only; DNS resolved by the issuer and every
 address public (no private, loopback, link-local, shared, reserved or
 multicast address, IPv4-mapped and NAT64 forms included); the connection
 pinned to the address that was checked, so DNS can't be rebound between
-the check and the connection; TLS verified; no redirects; 5 seconds and 5 KB at
-most; JSON only. The document's `client_id` must be its own URL, its
+the check and the connection; TLS verified; no redirects; 5 KB and JSON
+only; 5 seconds for the whole fetch, enforced by shutting the socket down at
+the deadline, so a server that drips bytes can't stretch it. At most 8
+fetches run at once and none waits on another, so a slow client's site
+can't tie up the threads the store's calls share. The document's `client_id` must be its own URL, its
 redirect URIs must pass the rules above, and it may not carry a client
 secret.
 
@@ -95,7 +103,8 @@ secret.
 and sees only tokens for the audiences it `introspects`. A token is active
 only if this issuer signed it, it hasn't expired (no leeway: the issuer is
 the authority), its session is live, and its member, client and agent
-still exist.
+still exist. A client known by its metadata document must still be accepted
+by `client_metadata` for that audience.
 
 **At `/cookie/*` and in `CookieBearer`:** a request that can change
 anything needs `Sec-Fetch-Site: same-origin`, or an `Origin` on the list.
@@ -104,7 +113,9 @@ A request with neither header is refused.
 **At `/admin/*`:** an access token for `<issuer>/admin` whose session is
 still live, with no `act` (no agent and no third-party client). The
 permission is checked against the member the request is about, so `org`
-reaches only the caller's own org. A member can be put only in groups
+reaches only the caller's own org. Where a member lands (created, or moved
+to another org) is checked against that org alone, never as `own`, so an
+org admin can't move themselves into another org. A member can be put only in groups
 marked `assignable`, and policy is never written there.
 
 ## What's trusted

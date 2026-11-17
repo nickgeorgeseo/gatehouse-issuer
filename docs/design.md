@@ -445,3 +445,6 @@ Defaults the RFCs and the MCP spec set for phase 2, named on 2026-11-16 so they 
 - The metadata gains `authorization_endpoint`, `response_types_supported: ["code"]`, `response_modes_supported: ["query"]`, `code_challenge_methods_supported: ["S256"]`, the `authorization_code` grant and `client_id_metadata_document_supported: true`.
 - `state` goes back untouched. `nonce` is used only towards the upstream.
 - Introspection callers authenticate (RFC 7662 §2.1), as `type: service` clients with `private_key_jwt`, and see only tokens for their own audiences. Anything unknown, expired or revoked is `{"active": false}`.
+- A session that `/authorize` started for a client that isn't first-party refreshes only for the resource the user consented to. This narrows phase 1's "a refresh may name another allowed resource" (RFC 8707), which first-party clients keep, because consent is per resource (B14).
+- A hand-off sign-in is continued only by the browser that both started it (the binding cookie) and posted the ID token (a one-time proof in the redirect back), so a hand-off link sent to someone else can't be finished by the sender.
+- In the admin API, a member's destination (a new member, or a move to another org) is checked as `org` or `any` from its org alone, never as `own`, so `member.org.manage` can't move its holder into another org.

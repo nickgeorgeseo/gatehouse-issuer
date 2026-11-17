@@ -15,9 +15,13 @@ sign-in checks it, then the member mapping and the ``login`` hooks
   The issuer sends the browser there with the pending request's handle in
   the URL *fragment*, which never reaches a server log or a ``Referer``.
   The page posts the ID token back to ``/authorize/complete`` from its own
-  origin; the browser then returns to ``/authorize/continue``, where the
-  binding cookie is checked. The page has the issuer's URL built in and
-  never takes it from the link (see ``examples/firebase_login``).
+  origin. That post can't carry the binding cookie (it's cross-site), so
+  the issuer answers it with a one-time proof, in the redirect to
+  ``/authorize/continue``, which needs both the proof and the binding
+  cookie. The browser that signed in and the browser that started must be
+  the same one: a link to someone else's sign-in can't be finished by the
+  person who sent it. The page has the issuer's URL built in and never
+  takes it from the link (see ``examples/firebase_login``).
 """
 
 from __future__ import annotations
@@ -352,11 +356,14 @@ class HandoffLogin:
                 identity = await self.upstream.verify(form.get("id_token", ""))
             except UpstreamRejected as exc:
                 return await flow.fail(pending, "access_denied", f"the ID token was refused: {exc.reason}")
-            if not await flow.issuer.db(flow.store.attach_identity, pending.handle, flow.identity_record(identity),
-                                        now=now):
+            # Only the browser this answer goes to learns the proof, and
+            # /continue also needs the binding cookie of the browser that started.
+            proof = secrets.token_urlsafe(32)
+            record = {**flow.identity_record(identity), "proof_hash": hash_secret(proof)}
+            if not await flow.issuer.db(flow.store.attach_identity, pending.handle, record, now=now):
                 return pages.error("This sign-in has expired or was already used. Start again from your app.")
             return pages.redirect(flow.url("/authorize/continue") + "?" + urllib.parse.urlencode(
-                {"request": pending.handle}), status=303)
+                {"request": pending.handle, "proof": proof}), status=303)
 
         async def resume(request: Request) -> Response:
             params, problem = flow.query(request)
@@ -365,6 +372,16 @@ class HandoffLogin:
             pending = await flow.bound_pending(request, params.get("request", ""), signed_in=True)
             if isinstance(pending, Response):
                 return pending
+            assert pending.identity is not None
+            expected = pending.identity.get("proof_hash")
+            proof = params.get("proof", "")
+            if not isinstance(expected, str) or not proof or not secrets.compare_digest(hash_secret(proof), expected):
+                await flow.issuer.db(flow.store.finish_pending, pending.handle, now=flow.issuer.now())
+                flow.issuer.record("authorize_refused", outcome="refused",
+                                   reason="the sign-in was finished in another browser",
+                                   client_id=pending.request.get("client_id"))
+                return pages.error("This sign-in was finished in another browser. Start again from your app.",
+                                   status=403)
             return await flow.after_sign_in(pending, request)
 
         return [Route("/authorize/complete", complete, methods=["POST"]),

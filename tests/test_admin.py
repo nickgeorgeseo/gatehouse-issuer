@@ -268,3 +268,32 @@ def test_members_import_and_list(tmp_path, capsys):
     assert h.sign_in("fb-root", resource=API).status_code == 200, "the running issuer sees them"
     seed.write_text(yaml.safe_dump({"members": [{"id": "x", "sub_from_upstream": "y", "groups": ["nope"]}]}))
     assert main(["members", "import", str(seed), "--config", str(h.config_path)]) == 1
+
+
+# --- found in review: own scope doesn't let an admin change org ---------------------------------
+
+
+def test_an_org_admin_cant_move_themselves_into_another_org(hs):
+    r = call(hs, "PUT", "/admin/members/olga", "fb-olga", body={"sub_from_upstream": "fb-olga",
+                                                                "groups": ["org-admins"], "org": "beta"})
+    assert r.status_code == 403 and r.json()["error_description"] == "needs member.any.manage"
+    assert hs.issuer.members.member("olga").org == "acme"
+
+
+def test_an_org_admin_cant_move_a_member_out_of_the_org(hs):
+    r = call(hs, "PUT", "/admin/members/alice", "fb-olga", body={"sub_from_upstream": "fb-alice",
+                                                                 "groups": ["buyers"], "org": "beta"})
+    assert r.status_code == 403
+
+
+def test_an_admin_with_any_may_move_members(hs):
+    r = call(hs, "PUT", "/admin/members/alice", body={"sub_from_upstream": "fb-alice", "groups": ["buyers"],
+                                                      "org": "beta"})
+    assert r.status_code == 200 and hs.issuer.members.member("alice").org == "beta"
+
+
+def test_editing_your_own_record_in_place_is_own(hs):
+    r = call(hs, "PUT", "/admin/members/olga", "fb-olga", body={"sub_from_upstream": "fb-olga",
+                                                                "groups": ["org-admins"], "org": "acme",
+                                                                "metadata": {"desk": 2}})
+    assert r.status_code == 200

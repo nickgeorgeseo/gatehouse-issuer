@@ -15,7 +15,13 @@ it's guarded (SSRF):
   or NAT64 forms included), and the connection goes to the address that
   was checked, so a second lookup can't rebind it;
 - TLS is verified against the URL's host name;
-- no redirects, a 5 s timeout, 5 KB at most, ``application/json`` only.
+- no redirects, 5 KB at most, ``application/json`` only;
+- 5 seconds for the whole fetch, connection, TLS handshake, headers and
+  body together: a watchdog shuts the socket down at the deadline, so a
+  server that drips a byte at a time can't hold the fetch longer;
+- at most 8 fetches at once, and a second request for a URL already being
+  fetched is told to try again rather than wait, so no worker thread (the
+  store's calls share them) is ever held waiting on a slow client's site.
 
 Documents are cached per ``Cache-Control``, clamped to between 5 minutes and
 24 hours. A failed refetch keeps a document fetched in the last 24 hours.
@@ -57,6 +63,7 @@ TIMEOUT_SECONDS = 5.0
 MIN_CACHE_SECONDS = 300
 MAX_CACHE_SECONDS = 86400
 FAILURE_CACHE_SECONDS = 60
+MAX_IN_FLIGHT = 8
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _MAX_AGE = re.compile(r"(?:^|,)\s*(?:s-maxage|max-age)\s*=\s*\"?(\d+)\"?\s*(?:,|$)", re.I)
 
@@ -124,15 +131,30 @@ def _resolve(host: str, port: int) -> list[str]:
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """Connects to one address checked in advance, while TLS and ``Host``
-    still use the URL's host name."""
+    still use the URL's host name. :meth:`kill` ends it from another thread."""
 
     def __init__(self, host: str, port: int, address: str, *, context: ssl.SSLContext, timeout: float) -> None:
         super().__init__(host, port, context=context, timeout=timeout)
         self._address = address
+        self._raw: socket.socket | None = None
+        self.killed = False
 
     def connect(self) -> None:
         sock = socket.create_connection((self._address, self.port), self.timeout)
+        self._raw = sock
+        if self.killed:
+            sock.close()
+            raise OSError("deadline passed")
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+    def kill(self) -> None:
+        self.killed = True
+        for sock in (self._raw, self.sock):
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except (OSError, ValueError):
+                    pass
 
 
 @dataclass(frozen=True)
@@ -182,6 +204,9 @@ class GuardedFetcher:
         target = parts.path + (f"?{parts.query}" if parts.query else "")
         deadline = time.monotonic() + self._timeout
         conn = _PinnedHTTPSConnection(host, port, addresses[0], context=self._context, timeout=self._timeout)
+        watchdog = threading.Timer(self._timeout, conn.kill)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             conn.request("GET", target, headers={"Accept": "application/json", "User-Agent": "gatehouse-issuer"})
             response = conn.getresponse()
@@ -198,16 +223,24 @@ class GuardedFetcher:
                 if not chunk:
                     break
                 body.extend(chunk)
+            if conn.killed or time.monotonic() > deadline:
+                # Cut short: never parse what arrived before the deadline.
+                raise DocumentRejected("fetching the client's metadata document timed out")
             if len(body) > limit:
                 raise DocumentRejected(f"the client's metadata document is over {limit} bytes")
             return Fetched(bytes(body), _cache_seconds(response.getheader("Cache-Control")))
         except DocumentRejected:
             raise
         except ssl.SSLError:
+            if conn.killed:
+                raise DocumentRejected("fetching the client's metadata document timed out") from None
             raise DocumentRejected(f"TLS to {host} failed") from None
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as exc:
+            if conn.killed or isinstance(exc, TimeoutError):
+                raise DocumentRejected("fetching the client's metadata document timed out") from None
             raise DocumentRejected(f"couldn't fetch the client's metadata document from {host}") from None
         finally:
+            watchdog.cancel()
             conn.close()
 
     def for_jwks(self) -> Callable[[str, float, int], bytes]:
@@ -343,10 +376,13 @@ class MetadataDocuments:
         fetch: Callable[[str], Fetched] | None = None,
         clock: Callable[[], float] = time.time,
         max_entries: int = 1024,
+        max_in_flight: int = MAX_IN_FLIGHT,
     ) -> None:
         self._fetch = fetch or GuardedFetcher()
         self._clock = clock
         self._max = max_entries
+        self._max_in_flight = max_in_flight
+        self._in_flight = 0
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         self._lock = threading.Lock()
         self._url_locks: dict[str, threading.Lock] = {}
@@ -376,7 +412,14 @@ class MetadataDocuments:
                     raise DocumentRejected(cached.reason or "the client's metadata document was refused")
                 return cached
             url_lock = self._url_locks.setdefault(url, threading.Lock())
-        with url_lock:
+            if self._in_flight >= self._max_in_flight:
+                raise DocumentRejected("the issuer is busy fetching other clients' documents; try again shortly")
+        # Never wait for another fetch of the same URL: that would hold a thread.
+        if not url_lock.acquire(blocking=False):
+            raise DocumentRejected("the client's metadata document is being fetched; try again shortly")
+        with self._lock:
+            self._in_flight += 1
+        try:
             with self._lock:
                 cached = self._entries.get(url)
                 if cached is not None and self._clock() < cached.fresh_until:
@@ -404,6 +447,10 @@ class MetadataDocuments:
             if entry.document is None:
                 raise DocumentRejected(entry.reason or "the client's metadata document was refused")
             return entry
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+            url_lock.release()
 
     def _keys(self, document: MetadataDocument) -> KeySource | None:
         if document.jwks is not None:
