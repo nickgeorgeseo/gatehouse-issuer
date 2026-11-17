@@ -26,7 +26,10 @@ import urllib.request
 from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
 
 from jwt import PyJWK
-from jwt.exceptions import PyJWKError
+from jwt.exceptions import InvalidKeyError, PyJWKError
+
+from ._jose import Malformed, b64url_decode
+from ._jose import loads as strict_loads
 
 __all__ = [
     "JWKSCache",
@@ -83,8 +86,9 @@ def parse_jwks(document: Any, allowed_algs: Iterable[str]) -> dict[str, PyJWK]:
 
     A key without a ``kid``, of a type no allowed algorithm uses, marked
     for something other than signing, or carrying private material is left
-    out. Two keys with the same ``kid`` are both left out: which one a
-    token meant would be a guess.
+    out, and so is an EC key whose ``x`` or ``y`` isn't exactly 32 bytes of
+    strict base64url (RFC 7518 §6.2.1). Two keys with the same ``kid`` are
+    both left out: which one a token meant would be a guess.
     """
     allowed = tuple(allowed_algs)
     if not isinstance(document, Mapping) or not isinstance(document.get("keys"), list):
@@ -111,9 +115,12 @@ def parse_jwks(document: Any, allowed_algs: Iterable[str]) -> dict[str, PyJWK]:
                 break
         if chosen is None:
             continue
+        if entry.get("kty") == "EC" and not all(_coordinate_ok(entry.get(c)) for c in ("x", "y")):
+            continue
         try:
             key = PyJWK(dict(entry), algorithm=chosen)
-        except (PyJWKError, ValueError, TypeError):
+        except (PyJWKError, InvalidKeyError, ValueError, TypeError):
+            # InvalidKeyError: a point that isn't on the curve, for one.
             continue
         if kid in found:
             duplicates.add(kid)
@@ -121,6 +128,13 @@ def parse_jwks(document: Any, allowed_algs: Iterable[str]) -> dict[str, PyJWK]:
     for kid in duplicates:
         del found[kid]
     return found
+
+
+def _coordinate_ok(value: Any) -> bool:
+    try:
+        return len(b64url_decode(value)) == 32
+    except Malformed:
+        return False
 
 
 class StaticKeys:
@@ -182,8 +196,13 @@ class JWKSCache:
         max_bytes: int = 64 * 1024,
         fetch: Fetcher | None = None,
         clock: Callable[[], float] = time.time,
+        strict: bool = False,
     ) -> None:
+        """``strict``: parse the document as strict JSON (decision B31), as
+        validators of this issuer's tokens do. Off for other parties' key
+        sets, such as an upstream identity provider's."""
         self.url = check_fetch_url(url)
+        self._loads = strict_loads if strict else json.loads
         self._allowed = tuple(allowed_algs)
         self._ttl = ttl
         self._refetch_interval = refetch_interval
@@ -201,7 +220,7 @@ class JWKSCache:
         """Fetch once, under the lock. A failure keeps the old keys."""
         self._last_attempt = now
         try:
-            document = json.loads(self._fetch(self.url, self._timeout, self._max_bytes))
+            document = self._loads(self._fetch(self.url, self._timeout, self._max_bytes))
             keys = parse_jwks(document, self._allowed)
         except (OSError, ValueError, urllib.error.URLError):
             return

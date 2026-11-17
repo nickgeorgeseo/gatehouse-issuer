@@ -140,7 +140,7 @@ jobs:
           python-version: "3.12"
       # The same pinned ruff and rules as `uvx ruff@0.9.6 check ...` locally.
       - run: pip install "ruff==0.9.6"
-      - run: ruff check --select F,E9,B --ignore B004 --line-length 140 src tests examples
+      - run: ruff check --select F,E9,B --ignore B004 --line-length 140 src tests examples scripts
 
   build:
     runs-on: ubuntu-latest
@@ -156,14 +156,14 @@ jobs:
       - run: python -m build
       # The validator reads the spec and its vectors from inside the package,
       # so a wheel without them is broken even though it installs.
-      - name: The wheel carries the permission spec
+      - name: The wheel carries the specs and their vectors
         shell: python
         run: |
           import glob, sys, zipfile
           (wheel,) = glob.glob("dist/*.whl")
           names = set(zipfile.ZipFile(wheel).namelist())
-          missing = [n for n in ("gatehouse_issuer/spec/vectors.json", "gatehouse_issuer/spec/permissions.md")
-                     if n not in names]
+          missing = [f"gatehouse_issuer/spec/{n}" for n in ("vectors.json", "permissions.md", "token-vectors.json", "tokens.md")
+                     if f"gatehouse_issuer/spec/{n}" not in names]
           print(wheel, "is missing" if missing else "has the spec", *missing)
           sys.exit(1 if missing else 0)
       - run: ls -l dist
