@@ -1,0 +1,197 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Nothing here writes to the repo, comments, or publishes.
+permissions:
+  contents: read
+
+# The repo is private, so minutes count: a new push to a pull request
+# cancels the run it replaces. Runs on main always finish.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e ".[server,gatehouse,dev]"
+      - run: pip list | grep -iE "^(pyjwt|mcp|mcp-gatehouse|starlette|uvicorn|pyyaml|anyio) "
+      # Includes tests/test_e2e.py: the issuer and mcp-gatehouse's demo
+      # order desk over real HTTP, on free ports on 127.0.0.1.
+      - run: pytest -q
+
+  floor:
+    # The lowest versions pyproject.toml claims, installed together. A change
+    # that quietly needs something newer fails here, not in someone's install.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # pyproject.toml's floors, plus mcp's: mcp-gatehouse 0.6 needs mcp>=2.3.
+      # The check below fails if these and pyproject.toml disagree. anyio
+      # isn't here: mcp 2.3.0 needs anyio>=4.9, above [server]'s 4.1
+      # (docs/design.md, B13).
+      FLOORS: >-
+        pyjwt==2.10.1
+        mcp-gatehouse==0.6.0
+        mcp==2.3.0
+        starlette==0.40.0
+        uvicorn==0.31.1
+        pyyaml==6.0.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      # Our own requirement keeps pyjwt's [crypto] extra; the pin only sets the version.
+      - run: pip install -e ".[server,gatehouse,dev]" $FLOORS
+      - name: The pins are pyproject.toml's floors
+        shell: python
+        run: |
+          import os, re, sys, tomllib
+          from importlib.metadata import version
+          from packaging.requirements import Requirement
+          from packaging.version import Version
+
+          project = tomllib.load(open("pyproject.toml", "rb"))["project"]
+          declared = {}
+          for spec in project["dependencies"] + sum(project["optional-dependencies"].values(), []):
+              req = Requirement(spec)
+              for s in req.specifier:
+                  if s.operator == ">=":
+                      name = req.name.lower()
+                      declared[name] = max(declared.get(name, Version(s.version)), Version(s.version))
+          bad = False
+          for pin in os.environ["FLOORS"].split():
+              name, _, want = pin.partition("==")
+              got = version(name)
+              note = ""
+              if name in declared and declared[name] != Version(want):
+                  note, bad = f"  <- pyproject.toml says >={declared[name]}", True
+              if Version(got) != Version(want):
+                  note, bad = f"  <- installed {got}", True
+              print(f"{name}=={want}{note}")
+          sys.exit(1 if bad else 0)
+      - run: pytest -q
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      # The same pinned ruff and rules as `uvx ruff@0.9.6 check ...` locally.
+      - run: pip install "ruff==0.9.6"
+      - run: ruff check --select F,E9,B --ignore B004 --line-length 140 src tests examples
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      - run: pip install build
+      - run: python -m build
+      # The validator reads the spec and its vectors from inside the package,
+      # so a wheel without them is broken even though it installs.
+      - name: The wheel carries the permission spec
+        shell: python
+        run: |
+          import glob, sys, zipfile
+          (wheel,) = glob.glob("dist/*.whl")
+          names = set(zipfile.ZipFile(wheel).namelist())
+          missing = [n for n in ("gatehouse_issuer/spec/vectors.json", "gatehouse_issuer/spec/permissions.md")
+                     if n not in names]
+          print(wheel, "is missing" if missing else "has the spec", *missing)
+          sys.exit(1 if missing else 0)
+      - run: ls -l dist
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - run: docker build -t gatehouse-issuer:ci .
+      - name: Start the issuer in dev mode
+        run: |
+          mkdir -p "$RUNNER_TEMP/issuer"
+          cat > "$RUNNER_TEMP/issuer/issuer.yaml" <<'EOF'
+          issuer: http://localhost:8000
+          upstream:
+            dev: true
+          audiences: [http://localhost:9000/mcp]
+          clients:
+            web:
+              type: public
+              audiences: [http://localhost:9000/mcp]
+          groups:
+            buyers: [buyer]
+          permission_sets:
+            buyer: ["order.own.read"]
+          members:
+            - id: alice
+              sub_from_upstream: alice@dev
+              groups: [buyers]
+          EOF
+          docker run -d --name issuer -p 8000:8000 \
+            -v "$RUNNER_TEMP/issuer/issuer.yaml:/etc/gatehouse-issuer/issuer.yaml:ro" \
+            gatehouse-issuer:ci serve --dev --host 0.0.0.0
+      - name: /healthz returns 200
+        run: |
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/healthz || true)
+            [ "$code" = 200 ] && echo "healthz: 200" && exit 0
+            sleep 1
+          done
+          echo "::error::/healthz never returned 200 (last: $code)"
+          exit 1
+      # Neither token is printed: the ID token stays in a variable and the
+      # response goes to a file that only its field names are read from.
+      - name: Exchange a dev ID token for an access token
+        run: |
+          ID_TOKEN=$(docker exec issuer gatehouse-issuer dev id-token alice@dev --dev)
+          code=$(curl -s -o "$RUNNER_TEMP/token.json" -w '%{http_code}' http://localhost:8000/token \
+            -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+            -d subject_token_type=urn:ietf:params:oauth:token-type:id_token \
+            -d client_id=web -d resource=http://localhost:9000/mcp \
+            --data-urlencode "subject_token=$ID_TOKEN")
+          python3 - "$code" "$RUNNER_TEMP/token.json" <<'EOF'
+          import json, sys
+          code, path = sys.argv[1], sys.argv[2]
+          body = json.load(open(path))
+          # Error responses never echo token material, so they're safe to show.
+          print("HTTP", code, "fields:", sorted(body), "token_type:", body.get("token_type"),
+                *(f"{k}: {body[k]}" for k in ("error", "error_description") if k in body))
+          ok = code == "200" and isinstance(body.get("access_token"), str) and body["access_token"].count(".") == 2
+          sys.exit(0 if ok and body.get("token_type") == "Bearer" else 1)
+          EOF
+      - name: Issuer logs
+        if: always()
+        run: docker logs issuer 2>&1 | tail -50 || true

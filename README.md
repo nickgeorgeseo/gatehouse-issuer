@@ -1,5 +1,7 @@
 # gatehouse-issuer
 
+[![CI](https://github.com/nickgeorgeseo/gatehouse-issuer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nickgeorgeseo/gatehouse-issuer/actions/workflows/ci.yml)
+
 **A token issuer for [mcp-gatehouse](https://github.com/nickgeorgeseo/mcp-gatehouse),
 and for any service that validates JWTs.** It mints short-lived, narrowly
 scoped access tokens. Your services and MCP servers only validate them,

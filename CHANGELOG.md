@@ -29,3 +29,8 @@ Phase 1 of the design in [`docs/design.md`](docs/design.md).
 - A Dockerfile, the CLI (`serve`, `check`, `keys`, `sessions`,
   `client-key`, `dev id-token`), and `gatehouse_issuer.client` for calling
   the issuer from Python.
+- The `[server]` extra needs `uvicorn>=0.31.1` and `pyyaml>=6.0.1`. The
+  floors it claimed before couldn't be installed: uvicorn 0.31.0 conflicts
+  with mcp 2.3 (the `[gatehouse]` floor), and PyYAML 6.0 has no wheel for
+  Python 3.12 or later and no longer builds from source. CI now installs
+  every declared floor together and runs the tests on it.

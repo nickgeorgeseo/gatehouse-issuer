@@ -413,3 +413,11 @@ Defaults taken from the sections above and the RFCs they cite, unless a later de
 - Validators allow 30 s of leeway, refetch the JWKS on an unknown `kid` at most every 30 s, and keep using cached keys for up to 24 h while the issuer is unreachable.
 - Rate limits are counted per process, by `client_id` and by peer IP. `X-Forwarded-For` is read only from configured trusted proxies.
 - `--dev` adds a local fake OIDC upstream; `gatehouse-issuer dev id-token <upstream-sub>` prints an ID token that goes through the normal exchange.
+
+## Phase 2 build decisions
+
+Decided by Nick while phase 2 was being prepared, and as binding as the tables above. The numbering continues from B12.
+
+| # | Question | Decision |
+|---|---|---|
+| B13 | Dependency floors that CI can't install (2026-11-16) | Raise them rather than loosen the floor job. `[server]` needs `uvicorn>=0.31.1`, because mcp 2.3.0 (the `[gatehouse]` floor) requires it, and `pyyaml>=6.0.1`, because 6.0 has no wheel for Python 3.12+ and its sdist no longer builds. CI's `floor` job (Python 3.12) installs pyjwt 2.10.1, mcp-gatehouse 0.6.0, mcp 2.3.0, starlette 0.40.0, uvicorn 0.31.1 and PyYAML 6.0.1 together, runs every test, and fails if its pins and `pyproject.toml` disagree. anyio isn't pinned there: mcp 2.3.0 needs anyio>=4.9, above `[server]`'s 4.1. |
