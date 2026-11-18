@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased: access requests
+
+Approving people who signed in but aren't members, to decisions B58 to
+B64. Nothing changes for a config that doesn't turn it on.
+
+- **Access requests** (B58 to B61, B64): with `access_requests: true` (it
+  needs `admin_ui: true`), a sign-in the upstream accepted but no member
+  entry matches is still refused with the same `access_denied` (B3, B62),
+  and is also kept: the upstream `iss` and `sub`, the ID token's `email`,
+  `email_verified` and `name`, and the client they tried. One entry per
+  person, for 7 days after they last tried, and at most 200, the one seen
+  least recently dropped first. It's recorded at `/token`,
+  `/cookie/sign-in` and `/authorize`.
+- **The portal** lists them under People for admins with
+  `member.any.read`, marks an email the provider didn't verify, and
+  approves one into a member with the ID, groups, org and metadata the
+  admin picks, checked as adding a member (`member.<scope>.manage` by the
+  chosen org, assignable groups only). Approving never replaces an existing
+  member. Dismissing needs `member.any.manage` and a ticked box. With
+  `membership: yaml`, it shows the entry to paste instead.
+- **The admin API** has `GET /admin/access-requests`,
+  `POST /admin/access-requests/{id}/approve` and
+  `DELETE /admin/access-requests/{id}`.
+- **Audit** (B63): `member_saved` with reason `approved from an access
+  request`, `access_request_dismissed`, and `access_request_dropped` (with
+  `count`) when the cap pushes one out. No line carries the email, the name
+  or the upstream subject.
+- The store's schema is 5 (an `access_requests` table). SQLite stores at
+  schema 1 to 4, and Postgres stores at 2 to 4, move to it when they open.
+  A store of your own needs the `AccessRequestStore` protocol to turn the
+  feature on.
+
 ## Unreleased: the admin portal
 
 A policy editor, schema import and a better console, to decisions B54 to

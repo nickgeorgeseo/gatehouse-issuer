@@ -1,10 +1,13 @@
 """The admin UI's people pages: members, what each may do, their sessions
-and consents, and every live session (decisions B43, B54)."""
+and consents, every live session (decisions B43, B54), and the access
+requests of people who signed in but aren't members (B58 to B64)."""
 
 from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any
+
+import yaml
 
 from starlette.requests import Request
 from starlette.responses import Response
@@ -16,6 +19,8 @@ from ...permsets import PermsRef
 from ..cookies import MAX_COOKIE_TOKEN
 from ..membership import Member
 from ..policy import shown
+from ..store import ACCESS_REQUEST_SECONDS, ACCESS_REQUESTS_KEPT, AccessRequest
+from ..values import ID
 from .caller import Caller, Refused
 from .policy_admin import matrix
 from .ui_pages import ago, badge, button, card, code, codes, confirm, e, redirect, table, text_input, when
@@ -77,7 +82,7 @@ def routes(ui: Ui) -> list[Route]:
     def member_form(action_url: str, member: Member | None, *, with_id: bool) -> str:
         id_field = text_input("id", "Member ID", required=True, maxlength=128,
                               hint="The sub of every token they get. Letters, digits and . _ : @ -") if with_id else ""
-        metadata = json.dumps(dict(member.metadata), indent=1) if member else "{}"
+        metadata = dict(member.metadata) if member else {}
         return (f"<form class=stack method=post action='{e(action_url)}'>{id_field}"
                 + text_input("sub_from_upstream", "Upstream subject", member.upstream_subject if member else "",
                              required=True, maxlength=255,
@@ -85,9 +90,12 @@ def routes(ui: Ui) -> list[Route]:
                 + text_input("org", "Org", (member.org or "") if member else "", maxlength=128,
                              hint="The org claim in their tokens; empty for none.")
                 + f"<fieldset><legend>Groups</legend>{assignable_boxes(member)}</fieldset>"
-                f"<label>Metadata (JSON)<textarea name=metadata rows=4>{e(metadata)}</textarea>"
-                "<span class=hint>name and email, if present, are shown in the member list.</span></label>"
-                "<div><button type=submit class=primary>Save</button></div></form>")
+                + metadata_field(metadata)
+                + "<div><button type=submit class=primary>Save</button></div></form>")
+
+    def metadata_field(metadata: dict[str, Any]) -> str:
+        return (f"<label>Metadata (JSON)<textarea name=metadata rows=4>{e(json.dumps(metadata, indent=1))}</textarea>"
+                "<span class=hint>name and email, if present, are shown in the member list.</span></label>")
 
     def new_member_form(caller: Caller) -> str:
         if issuer.members is None:
@@ -204,6 +212,108 @@ def routes(ui: Ui) -> list[Route]:
                                        empty="No live sessions.")))
         return ui.render(caller, "Sessions", body, current="sessions")
 
+    # --- access requests (B58 to B64) ----------------------------------------------------------
+
+    def who(r: AccessRequest) -> str:
+        """The name and email the provider sent, with the email marked when
+        the provider didn't verify it (B58): then anyone could have typed it."""
+        parts = [e(r.name)] if r.name else []
+        if r.email:
+            mark = badge("verified", "ok") if r.email_verified else badge("not verified", "warn")
+            parts.append(f"{e(r.email)} {mark}")
+        return "<br>".join(parts) or "<span class=muted>No name or email sent</span>"
+
+    async def access_requests(request: Request, caller: Caller) -> Response:
+        found = await service.access_requests(caller)
+        now = issuer.now()
+        rows = [(who(r), code(r.upstream_subject), code(r.client_id) if r.client_id else "—", e(r.attempts),
+                 ago(r.first_seen, now), ago(r.last_seen, now),
+                 f"<a href='{e(ui.url('access-requests', r.id))}'>Review</a>") for r in found]
+        days = ACCESS_REQUEST_SECONDS // 86400
+        body = (ui.done(request) + "<div class=head><div><h1>Access requests</h1><p class=lead>People the identity "
+                "provider signed in whom no member entry matches. They were refused, and saw only that they aren't "
+                "a member. Approving one adds them as a member; dismissing forgets them until they try again. Each "
+                f"is kept {days} days after they last tried, and at most {ACCESS_REQUESTS_KEPT} at a time, the "
+                "oldest dropped first.</p></div></div>"
+                + card(table(["Who", "Upstream subject", "Tried to sign in to", "Attempts", "First", "Last", ""], rows,
+                             empty="No access requests.")))
+        return ui.render(caller, "Access requests", body, current="access-requests")
+
+    def suggested_id(r: AccessRequest) -> str:
+        local = (r.email or "").split("@", 1)[0].lower()
+        return local if ID.fullmatch(local) and issuer.directory.member(local) is None else ""
+
+    def approve_form(r: AccessRequest) -> str:
+        metadata = {k: v for k, v in (("name", r.name), ("email", r.email)) if v}
+        in_yaml = issuer.members is None
+        note = ("<p class=muted>Members live in the YAML (config as code), so this shows the entry to paste; "
+                "nothing is saved here. The request stays until the file has that member.</p>") if in_yaml else ""
+        return (f"{note}<form class=stack method=post action='{e(ui.url('access-requests', r.id, 'approve'))}'>"
+                + text_input("id", "Member ID", suggested_id(r), required=True, maxlength=128,
+                             hint="The sub of every token they get. Letters, digits and . _ : @ -")
+                + text_input("org", "Org", "", maxlength=128, hint="The org claim in their tokens; empty for none.")
+                + f"<fieldset><legend>Groups</legend>{assignable_boxes(None)}</fieldset>"
+                + metadata_field(metadata)
+                + "<div><button type=submit class=primary>"
+                + ("Show the YAML entry" if in_yaml else "Approve and add as a member") + "</button></div></form>")
+
+    async def access_request_page(request: Request, caller: Caller) -> Response:
+        r = await service.access_request(caller, request.path_params["request_id"])
+        now = issuer.now()
+        title = r.name or r.email or r.upstream_subject
+        unverified = ("<p class=warn>The provider didn't verify this email: anyone could have typed it. Make sure "
+                      "you know who this is before approving.</p>") if r.email and not r.email_verified else ""
+        facts = table(["", ""], [
+            ("Name", e(r.name) if r.name else "—"),
+            ("Email", (e(r.email) + " " + (badge("verified", "ok") if r.email_verified else badge("not verified",
+                                                                                                  "warn")))
+             if r.email else "—"),
+            ("Upstream subject", code(r.upstream_subject)),
+            ("Identity provider", code(r.upstream_issuer)),
+            ("Tried to sign in to", code(r.client_id) if r.client_id else "—"),
+            ("Attempts", e(r.attempts)),
+            ("First tried", ago(r.first_seen, now)),
+            ("Last tried", ago(r.last_seen, now)),
+        ])
+        parts = [f"<div class=head><div><h1>Access request: {e(title)}</h1><p class=lead>Signed in at the identity "
+                 "provider, but no member entry matches, so the sign-in was refused.</p></div></div>",
+                 unverified, card(facts)]
+        if any(caller.may("member", s, "manage") for s in ("org", "any")):
+            parts.append(card(approve_form(r), "Approve"))
+        if caller.may("member", "any", "manage"):
+            parts.append(card(confirm(ui.url("access-requests", r.id, "dismiss"), "Dismiss this request",
+                                      "Dismissing forgets this request. They stay refused, and come back to the list "
+                                      "if they sign in again."), "Dismiss", kind="danger-zone"))
+        return ui.render(caller, "Access request", "".join(parts), current="access-requests")
+
+    def approval_body(form: Form) -> dict[str, Any]:
+        raw = ui.one(form, "metadata") or "{}"
+        try:
+            metadata = json.loads(raw)
+        except ValueError:
+            raise Refused(400, "invalid_request", "metadata must be a JSON object") from None
+        return {"id": (ui.one(form, "id") or "").strip(), "groups": ui.many(form, "group"),
+                "org": (ui.one(form, "org") or "").strip() or None, "metadata": metadata}
+
+    async def approve_request(request: Request, caller: Caller, form: Form) -> Response:
+        request_id = request.path_params["request_id"]
+        body = approval_body(form)
+        if issuer.members is None:
+            entry = await service.approval_entry(caller, request_id, body)
+            text = yaml.safe_dump({"members": [entry]}, sort_keys=False, default_flow_style=None, width=100,
+                                  allow_unicode=True)
+            page_body = ("<h1>Member as YAML</h1><p class=lead>Paste this into the issuer's YAML, adding the entry to "
+                         "<code>members:</code>. It reloads when the file changes, and the request leaves the list "
+                         "once the member is there.</p>" + card(f"<pre>{e(text)}</pre>"))
+            return ui.render(caller, "Approve", page_body, current="access-requests")
+        member = await service.approve_access_request(caller, request_id, body)
+        return redirect(member_url(member.id, "approved"))
+
+    async def dismiss_request(request: Request, caller: Caller, form: Form) -> Response:
+        ui.confirmed(form)
+        await service.dismiss_access_request(caller, request.path_params["request_id"])
+        return redirect(ui.url("access-requests", done="dismissed"))
+
     # --- actions ----------------------------------------------------------------------------
 
     def member_body(form: Form) -> dict[str, Any]:
@@ -265,6 +375,10 @@ def routes(ui: Ui) -> list[Route]:
         Route(p + "/members/{member_id}/consents/revoke", ui.action(revoke_consent), methods=["POST"]),
         Route(p + "/sessions", ui.view(sessions_page), methods=["GET"]),
         Route(p + "/sessions/{sid}/revoke", ui.action(revoke_session), methods=["POST"]),
+        Route(p + "/access-requests", ui.view(access_requests), methods=["GET"]),
+        Route(p + "/access-requests/{request_id}", ui.view(access_request_page), methods=["GET"]),
+        Route(p + "/access-requests/{request_id}/approve", ui.action(approve_request), methods=["POST"]),
+        Route(p + "/access-requests/{request_id}/dismiss", ui.action(dismiss_request), methods=["POST"]),
     ]
 
 

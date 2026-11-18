@@ -529,6 +529,13 @@ first, so automation can keep the policy in git.
   big their token is against the budget and the cookie limit.
 - **Sessions**: every live session you may see, filtered by member or
   client, with a revoke button on each.
+- **Access requests** (with `access_requests: true`, and `member.any.read`
+  to see them): people who signed in at the identity provider but have no
+  member entry. They're still refused, and see nothing new, but you no
+  longer have to dig up their Firebase UID: pick an ID, groups and an org
+  and approve, and they're a member; or dismiss them. Approving is checked
+  as adding a member, by the org you choose. An email the provider didn't
+  verify is marked, since anyone could have typed it.
 - **Groups, permission sets and resources** (`policy.any.read` to see them,
   and with `policy: store`, `policy.any.manage` to change them). A set's
   page builds patterns from the catalog (pick a resource, then its scope,
@@ -566,6 +573,26 @@ schema_sources:
 
 Only table and column names are read, in a read-only transaction with a
 5-second timeout; SQLite files are opened read-only.
+
+**Access requests** are off by default, because they keep a little about
+people who aren't members:
+
+```yaml
+admin_ui: true
+access_requests: true
+```
+
+When someone the upstream signed in isn't a member, the issuer keeps their
+upstream `iss` and `sub`, the `email`, `email_verified` and `name` their ID
+token carries, and the app they tried, one entry per person, for 7 days
+after they last tried, and at most 200 (the oldest seen goes first, and
+`access_request_dropped` is audited). Approving creates the member
+(`member_saved`, reason `approved from an access request`); dismissing
+writes `access_request_dismissed`. With `membership: yaml`, the portal
+shows the entry to paste into `members:` instead. The admin API has the
+same: `GET /admin/access-requests`, `POST
+/admin/access-requests/{id}/approve` (the body of `PUT /admin/members/{id}`,
+plus `id`) and `DELETE /admin/access-requests/{id}`.
 
 ## Embed it in your own app
 
@@ -654,6 +681,7 @@ Everything has a secure default; this is the full list.
 | `cookies.clients`, `cookies.origins` | off | cookie mode's front ends, and the origins accepted without `Sec-Fetch-Site` |
 | `revocations.enabled` | `false` | serve the revocation list at `/revocations`, for strict-mode validators |
 | `admin_ui` | `false` | the admin console at `/admin/ui/`; needs `<issuer>/admin` in `audiences`, `upstream.login`, and an https issuer |
+| `access_requests` | `false` | keep sign-ins refused for having no member entry, for an admin to approve; needs `admin_ui` |
 | `data_dir` | `.gatehouse-issuer` beside the config, or `$GATEHOUSE_ISSUER_DATA_DIR` | with `--dev`, its `dev/` folder |
 | `audit.jsonl` | `-` (stdout) | |
 | `rate_limits.per_ip`, `.per_client` | 60 and 120 a minute | token buckets, per process |
@@ -670,7 +698,7 @@ Everything has a secure default; this is the full list.
 | `POST /introspect` | RFC 7662, for strict-mode validators |
 | `GET /authorize` | the authorization code flow, with `upstream.login` set; also `/authorize/callback`, `/authorize/complete`, `/authorize/continue`, `/authorize/consent`, `/authorize/dev` |
 | `POST /cookie/sign-in`, `/cookie/refresh`, `/cookie/sign-out` | cookie mode |
-| `/admin/members`, `/admin/sessions`, `/admin/consents`, `/admin/policy` | the admin API, with `<issuer>/admin` in `audiences` |
+| `/admin/members`, `/admin/sessions`, `/admin/consents`, `/admin/policy`, `/admin/access-requests` | the admin API, with `<issuer>/admin` in `audiences` |
 | `GET /admin/ui/` | the admin console, with `admin_ui: true` |
 | `GET /revocations` | the signed revocation list, with `revocations.enabled` |
 | `GET /permission-sets/<v>` | a permission-set document by version, when an audience takes sets by reference |

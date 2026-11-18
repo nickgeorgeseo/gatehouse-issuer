@@ -66,7 +66,8 @@ DIRECTORY_KEYS = (
 )
 TOP_KEYS = (
     "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",
-    "rate_limits", "trusted_proxies", "cookies", "revocations", "admin_ui", "schema_sources", *DIRECTORY_KEYS,
+    "rate_limits", "trusted_proxies", "cookies", "revocations", "admin_ui", "access_requests", "schema_sources",
+    *DIRECTORY_KEYS,
 )
 
 
@@ -183,6 +184,9 @@ class IssuerConfig:
     revocations: RevocationSettings = RevocationSettings()
     admin_ui: bool = False
     """The admin UI at ``/admin/ui/`` (decisions B41 to B43, B48, B49)."""
+    access_requests: bool = False
+    """Keep sign-ins refused for having no member entry, for an admin to
+    approve (decisions B58 to B64)."""
     kms_key: str | None = None
     """``keys.gcp_kms``: signing keys are Cloud KMS key versions (B20)."""
     postgres_dsn: str | None = None
@@ -355,6 +359,20 @@ def _admin_ui(raw: Any, issuer: str, directory: Directory, upstream: UpstreamSet
     return True, dataclasses.replace(directory, clients=MappingProxyType({**directory.clients, ADMIN_UI_CLIENT: client}))
 
 
+def _access_requests(raw: Any, admin_ui: bool) -> bool:
+    """``access_requests: true`` keeps the sign-ins B3 refuses (an upstream
+    identity no member entry matches) for an admin to approve in the portal
+    or the admin API (B58 to B64). Off by default: it keeps personal data
+    about people who aren't members."""
+    if raw is None or raw is False:
+        return False
+    if raw is not True:
+        raise ConfigError("access_requests must be true or false")
+    if not admin_ui:
+        raise ConfigError("access_requests: needs admin_ui: true, where admins approve them")
+    return True
+
+
 def _cookies(raw: Any, issuer: str, directory: Directory) -> CookieSettings:
     from .membership import PublicClient
 
@@ -506,6 +524,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         cookies=_cookies(raw.get("cookies"), issuer, directory),
         revocations=_revocations(raw.get("revocations")),
         admin_ui=admin_ui,
+        access_requests=_access_requests(raw.get("access_requests"), admin_ui),
         postgres_dsn=postgres,
         store_schema=schema,
         kms_key=kms_key,

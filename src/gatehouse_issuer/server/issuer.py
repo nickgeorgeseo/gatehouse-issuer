@@ -39,7 +39,7 @@ from .membership import ClientTokens, Directory, Member, PublicClient, ServiceCl
 from .permsets import OwnPermissionSets, PermsBasis
 from .policy import PolicySource
 from .revocations import Reconciler
-from .store import AuthorizationStore, PolicyStore, RevocationStore, SessionStore
+from .store import AccessRequestStore, AuthorizationStore, PolicyStore, RevocationStore, SessionStore
 from .upstream import Upstream
 
 #: A client that may sign users in: from the YAML, or from its metadata document.
@@ -138,6 +138,11 @@ class Issuer:
         """The store's policy with ``policy: store`` (B54); else ``None``."""
         if config.revocations.enabled and not isinstance(sessions, RevocationStore):
             raise ValueError("revocations: enabled needs a store that keeps them (a RevocationStore)")
+        if config.access_requests and not isinstance(sessions, AccessRequestStore):
+            raise ValueError("access_requests: true needs a store that keeps them (an AccessRequestStore)")
+        self.access_requests: AccessRequestStore | None = sessions if config.access_requests else None  # type: ignore[assignment]
+        """Sign-ins refused for having no member entry, kept for an admin
+        with ``access_requests: true`` (B58 to B64); else ``None``."""
         self.documents = documents or MetadataDocuments(clock=clock)
         self.permission_sets = OwnPermissionSets(self)
         self.reconciler = Reconciler(self)

@@ -16,7 +16,9 @@ an issuer page that moves on to the UI, which carries the Strict cookies.
 (:class:`AdminService`), with the same permissions. The pages:
 
 - people (:mod:`.ui_people`): members, their sessions, consents and what
-  their tokens allow, and every live session;
+  their tokens allow, every live session, and, with ``access_requests:
+  true``, the sign-ins refused for having no member entry, to approve or
+  dismiss (B58 to B64);
 - policy (:mod:`.ui_policy`): the resource catalog, permission sets, groups
   and, with ``policy: store``, their history and the editor (B54), with
   schema import from the databases ``schema_sources`` names (B56);
@@ -73,6 +75,8 @@ DONE = {
     "imported": "Imported into the catalog.",
     "restored": "Restored, as a new revision.",
     "unchanged": "Nothing changed.",
+    "approved": "Approved: they are a member now, and can sign in.",
+    "dismissed": "Dismissed. They come back to this list if they sign in again.",
 }
 
 Handler = Callable[[Request, Caller], Awaitable[Response]]
@@ -105,10 +109,15 @@ class Ui:
             ([("keys", "Signing keys")] if caller.may("key", "any", "read") else [])
         return (
             ("", [("", "Overview")]),
-            ("People", [("members", "Members"), ("sessions", "Sessions")]),
+            ("People", [("members", "Members"), ("sessions", "Sessions")]
+             + ([("access-requests", "Access requests")] if self.sees_access_requests(caller) else [])),
             ("Access policy", access if policy else []),
             ("Issuer", issuer_links),
         )
+
+    def sees_access_requests(self, caller: Caller) -> bool:
+        """Whether they're on (B64) and this admin may list them (``member.any.read``, B61)."""
+        return self.issuer.access_requests is not None and caller.may("member", "any", "read")
 
     def render(self, caller: Caller, title: str, body: str, *, current: str = "", status: int = 200) -> HTMLResponse:
         return page(title, body, base=self.base, who=caller.sub, nav=self.nav(caller), current=current, status=status)
@@ -317,6 +326,8 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
         members = service.list_members(caller)
         sessions = await service.all_sessions(caller)
         stats = [(len(members), "members you may see", "members"), (len(sessions), "live sessions", "sessions")]
+        if ui.sees_access_requests(caller):
+            stats.append((len(await service.access_requests(caller)), "access requests", "access-requests"))
         parts = [f"<h1>Overview</h1><p class=lead>Signed in as {code(caller.sub)}"
                  + (f" in org {code(caller.org)}" if caller.org else "") + ".</p>"]
         notes = []
