@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
@@ -192,7 +192,7 @@ class IssuerConfig:
     postgres_dsn: str | None = None
     """``store.postgres``: the store is Postgres, not SQLite (B20)."""
     store_schema: str | None = None
-    schema_sources: Mapping[str, SchemaSource] = MappingProxyType({})
+    schema_sources: Mapping[str, SchemaSource] = field(default_factory=lambda: MappingProxyType({}))
     """Databases whose schemas the admin portal may read into the catalog (B56)."""
 
     @property
