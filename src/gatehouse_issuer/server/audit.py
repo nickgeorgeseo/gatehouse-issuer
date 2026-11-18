@@ -38,6 +38,7 @@ FIELDS = (
     "kid",
     "by",
     "count",
+    "revision",
     "dev",
 )
 

@@ -34,13 +34,15 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
 
 import yaml
 
 from .._http import is_secure_url
 from ..claims import MAX_TOKEN_BYTES
 from .membership import Directory, parse_directory
+from .schema_import import SchemaSource, parse_schema_sources
 from .values import ConfigError, mapping, only, strings, whole_number
 from .ratelimit import Limit
 
@@ -60,11 +62,11 @@ __all__ = [
 
 DIRECTORY_KEYS = (
     "audiences", "clients", "agents", "groups", "permission_sets", "members", "scopes", "client_metadata", "authorize",
-    "membership",
+    "membership", "policy", "resources",
 )
 TOP_KEYS = (
     "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",
-    "rate_limits", "trusted_proxies", "cookies", "revocations", "admin_ui", *DIRECTORY_KEYS,
+    "rate_limits", "trusted_proxies", "cookies", "revocations", "admin_ui", "schema_sources", *DIRECTORY_KEYS,
 )
 
 
@@ -186,6 +188,8 @@ class IssuerConfig:
     postgres_dsn: str | None = None
     """``store.postgres``: the store is Postgres, not SQLite (B20)."""
     store_schema: str | None = None
+    schema_sources: Mapping[str, SchemaSource] = MappingProxyType({})
+    """Databases whose schemas the admin portal may read into the catalog (B56)."""
 
     @property
     def token_endpoint(self) -> str:
@@ -505,6 +509,7 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
         postgres_dsn=postgres,
         store_schema=schema,
         kms_key=kms_key,
+        schema_sources=MappingProxyType(dict(parse_schema_sources(raw.get("schema_sources"), base_dir))),
     )
 
 
@@ -575,6 +580,17 @@ class ConfigSource:
                 if self._on_error:
                     self._on_error(str(exc))
                 return self._directory
+            switched = [key for key, attr in (("membership", "members_in_store"), ("policy", "policy_in_store"))
+                        if getattr(fresh.directory, attr) != getattr(self.config.directory, attr)]
+            if switched:
+                # Where members and policy live is chosen when the issuer starts; a
+                # directory that says otherwise would mix the two (B54).
+                reason = f"{' and '.join(switched)}: changed; restart the issuer to apply it"
+                sys.stderr.write(f"gatehouse-issuer: config reload refused, keeping the last good directory: "
+                                 f"{reason}\n")
+                if self._on_error:
+                    self._on_error(reason)
+                return self._directory
             changed = [k for k in TOP_KEYS if k not in DIRECTORY_KEYS and _settings(fresh, k) != _settings(self.config, k)]
             if changed:
                 sys.stderr.write(
@@ -591,6 +607,7 @@ _SETTINGS = {
     "store": ("sqlite_path", "postgres_dsn", "store_schema"),
     "audit": ("audit_jsonl",),
     "admission": ("admission_names",),
+    "schema_sources": ("schema_sources",),
 }
 
 

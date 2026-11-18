@@ -32,6 +32,7 @@ the rest only for the features that use them:
 :class:`~gatehouse_issuer.keys.gcpkms.KeyRecordStore`  ``keys.gcp_kms``
 ``member_store`` (a                         ``membership: store``
 :class:`~.membership.WritableMembershipStore`)
+``policy_store`` (a :class:`PolicyStore`)   ``policy: store``
 =========================================== ==========================================
 
 ``tests/test_store_contract.py`` is the contract; both stores here pass it.
@@ -59,6 +60,9 @@ __all__ = [
     "Consent",
     "PendingAuthorization",
     "PermissionSetStore",
+    "PolicyConflict",
+    "PolicyRevision",
+    "PolicyStore",
     "RevocationStore",
     "RotateResult",
     "Session",
@@ -71,7 +75,9 @@ __all__ = [
 REFRESH_PREFIX = "gir_"
 CODE_PREFIX = "gic_"
 PENDING_PREFIX = "gip_"
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
+#: How many policy revisions the store keeps (decision B54's defaults).
+POLICY_REVISIONS_KEPT = 200
 
 RotateStatus = Literal["rotated", "sibling", "reused", "expired", "unknown", "revoked", "wrong_client"]
 
@@ -227,6 +233,45 @@ class PermissionSetStore(Protocol):
     def permission_sets(self, version: str) -> bytes | None: ...
 
 
+@dataclass(frozen=True)
+class PolicyRevision:
+    """One saved policy (``policy: store``, decision B54)."""
+
+    revision: int
+    body: Mapping[str, Any]
+    """The policy document: ``resources``, ``permission_sets``, ``groups``."""
+    saved_at: int
+    saved_by: str
+    """``admin:<sub>`` from the portal or the admin API, ``cli`` from the CLI."""
+    summary: str
+
+
+class PolicyConflict(Exception):
+    """Another save got in first: the store's newest revision isn't the one
+    this save started from."""
+
+    def __init__(self, current: int) -> None:
+        super().__init__(f"the policy is at revision {current} now")
+        self.current = current
+
+
+@runtime_checkable
+class PolicyStore(Protocol):
+    """Where ``policy: store`` keeps the policy: every save a revision."""
+
+    def policy_revision(self) -> int:
+        """The newest revision; 0 when nothing has been saved."""
+
+    def policy(self, revision: int) -> PolicyRevision | None: ...
+
+    def policy_revisions(self, *, limit: int = 50) -> list[PolicyRevision]:
+        """The newest revisions, newest first."""
+
+    def save_policy(self, body: Mapping[str, Any], *, expected: int, now: int, by: str, summary: str) -> int:
+        """Save ``body`` as the revision after ``expected``, and return it;
+        :class:`PolicyConflict` if ``expected`` isn't the newest any more."""
+
+
 @runtime_checkable
 class RevocationStore(Protocol):
     """What the revocation list is built from (decisions B32 to B34)."""
@@ -287,6 +332,13 @@ def _pending(row: Mapping[str, Any] | None) -> PendingAuthorization | None:
     )
 
 
+def _policy_revision(row: Mapping[str, Any] | None) -> PolicyRevision | None:
+    if row is None:
+        return None
+    return PolicyRevision(row["revision"], MappingProxyType(json.loads(row["body"])), row["saved_at"],
+                          row["saved_by"], row["summary"])
+
+
 def _member(row: Mapping[str, Any] | None) -> Member | None:
     if row is None:
         return None
@@ -324,6 +376,9 @@ class SqlStore:
 
     def _lock_members(self, db: Any) -> None:
         """Keep other writers off the members table until the transaction ends."""
+
+    def _lock_policy(self, db: Any) -> None:
+        """Keep other writers off the policy revisions until the transaction ends."""
 
     def _one(self, query: str, args: tuple[Any, ...] = ()) -> Any:
         with self._read() as db:
@@ -634,6 +689,39 @@ class SqlStore:
         with self._write() as db:
             return db.execute("DELETE FROM members WHERE id = ?", (member_id,)).rowcount == 1
 
+    # --- policy, for policy: store (decision B54) -------------------------------------------------
+
+    @property
+    def policy_store(self) -> SqlStore:
+        """The policy lives in this store too, a revision per save."""
+        return self
+
+    def policy_revision(self) -> int:
+        row = self._one("SELECT MAX(revision) AS newest FROM policy_revisions")
+        return int(row["newest"] or 0) if row is not None else 0
+
+    def policy(self, revision: int) -> PolicyRevision | None:
+        return _policy_revision(self._one("SELECT * FROM policy_revisions WHERE revision = ?", (revision,)))
+
+    def policy_revisions(self, *, limit: int = 50) -> list[PolicyRevision]:
+        with self._read() as db:
+            rows = db.execute("SELECT * FROM policy_revisions ORDER BY revision DESC LIMIT ?", (limit,)).fetchall()
+        return [_policy_revision(r) for r in rows]  # type: ignore[misc]
+
+    def save_policy(self, body: Mapping[str, Any], *, expected: int, now: int, by: str, summary: str) -> int:
+        with self._write() as db:
+            self._lock_policy(db)
+            row = db.execute("SELECT MAX(revision) AS newest FROM policy_revisions").fetchone()
+            current = int(row["newest"] or 0)
+            if current != expected:
+                raise PolicyConflict(current)
+            revision = current + 1
+            db.execute("INSERT INTO policy_revisions (revision, body, saved_at, saved_by, summary)"
+                       " VALUES (?, ?, ?, ?, ?)",
+                       (revision, json.dumps(body, sort_keys=True, separators=(",", ":")), now, by, summary))
+            db.execute("DELETE FROM policy_revisions WHERE revision <= ?", (revision - POLICY_REVISIONS_KEPT,))
+            return revision
+
     # --- signing-key records, for a KMS key backend (decision B20) --------------------------------
 
     def key_records(self) -> list[dict[str, Any]]:
@@ -750,6 +838,17 @@ CREATE TABLE IF NOT EXISTS principals (
 );
 """
 
+#: What schema 4 added: the policy, for policy: store (B54). Applied to any earlier schema.
+_SCHEMA_4 = """
+CREATE TABLE IF NOT EXISTS policy_revisions (
+    revision INTEGER PRIMARY KEY,
+    body TEXT NOT NULL,
+    saved_at INTEGER NOT NULL,
+    saved_by TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
+"""
+
 
 class SqliteStore(SqlStore):
     """The store in one SQLite file, the default. Writes are serialised in
@@ -779,9 +878,9 @@ class SqliteStore(SqlStore):
         row = None
         if self._db.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
             row = self._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
-        if row is not None and row["value"] not in ("1", "2", SCHEMA_VERSION):
+        if row is not None and row["value"] not in ("1", "2", "3", SCHEMA_VERSION):
             raise RuntimeError(f"{self.path} has schema {row['value']}, this version needs {SCHEMA_VERSION}")
-        self._db.executescript("BEGIN;" + _SCHEMA + _SCHEMA_2 + _SCHEMA_3 + "COMMIT;")
+        self._db.executescript("BEGIN;" + _SCHEMA + _SCHEMA_2 + _SCHEMA_3 + _SCHEMA_4 + "COMMIT;")
         if "origin" not in {r["name"] for r in self._db.execute("PRAGMA table_info(sessions)")}:
             self._db.execute("ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'id_token'")
         if row is None:

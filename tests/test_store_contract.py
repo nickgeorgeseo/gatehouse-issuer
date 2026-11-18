@@ -136,6 +136,46 @@ def test_members(store):
     assert members.delete_member("alice") and members.member("alice") is None
 
 
+def test_policy_revisions(store):
+    """policy: store (B54): every save a revision, compare-and-swap, the newest kept."""
+    from gatehouse_issuer.server.store import POLICY_REVISIONS_KEPT, PolicyConflict
+
+    assert store.policy_revision() == 0 and store.policy(1) is None and store.policy_revisions() == []
+    body = {"resources": {}, "permission_sets": {"a": ["order.own.read"]}, "groups": {}}
+    assert store.save_policy(body, expected=0, now=NOW, by="admin:root", summary="added a") == 1
+    with pytest.raises(PolicyConflict) as stale:
+        store.save_policy({}, expected=0, now=NOW, by="admin:olga", summary="late")
+    assert stale.value.current == 1
+    saved = store.policy(1)
+    assert saved.body == body and saved.saved_by == "admin:root" and saved.summary == "added a" and saved.saved_at == NOW
+    for n in range(2, POLICY_REVISIONS_KEPT + 3):
+        store.save_policy({"n": n}, expected=n - 1, now=NOW + n, by="cli", summary=str(n))
+    newest = store.policy_revision()
+    assert newest == POLICY_REVISIONS_KEPT + 2
+    assert store.policy(1) is None and store.policy(2) is None, "only the newest are kept"
+    listed = store.policy_revisions(limit=3)
+    assert [r.revision for r in listed] == [newest, newest - 1, newest - 2] and listed[0].body == {"n": newest}
+
+
+def test_racing_policy_saves_save_once(store):
+    from gatehouse_issuer.server.store import PolicyConflict
+
+    results = []
+
+    def save():
+        try:
+            results.append(store.save_policy({}, expected=0, now=NOW, by="t", summary="race"))
+        except PolicyConflict:
+            results.append("conflict")
+
+    threads = [threading.Thread(target=save) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results, key=str) == [1] + ["conflict"] * 7 and store.policy_revision() == 1
+
+
 def test_key_records(store):
     store.put_key_record("k1", {"kid": "k1", "state": "a"}, created_at=NOW)
     store.put_key_record("k2", {"kid": "k2"}, created_at=NOW + 1)
@@ -256,8 +296,9 @@ def test_a_schema_1_store_moves_to_the_current_schema(tmp_path):
     db.close()
     store = SqliteStore(path)
     assert store.session("s_old").origin == "id_token"
-    assert store._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()["value"] == "3"
+    assert store._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()["value"] == "4"
     store.create_pending(binding="b", request={}, upstream={}, state=None, now=now, expires_at=now + 60)
+    assert store.policy_revision() == 0 and store.save_policy({}, expected=0, now=now, by="t", summary="s") == 1
     store.close()
     assert SqliteStore(path).session("s_old") is not None, "and opens again"
 
@@ -280,14 +321,14 @@ def test_a_store_from_a_newer_version_is_refused(tmp_path):
     path = tmp_path / "new.db"
     SqliteStore(path).close()
     db = sqlite3.connect(path)
-    db.execute("UPDATE meta SET value = '4' WHERE key = 'schema'")
+    db.execute("UPDATE meta SET value = '5' WHERE key = 'schema'")
     db.commit()
     db.close()
-    with pytest.raises(RuntimeError, match="schema 4"):
+    with pytest.raises(RuntimeError, match="schema 5"):
         SqliteStore(path)
 
 
-def test_a_schema_2_postgres_store_moves_to_schema_3():
+def test_a_schema_2_postgres_store_moves_to_schema_4():
     if not POSTGRES:
         pytest.skip("set GATEHOUSE_ISSUER_TEST_POSTGRES to run the Postgres store")
     from gatehouse_issuer.server.postgres import PostgresStore
@@ -296,13 +337,15 @@ def test_a_schema_2_postgres_store_moves_to_schema_3():
     first = PostgresStore(POSTGRES, schema=schema, max_size=2)
     with first._pool.connection() as conn:
         conn.execute("DROP TABLE permission_set_documents")
+        conn.execute("DROP TABLE policy_revisions")
         conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema'")
         conn.commit()
     first.close()
     again = PostgresStore(POSTGRES, schema=schema, max_size=2)
-    assert again._one("SELECT value FROM meta WHERE key = 'schema'")["value"] == "3"
+    assert again._one("SELECT value FROM meta WHERE key = 'schema'")["value"] == "4"
     again.put_permission_sets("v", b"{}", now=NOW, prune_before=0)
     assert again.permission_sets("v") == b"{}"
+    assert again.save_policy({}, expected=0, now=NOW, by="t", summary="s") == 1
     again.close()
 
 

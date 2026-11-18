@@ -21,13 +21,19 @@ rest:
 ``POST   /admin/members/{id}/revoke``     ``session.<scope>.revoke``: every session
 ``GET    /admin/consents?member=ID``      ``consent.<scope>.read``
 ``DELETE /admin/consents/{id}``           ``consent.<scope>.revoke`` (``?client_id=`` for one)
+``GET    /admin/policy``                  ``policy.any.read``: catalog, sets, groups
+``PUT    /admin/policy``                  ``policy.any.manage``: all three, and ``revision``
+``GET    /admin/policy/revisions``        ``policy.any.read``: who changed what
 ======================================== ===================================
 
 Members can be written only with ``membership: store``; with members in
-the YAML, the API reads them and refuses writes (config as code). Policy
-(groups, permission sets, clients, agents) is never written here, a member
-can only be put in groups marked ``assignable``, and keys stay CLI-only.
-Every write is audited with ``by`` naming the admin.
+the YAML, the API reads them and refuses writes (config as code). The
+policy (the catalog, groups and permission sets, B54) can be written only
+with ``policy: store``, a whole document at a time, naming the revision it
+replaces (409 if another save got in first). Clients, agents, audiences and
+OAuth scopes are never written here, a member can only be put in groups
+marked ``assignable``, and keys stay CLI-only. Every write is audited with
+``by`` naming the admin.
 """
 
 from __future__ import annotations
@@ -40,29 +46,26 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from ...permissions import PermissionSet
-from ...validator import InvalidToken, VerifiedToken
+from ...validator import InvalidToken
 from ..membership import Member, ServiceClient
 from ..values import ID
+from .caller import Caller, Refused
+from .policy_admin import PolicyAdmin
 
 if TYPE_CHECKING:
     from ..issuer import Issuer
 
-__all__ = ["ADMIN_PATH", "AdminService", "admin_audience", "admin_enabled", "admin_routes"]
+__all__ = ["ADMIN_PATH", "AdminService", "Caller", "Refused", "admin_audience", "admin_enabled", "admin_routes"]
 
 ADMIN_PATH = "/admin"
 MAX_BODY = 32 * 1024
+#: A whole policy (B54) can be larger: up to 500 resources, each with its fields.
+MAX_POLICY_BODY = 1024 * 1024
 _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
 def admin_audience(issuer_url: str) -> str:
     return issuer_url.rstrip("/") + ADMIN_PATH
-
-
-class Refused(Exception):
-    def __init__(self, status: int, error: str, description: str) -> None:
-        super().__init__(description)
-        self.status, self.error, self.description = status, error, description
 
 
 def _json(body: Any, status: int = 200) -> JSONResponse:
@@ -74,37 +77,6 @@ def _member_json(m: Member) -> dict[str, Any]:
             "metadata": dict(m.metadata)}
 
 
-class Caller:
-    def __init__(self, token: VerifiedToken) -> None:
-        self.token = token
-        self.sub = token.subject
-        self.org = token.claims.get("org")
-        self.perms: PermissionSet = token.perms
-        self.by = f"admin:{token.subject}"
-
-    def scope_for(self, member: Member | None, member_id: str) -> str:
-        if member_id == self.sub:
-            return "own"
-        if member is not None and self.org is not None and member.org == self.org:
-            return "org"
-        return "any"
-
-    def require(self, resource: str, action: str, member: Member | None, member_id: str) -> None:
-        self.need(resource, self.scope_for(member, member_id), action)
-
-    def require_destination(self, member: Member) -> None:
-        """Where a record lands (a new member, or one moving org) is judged by
-        its org alone, never as ``own``: otherwise ``member.org.manage``,
-        which covers ``own``, would let an admin move themselves into another
-        org and manage that one."""
-        scope = "org" if member.org is not None and self.org is not None and member.org == self.org else "any"
-        self.need("member", scope, "manage")
-
-    def need(self, resource: str, scope: str, action: str) -> None:
-        if not self.perms.allows_action(resource, scope, action):
-            raise Refused(403, "insufficient_scope", f"needs {resource}.{scope}.{action}")
-
-
 class AdminService:
     """What the admin API does, apart from HTTP: the JSON routes and the
     admin UI (B41) both call it, so they make the same checks. Every method
@@ -113,6 +85,8 @@ class AdminService:
     def __init__(self, issuer: Issuer) -> None:
         self.issuer = issuer
         self.audience = admin_audience(issuer.config.issuer)
+        self.policy = PolicyAdmin(issuer)
+        """The catalog, permission sets, groups and their history (B54)."""
 
     async def authenticate(self, token: str) -> Caller:
         issuer = self.issuer
@@ -125,11 +99,19 @@ class AdminService:
         session = await issuer.db(issuer.sessions.session, verified.claims["sid"])
         directory = issuer.directory
         if session is not None:
-            if not session.live(issuer.now()) or directory.member(verified.subject) is None:
+            member = directory.member(verified.subject)
+            if not session.live(issuer.now()) or member is None:
                 raise Refused(401, "invalid_token", "the session behind this token has ended")
-        elif not isinstance(directory.client(verified.subject), ServiceClient):
-            raise Refused(401, "invalid_token", "the session behind this token has ended")
-        return Caller(verified)
+            groups = member.groups
+        else:
+            client = directory.client(verified.subject)
+            if not isinstance(client, ServiceClient):
+                raise Refused(401, "invalid_token", "the session behind this token has ended")
+            groups = client.groups
+        # What the token says, cut to what the caller's groups grant now: an
+        # admin who loses a permission loses it here at once, not when the
+        # token expires (a demoted admin could otherwise re-grant themselves).
+        return Caller(verified, directory.permissions_for(groups))
 
     def writable(self) -> Any:
         if self.issuer.members is None:
@@ -186,11 +168,11 @@ class AdminService:
                 raise Refused(400, "invalid_request", f"no group named {group!r}")
             had = existing is not None and group in existing.groups
             if group not in directory.assignable and not had:
-                raise Refused(403, "insufficient_scope", f"group {group!r} isn't assignable here; it's set in the YAML")
+                raise Refused(403, "insufficient_scope", self._not_assignable(group))
         if existing is not None:
             for group in set(existing.groups) - set(groups):
                 if group not in directory.assignable:
-                    raise Refused(403, "insufficient_scope", f"group {group!r} isn't assignable here; it's set in the YAML")
+                    raise Refused(403, "insufficient_scope", self._not_assignable(group))
         try:
             created = await issuer.db(store.put_member, new, now=issuer.now())
         except ValueError as exc:
@@ -208,14 +190,29 @@ class AdminService:
             raise Refused(404, "not_found", "no such member")
         for group in member.groups:
             if group not in issuer.directory.assignable:
-                raise Refused(403, "insufficient_scope", f"this member is in {group!r}, which only the YAML manages")
+                raise Refused(403, "insufficient_scope", f"this member is in {group!r}: " + self._not_assignable(group))
         await issuer.db(store.delete_member, member_id)
         sids = await issuer.db(issuer.sessions.revoke_member, member_id, "member deleted by an administrator",
                                now=issuer.now())
         issuer.record("member_deleted", outcome="ok", by=caller.by, sub=member_id, count=len(sids))
         return len(sids)
 
+    def _not_assignable(self, group: str) -> str:
+        if self.issuer.policy is not None:
+            return f"group {group!r} isn't assignable; a policy admin can mark it assignable"
+        return f"group {group!r} isn't assignable here; it's set in the YAML"
+
     # --- sessions ----------------------------------------------------------------------
+
+    async def all_sessions(self, caller: Caller) -> list[Any]:
+        """Every live session the caller may see (``session.<scope>.read``
+        for its member), newest first."""
+        issuer = self.issuer
+        directory = issuer.directory
+        found = await issuer.db(issuer.sessions.sessions, now=issuer.now())
+        visible = [s for s in found
+                   if caller.may("session", caller.scope_for(directory.member(s.member_id), s.member_id), "read")]
+        return sorted(visible, key=lambda s: (-s.created_at, s.sid))
 
     async def sessions(self, caller: Caller, member_id: str) -> list[Any]:
         caller.require("session", "read", self.issuer.directory.member(member_id), member_id)
@@ -275,13 +272,13 @@ def admin_routes(issuer: Issuer) -> list[Route]:
 
         return endpoint
 
-    async def body_of(request: Request) -> dict[str, Any]:
+    async def body_of(request: Request, limit: int = MAX_BODY) -> dict[str, Any]:
         if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
             raise Refused(415, "invalid_request", "send application/json")
         raw = bytearray()
         async for chunk in request.stream():
             raw.extend(chunk)
-            if len(raw) > MAX_BODY:
+            if len(raw) > limit:
                 raise Refused(413, "invalid_request", "body too large")
         try:
             body = json.loads(raw)
@@ -340,6 +337,29 @@ def admin_routes(issuer: Issuer) -> list[Route]:
                                               request.query_params.get("client_id"))
         return _json({"revoked": count})
 
+    def policy_json(view: Any) -> dict[str, Any]:
+        return {"revision": view.revision, "source": "store" if view.in_store else "yaml",
+                **view.policy.to_document(), "warnings": list(view.warnings)}
+
+    async def get_policy(request: Request, caller: Caller) -> Response:
+        return _json(policy_json(service.policy.view(caller)))
+
+    async def put_policy(request: Request, caller: Caller) -> Response:
+        caller.need("policy", "any", "manage")
+        service.policy.editable()
+        body = await body_of(request, MAX_POLICY_BODY)
+        expected = body.pop("revision", None)
+        if type(expected) is not int or expected < 0:
+            raise Refused(400, "invalid_request", "name the revision this replaces: \"revision\": N "
+                                                  "(from GET /admin/policy)")
+        await service.policy.replace(caller, body, expected=expected)
+        return _json(policy_json(service.policy.view(caller)))
+
+    async def policy_revisions(request: Request, caller: Caller) -> Response:
+        revisions = await service.policy.revisions(caller)
+        return _json({"revisions": [{"revision": r.revision, "saved_at": r.saved_at, "saved_by": r.saved_by,
+                                     "summary": r.summary} for r in revisions]})
+
     p = ADMIN_PATH
     return [
         Route(p + "/members", handler(list_members), methods=["GET"]),
@@ -351,6 +371,9 @@ def admin_routes(issuer: Issuer) -> list[Route]:
         Route(p + "/sessions/{sid}", handler(revoke_session), methods=["DELETE"]),
         Route(p + "/consents", handler(list_consents), methods=["GET"]),
         Route(p + "/consents/{member_id}", handler(revoke_consents), methods=["DELETE"]),
+        Route(p + "/policy", handler(get_policy), methods=["GET"]),
+        Route(p + "/policy", handler(put_policy), methods=["PUT"]),
+        Route(p + "/policy/revisions", handler(policy_revisions), methods=["GET"]),
     ]
 
 
