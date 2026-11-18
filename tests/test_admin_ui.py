@@ -339,7 +339,10 @@ def test_adding_editing_and_deleting_a_member(hs):
     r = console.post("/members/frank/save", [("sub_from_upstream", "fb-frank"), ("org", "acme"), ("metadata", "{}")])
     assert r.status_code == 303
     assert hs.issuer.directory.member("frank").groups == ()
-    assert console.post("/members/frank/delete").status_code == 303
+    r = console.post("/members/frank/delete")
+    assert r.status_code == 400 and "tick the box" in r.text, "a delete needs its confirmation"
+    assert hs.issuer.directory.member("frank") is not None
+    assert console.post("/members/frank/delete", {"confirm": "yes"}).status_code == 303
     assert hs.issuer.directory.member("frank") is None
 
 

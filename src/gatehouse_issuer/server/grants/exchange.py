@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 from ...claims import agent_subject, parse_authorization_details
 from ...permissions import PermissionSet
 from ...validator import InvalidToken
+from ..access_requests import note_refusal, profile
 from ..admission import Reject, run_hooks
 from ..errors import OAuthError, access_denied, invalid_client, invalid_grant, invalid_request, unauthorized_client
 from ..membership import RESERVED_CLIENT_IDS, PublicClient
@@ -87,6 +88,9 @@ class TokenExchangeGrant:
 
         member = directory.member_by_upstream(identity.subject)
         if member is None:
+            # Refused as B3 says, and kept for an admin to approve (B58 to B64).
+            await note_refusal(issuer, upstream_issuer=identity.issuer, upstream_subject=identity.subject,
+                               details=profile(identity.claims), client_id=client_id)
             raise access_denied("this user isn't a member", audit_reason="no membership").with_audit(**audit)
         audit["sub"] = member.id
 

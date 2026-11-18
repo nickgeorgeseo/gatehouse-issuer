@@ -8,9 +8,11 @@
 
 The same store as the SQLite file (:class:`~.store.SqlStore`, the same SQL),
 so every replica shares one: sessions and refresh tokens, spent assertions,
-pending authorizations, codes, consents, members (``membership: store``) and
-the signing-key records a KMS backend keeps. It's psycopg 3 with its
-connection pool, synchronous, run in worker threads like the SQLite store.
+pending authorizations, codes, consents, members (``membership: store``),
+the policy's revisions (``policy: store``), access requests
+(``access_requests: true``) and the signing-key records a KMS backend
+keeps. It's psycopg 3 with its connection pool, synchronous, run in worker
+threads like the SQLite store.
 
 - Rotating a refresh token and redeeming a code lock their row
   (``SELECT ... FOR UPDATE``), so two replicas can't both rotate one token
@@ -78,9 +80,19 @@ CREATE INDEX IF NOT EXISTS sessions_revoked ON sessions (revoked_at);
 CREATE TABLE IF NOT EXISTS principals (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, present_at BIGINT NOT NULL, removed_at BIGINT
 );
+CREATE TABLE IF NOT EXISTS policy_revisions (
+    revision BIGINT PRIMARY KEY, body TEXT NOT NULL, saved_at BIGINT NOT NULL, saved_by TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS access_requests (
+    id TEXT PRIMARY KEY, upstream_issuer TEXT NOT NULL, upstream_subject TEXT NOT NULL UNIQUE, email TEXT,
+    email_verified BOOLEAN NOT NULL DEFAULT FALSE, name TEXT, client_id TEXT, first_seen BIGINT NOT NULL,
+    last_seen BIGINT NOT NULL, attempts BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS access_requests_seen ON access_requests (last_seen);
 """
 #: Earlier schemas this one is a superset of: its tables are all created IF NOT EXISTS.
-_UPGRADES_FROM = ("2",)
+_UPGRADES_FROM = ("2", "3", "4")
 
 
 def dsn_has_password(dsn: str) -> bool:
@@ -157,3 +169,6 @@ class PostgresStore(SqlStore):
 
     def _lock_members(self, db: Any) -> None:
         db.execute("LOCK TABLE members IN SHARE ROW EXCLUSIVE MODE")
+
+    def _lock_policy(self, db: Any) -> None:
+        db.execute("LOCK TABLE policy_revisions IN SHARE ROW EXCLUSIVE MODE")

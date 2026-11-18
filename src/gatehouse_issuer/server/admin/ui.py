@@ -1,5 +1,5 @@
-"""The admin UI (decisions B41 to B43, B48, B49), at ``/admin/ui/`` with
-``admin_ui: true``.
+"""The admin UI (decisions B41 to B43, B48, B49, B54 to B57), at
+``/admin/ui/`` with ``admin_ui: true``.
 
 **Signing in** (B42). The UI is a built-in first-party client,
 ``gatehouse-issuer-admin``. ``/admin/ui/sign-in`` starts the authorization
@@ -13,181 +13,248 @@ the identity provider is a cross-site navigation, and the callback ends on
 an issuer page that moves on to the UI, which carries the Strict cookies.
 
 **What an admin may do** is exactly what the admin API lets them
-(:class:`AdminService`), with the same permissions. The read-only policy
-view needs ``policy.any.read`` and the keys view ``key.any.read`` (B48).
+(:class:`AdminService`), with the same permissions. The pages:
+
+- people (:mod:`.ui_people`): members, their sessions, consents and what
+  their tokens allow, every live session, and, with ``access_requests:
+  true``, the sign-ins refused for having no member entry, to approve or
+  dismiss (B58 to B64);
+- policy (:mod:`.ui_policy`): the resource catalog, permission sets, groups
+  and, with ``policy: store``, their history and the editor (B54), with
+  schema import from the databases ``schema_sources`` names (B56);
+- the issuer: clients, agents, audiences and scopes (``policy.any.read``,
+  B48), and the signing keys (``key.any.read``), read-only.
 
 **Pages** are escaped HTML with no JavaScript; every form is a POST checked
-by ``Sec-Fetch-Site`` or ``Origin`` and answered with a redirect.
+by ``Sec-Fetch-Site`` or ``Origin`` and answered with a redirect, and a
+destructive one needs its confirmation box ticked.
 """
 
 from __future__ import annotations
 
-import json
 import re
 import secrets
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import HTMLResponse, Response
 from starlette.routing import Route
 
-from ...claims import ACCESS_TOKEN_TYP, AccessTokenClaims
 from ...csrf import CsrfRefused, check_csrf
-from ...keys import ALGORITHM, jws_signing_input
-from ...permsets import PermsRef
 from ..authorize.login import pkce_challenge
-from ..cookies import MAX_COOKIE_TOKEN
 from ..errors import OAuthError
 from ..grants import TokenRequest
-from ..membership import ADMIN_UI_CLIENT, Member
+from ..membership import ADMIN_UI_CLIENT
 from . import AdminService, Caller, Refused, admin_audience
-from .ui_pages import button, code, e, error, page, redirect, table, when
+from ..policy import shown
+from .ui_pages import Nav, ago, badge, card, code, codes, e, error, page, patterns, redirect, table, when
 
 if TYPE_CHECKING:
     from ..issuer import Issuer
 
-__all__ = ["ACCESS", "REFRESH", "TRANSACTION", "admin_ui_routes"]
+__all__ = ["ACCESS", "REFRESH", "TRANSACTION", "Ui", "admin_ui_routes"]
 
 ACCESS = "__Secure-gi_admin_at"
 REFRESH = "__Secure-gi_admin_rt"
 TRANSACTION = "__Secure-gi_admin_tx"
 TRANSACTION_SECONDS = 600
 MAX_FORM = 32 * 1024
+MAX_FIELDS = 200
 #: The transaction cookie: the state and the PKCE verifier, each 43 characters of base64url.
 _TRANSACTION = re.compile(r"([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})")
 
-_DONE = {
+#: What ``?done=`` says after a form: fixed text, so nothing from the URL is shown.
+DONE = {
     "saved": "Saved.",
     "deleted": "Deleted, and every session it had was revoked.",
-    "revoked": "Revoked.",
+    "revoked": "Revoked. Refreshes stop now; access tokens already out expire within their lifetime.",
     "sessions": "Every session of this member was revoked.",
     "consents": "Consent revoked.",
+    "removed": "Removed.",
+    "imported": "Imported into the catalog.",
+    "restored": "Restored, as a new revision.",
+    "unchanged": "Nothing changed.",
+    "approved": "Approved: they are a member now, and can sign in.",
+    "dismissed": "Dismissed. They come back to this list if they sign in again.",
 }
 
+Handler = Callable[[Request, Caller], Awaitable[Response]]
+Form = list[tuple[str, str]]
 
-def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | None]) -> list[Route]:
-    service = AdminService(issuer)
-    audience = admin_audience(issuer.config.issuer)
-    prefix = urllib.parse.urlsplit(issuer.config.issuer).path.rstrip("/")
-    base = prefix + "/admin/ui"
-    callback = issuer.config.issuer.rstrip("/") + "/admin/ui/callback"
-    origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(issuer.config.issuer))
 
-    # --- cookies --------------------------------------------------------------------------
+class Ui:
+    """What the portal's pages share: the issuer, the admin service, the
+    navigation, and the wrappers that sign an admin in and check a form."""
 
-    def set_tokens(response: Response, body: dict[str, Any]) -> None:
-        idle, _ = issuer.lifetimes(issuer.directory.client(ADMIN_UI_CLIENT))
-        response.set_cookie(ACCESS, body["access_token"], max_age=body["expires_in"], path=base, secure=True,
+    def __init__(self, issuer: Issuer, limit: Callable[[Request], Response | None]) -> None:
+        self.issuer = issuer
+        self.service = AdminService(issuer)
+        self.limit = limit
+        self.audience = admin_audience(issuer.config.issuer)
+        self.prefix = urllib.parse.urlsplit(issuer.config.issuer).path.rstrip("/")
+        self.base = self.prefix + "/admin/ui"
+        self.callback = issuer.config.issuer.rstrip("/") + "/admin/ui/callback"
+        self.origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(issuer.config.issuer))
+
+    # --- rendering -----------------------------------------------------------------------------
+
+    def nav(self, caller: Caller) -> Nav:
+        policy = caller.may("policy", "any", "read")
+        in_store = self.issuer.policy is not None
+        access = [("groups", "Groups"), ("permission-sets", "Permission sets"), ("resources", "Resources")]
+        if in_store:
+            access.append(("history", "History"))
+        issuer_links = ([("policy", "Clients & agents")] if policy else []) + \
+            ([("keys", "Signing keys")] if caller.may("key", "any", "read") else [])
+        return (
+            ("", [("", "Overview")]),
+            ("People", [("members", "Members"), ("sessions", "Sessions")]
+             + ([("access-requests", "Access requests")] if self.sees_access_requests(caller) else [])),
+            ("Access policy", access if policy else []),
+            ("Issuer", issuer_links),
+        )
+
+    def sees_access_requests(self, caller: Caller) -> bool:
+        """Whether they're on (B64) and this admin may list them (``member.any.read``, B61)."""
+        return self.issuer.access_requests is not None and caller.may("member", "any", "read")
+
+    def render(self, caller: Caller, title: str, body: str, *, current: str = "", status: int = 200) -> HTMLResponse:
+        return page(title, body, base=self.base, who=caller.sub, nav=self.nav(caller), current=current, status=status)
+
+    def url(self, *parts: str, **query: str) -> str:
+        path = "/".join(urllib.parse.quote(p, safe="") for p in parts)
+        return f"{self.base}/{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
+
+    def done(self, request: Request) -> str:
+        message = DONE.get(request.query_params.get("done", ""))
+        return f"<p class=note>{e(message)}</p>" if message else ""
+
+    # --- signing in --------------------------------------------------------------------------
+
+    def set_tokens(self, response: Response, body: dict[str, Any]) -> None:
+        idle, _ = self.issuer.lifetimes(self.issuer.directory.client(ADMIN_UI_CLIENT))
+        response.set_cookie(ACCESS, body["access_token"], max_age=body["expires_in"], path=self.base, secure=True,
                             httponly=True, samesite="strict")
         if body.get("refresh_token"):
-            response.set_cookie(REFRESH, body["refresh_token"], max_age=idle, path=base, secure=True, httponly=True,
-                                samesite="strict")
+            response.set_cookie(REFRESH, body["refresh_token"], max_age=idle, path=self.base, secure=True,
+                                httponly=True, samesite="strict")
 
-    def clear(response: Response) -> None:
+    def clear(self, response: Response) -> None:
         for name in (ACCESS, REFRESH):
-            response.delete_cookie(name, path=base, secure=True, httponly=True, samesite="strict")
+            response.delete_cookie(name, path=self.base, secure=True, httponly=True, samesite="strict")
 
-    async def signed_in(request: Request, response_cookies: list[Callable[[Response], None]]) -> Caller | None:
+    async def signed_in(self, request: Request, response_cookies: list[Callable[[Response], None]]) -> Caller | None:
         """The admin behind this browser, refreshing their token if it has
         expired. ``None``: not signed in (any stale cookies get cleared)."""
         token = request.cookies.get(ACCESS)
         if token:
             try:
-                return await service.authenticate(token)
+                return await self.service.authenticate(token)
             except Refused as exc:
                 if exc.status != 401:
                     raise
         refresh = request.cookies.get(REFRESH)
         if refresh:
             form = TokenRequest(params={"grant_type": "refresh_token", "refresh_token": refresh,
-                                        "client_id": ADMIN_UI_CLIENT}, resources=(audience,))
+                                        "client_id": ADMIN_UI_CLIENT}, resources=(self.audience,))
             try:
-                body = await issuer.token(form)
-                caller = await service.authenticate(body["access_token"])
+                body = await self.issuer.token(form)
+                caller = await self.service.authenticate(body["access_token"])
             except (OAuthError, Refused):
-                response_cookies.append(clear)
+                response_cookies.append(self.clear)
                 return None
-            response_cookies.append(lambda r: set_tokens(r, body))
+            response_cookies.append(lambda r: self.set_tokens(r, body))
             return caller
         if token:
-            response_cookies.append(clear)
+            response_cookies.append(self.clear)
         return None
 
-    Handler = Callable[[Request, Caller], Awaitable[Response]]
+    def sign_in_page(self) -> Response:
+        body = card("<h1>gatehouse-issuer admin</h1><p class=lead>Manage members, sessions and access policy.</p>"
+                    f"<form method=get action='{e(self.base)}/sign-in'><button class=primary>Sign in</button></form>")
+        return page("Sign in", body, base=self.base, status=401)
 
-    def view(fn: Handler) -> Callable[[Request], Awaitable[Response]]:
+    # --- the wrappers ----------------------------------------------------------------------------
+
+    def view(self, fn: Handler) -> Callable[[Request], Awaitable[Response]]:
         """A page that needs a signed-in admin."""
 
         async def endpoint(request: Request) -> Response:
-            refused = limit(request)
+            refused = self.limit(request)
             if refused is not None:
                 return refused
             cookies: list[Callable[[Response], None]] = []
+            caller = None
             try:
-                caller = await signed_in(request, cookies)
-                if caller is None:
-                    response = sign_in_page()
-                else:
-                    response = await fn(request, caller)
+                caller = await self.signed_in(request, cookies)
+                response = self.sign_in_page() if caller is None else await fn(request, caller)
             except Refused as exc:
-                response = error(exc.description, base=base, status=exc.status)
+                response = error(exc.description, base=self.base, status=exc.status,
+                                 who=caller.sub if caller else None, nav=self.nav(caller) if caller else ())
             for apply in cookies:
                 apply(response)
             return response
 
         return endpoint
 
-    def action(fn: Callable[[Request, Caller, list[tuple[str, str]]], Awaitable[Response]]):
+    def action(self, fn: Callable[[Request, Caller, Form], Awaitable[Response]], *, max_bytes: int = MAX_FORM,
+               max_fields: int = MAX_FIELDS) -> Callable[[Request], Awaitable[Response]]:
         """A form post: same-origin only, then the same as a view."""
 
         async def endpoint(request: Request) -> Response:
             try:
-                check_csrf("POST", request.headers, [origin])
+                check_csrf("POST", request.headers, [self.origin])
             except CsrfRefused as exc:
-                return error(exc.reason, base=base, status=403)
+                return error(exc.reason, base=self.base, status=403)
             try:
-                form = await read_form(request)
+                form = await self.read_form(request, max_bytes, max_fields)
             except Refused as exc:
-                return error(exc.description, base=base, status=exc.status)
+                return error(exc.description, base=self.base, status=exc.status)
 
             async def run(request: Request, caller: Caller) -> Response:
                 return await fn(request, caller, form)
 
-            return await view(run)(request)
+            return await self.view(run)(request)
 
         return endpoint
 
-    async def read_form(request: Request) -> list[tuple[str, str]]:
+    async def read_form(self, request: Request, max_bytes: int, max_fields: int) -> Form:
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
             raise Refused(415, "invalid_request", "send the form")
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
-            if len(body) > MAX_FORM:
+            if len(body) > max_bytes:
                 raise Refused(413, "invalid_request", "the form is too large")
         try:
             return urllib.parse.parse_qsl(body.decode("utf-8"), keep_blank_values=True, strict_parsing=bool(body),
-                                          max_num_fields=200)
+                                          max_num_fields=max_fields)
         except (UnicodeDecodeError, ValueError):
             raise Refused(400, "invalid_request", "the form doesn't parse") from None
 
-    def one(form: list[tuple[str, str]], name: str) -> str | None:
+    @staticmethod
+    def one(form: Form, name: str) -> str | None:
         values = [v for k, v in form if k == name]
         if len(values) > 1:
             raise Refused(400, "invalid_request", f"{name} appears more than once")
         return values[0] if values else None
 
-    def done(request: Request) -> str:
-        message = _DONE.get(request.query_params.get("done", ""))
-        return f"<p class=note>{e(message)}</p>" if message else ""
+    @staticmethod
+    def many(form: Form, name: str) -> list[str]:
+        return [v for k, v in form if k == name]
 
-    # --- signing in and out -------------------------------------------------------------------
+    @staticmethod
+    def confirmed(form: Form) -> None:
+        if Ui.one(form, "confirm") != "yes":
+            raise Refused(400, "invalid_request", "tick the box to confirm, then try again")
 
-    def sign_in_page() -> Response:
-        body = ("<h1>gatehouse-issuer admin</h1><p>Sign in to manage members, sessions and consents.</p>"
-                f"<p><a href='{e(base)}/sign-in'>Sign in</a></p>")
-        return page("Sign in", body, base=base, status=401)
+
+def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | None]) -> list[Route]:
+    from . import ui_people, ui_policy
+
+    ui = Ui(issuer, limit)
+    base = ui.base
 
     async def sign_in(request: Request) -> Response:
         refused = limit(request)
@@ -195,10 +262,10 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
             return refused
         state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         query = urllib.parse.urlencode({
-            "response_type": "code", "client_id": ADMIN_UI_CLIENT, "redirect_uri": callback, "state": state,
-            "code_challenge": pkce_challenge(verifier), "code_challenge_method": "S256", "resource": audience,
+            "response_type": "code", "client_id": ADMIN_UI_CLIENT, "redirect_uri": ui.callback, "state": state,
+            "code_challenge": pkce_challenge(verifier), "code_challenge_method": "S256", "resource": ui.audience,
         })
-        response = redirect(f"{prefix}/authorize?{query}")
+        response = redirect(f"{ui.prefix}/authorize?{query}")
         response.set_cookie(TRANSACTION, f"{state}.{verifier}", max_age=TRANSACTION_SECONDS, path=base, secure=True,
                             httponly=True, samesite="lax")
         return response
@@ -225,9 +292,9 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
         body: dict[str, Any] | None = None
         if problem is None and match is not None:
             form = TokenRequest(params={
-                "grant_type": "authorization_code", "code": params["code"], "redirect_uri": callback,
+                "grant_type": "authorization_code", "code": params["code"], "redirect_uri": ui.callback,
                 "code_verifier": match.group(2), "client_id": ADMIN_UI_CLIENT,
-            }, resources=(audience,))
+            }, resources=(ui.audience,))
             try:
                 body = await issuer.token(form)
             except OAuthError:
@@ -236,252 +303,116 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
             response: Response = error(problem or "Sign-in failed.", base=base)
         else:
             # Moves on from an issuer page, so the Strict cookies go with the next request.
-            response = page("Signed in", f"<h1>Signed in</h1><p><a href='{e(base)}/'>Continue</a></p>", base=base,
-                            extra_head=f"<meta http-equiv=refresh content='0;url={e(base)}/'>")
-            set_tokens(response, body)
+            response = page("Signed in", card(f"<h1>Signed in</h1><p><a href='{e(base)}/'>Continue</a></p>"),
+                            base=base, extra_head=f"<meta http-equiv=refresh content='0;url={e(base)}/'>")
+            ui.set_tokens(response, body)
         response.delete_cookie(TRANSACTION, path=base, secure=True, httponly=True, samesite="lax")
         return response
 
-    async def sign_out(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
+    async def sign_out(request: Request, caller: Caller, form: Form) -> Response:
         token = request.cookies.get(REFRESH) or request.cookies.get(ACCESS)
         if token:
             await issuer.revoke(TokenRequest(params={"token": token, "client_id": ADMIN_UI_CLIENT}))
-        response = page("Signed out", f"<h1>Signed out</h1><p><a href='{e(base)}/sign-in'>Sign in again</a></p>",
+        response = page("Signed out", card(f"<h1>Signed out</h1><p><a href='{e(base)}/sign-in'>Sign in again</a></p>"),
                         base=base)
-        clear(response)
+        ui.clear(response)
         return response
 
-    # --- views ----------------------------------------------------------------------------
+    # --- the overview ---------------------------------------------------------------------------
 
     async def home(request: Request, caller: Caller) -> Response:
-        perms = caller.token.perms.to_claim()
-        body = (f"<h1>Signed in as {code(caller.sub)}</h1>"
-                f"<p class=muted>Org: {code(caller.org) if caller.org else 'none'}. "
-                "What this token allows here:</p><ul>" + "".join(f"<li>{code(p)}</li>" for p in perms) + "</ul>")
-        return page("Admin", body, base=base, who=caller.sub)
+        service = ui.service
+        now = issuer.now()
+        members = service.list_members(caller)
+        sessions = await service.all_sessions(caller)
+        stats = [(len(members), "members you may see", "members"), (len(sessions), "live sessions", "sessions")]
+        if ui.sees_access_requests(caller):
+            stats.append((len(await service.access_requests(caller)), "access requests", "access-requests"))
+        parts = [f"<h1>Overview</h1><p class=lead>Signed in as {code(caller.sub)}"
+                 + (f" in org {code(caller.org)}" if caller.org else "") + ".</p>"]
+        notes = []
+        recent = ""
+        if caller.may("policy", "any", "read"):
+            view = service.policy.view(caller)
+            policy = view.policy
+            stats += [(len(policy.groups), "groups", "groups"), (len(policy.permission_sets), "permission sets",
+                                                                 "permission-sets"),
+                      (len(policy.catalog.resources), "resources in the catalog", "resources")]
+            if view.in_store:
+                if view.revision == 0:
+                    notes.append("<p class=warn>The policy store is empty, so nobody may do anything yet. Seed it "
+                                 "with <code>gatehouse-issuer policy import FILE</code>.</p>")
+                revisions = await service.policy.revisions(caller, limit=5)
+                rows = [(f"<a href='{e(ui.url('history', str(r.revision)))}'>#{e(r.revision)}</a>",
+                         ago(r.saved_at, now), code(r.saved_by), e(r.summary)) for r in revisions]
+                recent = card(table(["Revision", "When", "By", "What"], rows, empty="No changes yet."),
+                              "Recent policy changes")
+            elif not policy.catalog.enabled:
+                notes.append("<p class=muted>No resource catalog yet: any permission that parses is accepted. "
+                             f"<a href='{e(ui.url('resources'))}'>Add resources</a> to check patterns against "
+                             "what your services really have.</p>")
+            notes += [f"<p class=warn>{e(w)}</p>" for w in view.warnings]
+        tiles = "".join(f"<a class=card href='{e(ui.url(path))}'><div class=stat>{e(n)}</div><div>{e(label)}</div></a>"
+                        for n, label, path in stats)
+        parts += notes + [f"<div class=grid>{tiles}</div>"]
+        perms = caller.perms.simplified().to_claim()
+        parts.append(card("<p class=muted>Your admin token's permissions, as your groups grant them now.</p>"
+                          "<ul>" + "".join(f"<li>{code(shown(p))}</li>" for p in perms) + "</ul>", "What you may do here"))
+        parts.append(recent)
+        return ui.render(caller, "Overview", "".join(parts), current="")
 
-    async def members(request: Request, caller: Caller) -> Response:
-        q = request.query_params.get("q", "")
-        visible = [m for m in service.list_members(caller)
-                   if not q or q.lower() in m.id.lower() or q.lower() in m.upstream_subject.lower()]
-        rows = [(f"<a href='{e(base)}/members/{e(urllib.parse.quote(m.id, safe=''))}'>{code(m.id)}</a>",
-                 code(m.upstream_subject), code(m.org) if m.org else "—", ", ".join(code(g) for g in m.groups) or "—")
-                for m in visible]
-        search = (f"<form method=get action='{e(base)}/members'><label>Find a member "
-                  f"<input type=text name=q value='{e(q)}' maxlength=128></label><button>Find</button></form>")
-        body = (f"<h1>Members</h1>{search}"
-                + table(["ID", "Upstream subject", "Org", "Groups"], rows, empty="No members you may see.")
-                + new_member_form(caller))
-        return page("Members", body, base=base, who=caller.sub)
+    # --- the issuer, read-only --------------------------------------------------------------------
 
-    def assignable_boxes(member: Member | None) -> str:
-        directory = issuer.directory
-        current = set(member.groups) if member else set()
-        boxes = []
-        for group in sorted(directory.groups):
-            if group in directory.assignable:
-                checked = " checked" if group in current else ""
-                boxes.append(f"<label><input type=checkbox name=group value='{e(group)}'{checked}> {code(group)}</label>")
-            elif group in current:
-                boxes.append(f"<input type=hidden name=group value='{e(group)}'>"
-                             f"<p class=muted>{code(group)} (set in the YAML)</p>")
-        return "".join(boxes) or "<p class=muted>No groups are marked assignable.</p>"
-
-    def member_form(action_url: str, member: Member | None, *, with_id: bool) -> str:
-        id_field = "<label>Member ID <input type=text name=id required maxlength=128></label>" if with_id else ""
-        metadata = json.dumps(dict(member.metadata), indent=1) if member else "{}"
-        return (f"<form method=post action='{e(action_url)}'>{id_field}"
-                f"<label>Upstream subject <input type=text name=sub_from_upstream required maxlength=255 "
-                f"value='{e(member.upstream_subject if member else '')}'></label>"
-                f"<label>Org <input type=text name=org maxlength=128 value='{e(member.org or '') if member else ''}'></label>"
-                f"<p>Groups</p>{assignable_boxes(member)}"
-                f"<label>Metadata (JSON) <textarea name=metadata rows=4>{e(metadata)}</textarea></label>"
-                "<button type=submit>Save</button></form>")
-
-    def new_member_form(caller: Caller) -> str:
-        if issuer.members is None:
-            return "<p class=muted>Members live in the YAML (config as code); set <code>membership: store</code> to add them here.</p>"
-        if not any(caller.perms.allows_action("member", s, "manage") for s in ("org", "any")):
-            return ""
-        return "<h2>Add a member</h2>" + member_form(f"{base}/members/new", None, with_id=True)
-
-    async def member_page(request: Request, caller: Caller) -> Response:
-        member_id = request.path_params["member_id"]
-        member = service.get_member(caller, member_id)
-        scope = caller.scope_for(member, member_id)
-        quoted = urllib.parse.quote(member_id, safe="")
-        here = f"{base}/members/{quoted}"
-        parts = [done(request), f"<h1>Member {code(member.id)}</h1>",
-                 table(["", ""], [("Upstream subject", code(member.upstream_subject)),
-                                  ("Org", code(member.org) if member.org else "—"),
-                                  ("Groups", ", ".join(code(g) for g in member.groups) or "—"),
-                                  ("Metadata", code(json.dumps(dict(member.metadata))))])]
-        parts.append("<h2>Their token</h2>" + token_preview(member))
-        if caller.perms.allows_action("session", scope, "read"):
-            sessions = await service.sessions(caller, member_id)
-            can_revoke = caller.perms.allows_action("session", scope, "revoke")
-            rows = [(code(s.sid), code(s.client_id), code(s.audience), when(s.created_at), when(s.expires_at),
-                     button(f"{base}/sessions/{urllib.parse.quote(s.sid, safe='')}/revoke", "Revoke",
-                            {"member": member_id}) if can_revoke else "")
-                    for s in sessions]
-            parts.append("<h2>Sessions</h2>" + table(["Session", "Client", "Audience", "Since", "Ends", ""], rows,
-                                                      empty="No live sessions."))
-            if can_revoke and sessions:
-                parts.append(button(f"{here}/revoke-sessions", "Revoke every session"))
-        if caller.perms.allows_action("consent", scope, "read"):
-            consents = await service.consents(caller, member_id)
-            can_revoke = caller.perms.allows_action("consent", scope, "revoke")
-            rows = [(code(c.client_id), code(c.resource), code(c.scope or "—"), when(c.expires_at),
-                     button(f"{here}/consents/revoke", "Revoke", {"client_id": c.client_id}) if can_revoke else "")
-                    for c in consents]
-            parts.append("<h2>Consents</h2>" + table(["Client", "Resource", "Scopes", "Until", ""], rows,
-                                                      empty="No consents."))
-        if issuer.members is not None and caller.perms.allows_action("member", scope, "manage"):
-            parts.append("<h2>Edit</h2>" + member_form(f"{here}/save", member, with_id=False))
-            parts.append("<h2>Delete</h2><p class=warn>Deleting a member revokes every session they have.</p>"
-                         + button(f"{here}/delete", "Delete this member"))
-        return page(f"Member {member.id}", "".join(parts), base=base, who=caller.sub)
-
-    def token_preview(member: Member) -> str:
-        """The member's permissions, and how big a sign-in token for each
-        audience would be, against the budget and the cookie limit (B43)."""
-        directory = issuer.directory
-        perms = directory.permissions_for(member.groups).simplified()
-        budget = issuer.config.tokens.max_bytes
-        try:
-            kid = issuer.keys.signer(issuer.now()).kid
-        except Exception:  # noqa: BLE001 - no signing key: sizes are still close enough
-            kid = "x" * 43
-        rows = []
-        for aud in sorted(directory.audiences):
-            inline = _size(issuer, member, aud, perms.to_claim(), None, kid)
-            ref = None
-            if aud in directory.reference_audiences:
-                by_reference = PermsRef(directory.set_names_for(member.groups), directory.permission_set_document[0])
-                ref = _size(issuer, member, aud, ["*"], by_reference, kid)
-            best = inline if inline <= budget or ref is None else ref
-            verdict = "fits" if inline <= budget else ("by reference" if ref is not None and ref <= budget else "too large")
-            cookie = "fits" if best <= MAX_COOKIE_TOKEN else "too large"
-            rows.append((code(aud), e(inline), e(ref if ref is not None else "—"), e(verdict), e(cookie)))
-        perm_list = "<ul>" + "".join(f"<li>{code(p)}</li>" for p in perms.to_claim()) + "</ul>" if len(perms) else \
-            "<p class=muted>Nothing: none of their groups grants anything.</p>"
-        return (f"<p class=muted>What a first-party sign-in token holds for them now. The budget is {e(budget)} bytes; "
-                f"a cookie holds {e(MAX_COOKIE_TOKEN)}.</p>{perm_list}"
-                + table(["Audience", "Bytes inline", "By reference", "Bearer", "Cookie"], rows))
-
-    async def policy(request: Request, caller: Caller) -> Response:
-        caller.need("policy", "any", "read")
+    async def setup(request: Request, caller: Caller) -> Response:
+        view = ui.service.policy.view(caller)
         d = issuer.directory
         audiences = table(["Audience", "Sets by reference"],
                           [(code(a), "yes" if a in d.reference_audiences else "no") for a in sorted(d.audiences)])
         clients = table(["Client", "Type", "Audiences", "Scopes", "First-party"], [
             (code(cid), e(type(c).__name__.replace("Client", "").lower()),
-             ", ".join(code(a) for a in sorted(c.audiences)), ", ".join(code(s) for s in sorted(c.scopes)) or "—",
-             "yes" if getattr(c, "first_party", False) else "no")
+             codes(sorted(c.audiences)), codes(sorted(c.scopes)), "yes" if getattr(c, "first_party", False) else "no")
             for cid, c in sorted(d.clients.items())])
         agents = table(["Agent", "Audience", "Resources", "Ceiling"], [
-            (code(aid), code(a.audience), ", ".join(code(r) for r in sorted(a.resources)),
-             ", ".join(code(p) for p in a.ceiling.to_claim()))
+            (code(aid), code(a.audience), codes(sorted(a.resources)), patterns(a.ceiling.to_claim()))
             for aid, a in sorted(d.agents.items())])
+        scopes = table(["Scope", "Ceiling"], [(code(s), patterns(c.to_claim())) for s, c in sorted(d.scope_ceilings.items())])
         groups = table(["Group", "Permission sets", "Assignable"], [
-            (code(g), ", ".join(code(s) for s in sets), "yes" if g in d.assignable else "no")
+            (f"<a href='{e(ui.url('groups', g))}'>{code(g)}</a>", codes(sets), "yes" if g in d.assignable else "no")
             for g, sets in sorted(d.groups.items())])
         sets = table(["Permission set", "Patterns"], [
-            (code(name), ", ".join(code(p) for p in ps.to_claim()) or "—") for name, ps in sorted(d.permission_sets.items())])
-        scopes = table(["Scope", "Ceiling"], [
-            (code(s), ", ".join(code(p) for p in c.to_claim()) or "—") for s, c in sorted(d.scope_ceilings.items())])
+            (f"<a href='{e(ui.url('permission-sets', name))}'>{code(name)}</a>", patterns(ps.to_claim()))
+            for name, ps in sorted(d.permission_sets.items())])
         cm = d.client_metadata
-        metadata = ("<p>Off.</p>" if not cm.enabled else
-                    f"<p>On for {', '.join(code(a) for a in sorted(cm.audiences))}.</p>")
-        body = (f"<h1>Policy</h1><p class=muted>From the YAML, read-only here. Version {code(d.permission_set_document[0])}.</p>"
-                f"<h2>Audiences</h2>{audiences}<h2>Clients</h2>{clients}<h2>Agents</h2>{agents}"
-                f"<h2>Groups</h2>{groups}<h2>Permission sets</h2>{sets}<h2>Scopes</h2>{scopes}"
-                f"<h2>Clients with a metadata document</h2>{metadata}")
-        return page("Policy", body, base=base, who=caller.sub)
+        metadata = ("<p>Off.</p>" if not cm.enabled else f"<p>On for {codes(sorted(cm.audiences))}.</p>")
+        source = "the store (policy: store)" if view.in_store else "the YAML"
+        warnings = "".join(f"<p class=warn>{e(w)}</p>" for w in view.warnings)
+        body = (f"<h1>Clients &amp; agents</h1><p class=lead>From the YAML, read-only here. Groups and permission sets "
+                f"come from {e(source)}; permission-set version {code(d.permission_set_document[0])}.</p>{warnings}"
+                + card(audiences, "Audiences") + card(clients, "Clients") + card(agents, "Agents")
+                + card(scopes, "OAuth scopes") + card(metadata, "Clients with a metadata document")
+                + card(groups, "Groups") + card(sets, "Permission sets"))
+        return ui.render(caller, "Clients & agents", body, current="policy")
 
     async def keys(request: Request, caller: Caller) -> Response:
         caller.need("key", "any", "read")
         statuses = await issuer.db(issuer.keys.status, issuer.now())
-        rows = [(code(s.kid), e(s.state), when(s.activate_at), when(s.retire_at), when(s.unpublish_at)) for s in statuses]
-        body = ("<h1>Signing keys</h1><p class=muted>Read-only: keys change through <code>gatehouse-issuer keys</code>.</p>"
-                + table(["kid", "State", "Signs from", "Stops signing", "Leaves the JWKS"], rows))
-        return page("Keys", body, base=base, who=caller.sub)
-
-    # --- actions ----------------------------------------------------------------------------
-
-    def member_body(form: list[tuple[str, str]]) -> dict[str, Any]:
-        raw = one(form, "metadata") or "{}"
-        try:
-            metadata = json.loads(raw)
-        except ValueError:
-            raise Refused(400, "invalid_request", "metadata must be a JSON object") from None
-        org = (one(form, "org") or "").strip() or None
-        return {"sub_from_upstream": (one(form, "sub_from_upstream") or "").strip(),
-                "groups": [v for k, v in form if k == "group"], "org": org, "metadata": metadata}
-
-    def member_url(member_id: str, done_key: str) -> str:
-        return f"{base}/members/{urllib.parse.quote(member_id, safe='')}?done={done_key}"
-
-    async def create_member(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
-        member_id = (one(form, "id") or "").strip()
-        if issuer.directory.member(member_id) is not None:
-            raise Refused(409, "conflict", "a member with that ID already exists")
-        await service.put_member(caller, member_id, member_body(form))
-        return redirect(member_url(member_id, "saved"))
-
-    async def save_member(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
-        member_id = request.path_params["member_id"]
-        if issuer.directory.member(member_id) is None:
-            raise Refused(404, "not_found", "no such member")
-        await service.put_member(caller, member_id, member_body(form))
-        return redirect(member_url(member_id, "saved"))
-
-    async def delete_member(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
-        await service.delete_member(caller, request.path_params["member_id"])
-        return redirect(f"{base}/members?done=deleted")
-
-    async def revoke_sessions(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
-        member_id = request.path_params["member_id"]
-        await service.revoke_member_sessions(caller, member_id)
-        return redirect(member_url(member_id, "sessions"))
-
-    async def revoke_session(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
-        member_id = await service.revoke_session(caller, request.path_params["sid"])
-        return redirect(member_url(member_id, "revoked"))
-
-    async def revoke_consent(request: Request, caller: Caller, form: list[tuple[str, str]]) -> Response:
-        member_id = request.path_params["member_id"]
-        await service.revoke_consents(caller, member_id, one(form, "client_id") or None)
-        return redirect(member_url(member_id, "consents"))
+        kinds = {"signing": "ok", "next": "warn", "retiring": "", "removed": "bad"}
+        rows = [(code(s.kid), badge(s.state, kinds.get(s.state, "")), when(s.activate_at), when(s.retire_at),
+                 when(s.unpublish_at)) for s in statuses]
+        body = ("<h1>Signing keys</h1><p class=lead>Read-only: keys change through "
+                "<code>gatehouse-issuer keys</code>.</p>"
+                + card(table(["kid", "State", "Signs from", "Stops signing", "Leaves the JWKS"], rows)))
+        return ui.render(caller, "Signing keys", body, current="keys")
 
     p = "/admin/ui"
     return [
-        Route(p, view(home), methods=["GET"]),
-        Route(p + "/", view(home), methods=["GET"]),
+        Route(p, ui.view(home), methods=["GET"]),
+        Route(p + "/", ui.view(home), methods=["GET"]),
         Route(p + "/sign-in", sign_in, methods=["GET"]),
         Route(p + "/callback", finish, methods=["GET"]),
-        Route(p + "/sign-out", action(sign_out), methods=["POST"]),
-        Route(p + "/members", view(members), methods=["GET"]),
-        Route(p + "/members/new", action(create_member), methods=["POST"]),
-        Route(p + "/members/{member_id}", view(member_page), methods=["GET"]),
-        Route(p + "/members/{member_id}/save", action(save_member), methods=["POST"]),
-        Route(p + "/members/{member_id}/delete", action(delete_member), methods=["POST"]),
-        Route(p + "/members/{member_id}/revoke-sessions", action(revoke_sessions), methods=["POST"]),
-        Route(p + "/members/{member_id}/consents/revoke", action(revoke_consent), methods=["POST"]),
-        Route(p + "/sessions/{sid}/revoke", action(revoke_session), methods=["POST"]),
-        Route(p + "/policy", view(policy), methods=["GET"]),
-        Route(p + "/keys", view(keys), methods=["GET"]),
+        Route(p + "/sign-out", ui.action(sign_out), methods=["POST"]),
+        Route(p + "/policy", ui.view(setup), methods=["GET"]),
+        Route(p + "/keys", ui.view(keys), methods=["GET"]),
+        *ui_people.routes(ui),
+        *ui_policy.routes(ui),
     ]
-
-
-def _size(issuer: Issuer, member: Member, aud: str, perms: list[str], perms_ref: PermsRef | None, kid: str) -> int:
-    """The exact length of a sign-in token for ``member``, encoded as
-    ``sign_jwt`` encodes one (a signature is always 86 characters)."""
-    now = issuer.now()
-    claims = AccessTokenClaims(
-        iss=issuer.config.issuer, sub=member.id, aud=aud, iat=now, exp=now + issuer.config.tokens.access_seconds,
-        jti="j" * 22, client_id="c" * 16, sid="s_" + "s" * 24, perms=perms, org=member.org, dev=issuer.dev,
-        perms_ref=perms_ref,
-    )
-    signing_input = jws_signing_input({"typ": ACCESS_TOKEN_TYP, "alg": ALGORITHM, "kid": kid}, claims.to_payload())
-    return len(signing_input) + 1 + 86

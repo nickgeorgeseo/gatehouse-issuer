@@ -21,6 +21,11 @@ browser that started them), authorization codes (single use, 60 seconds,
 stored hashed; a second use revokes the session the first one started) and
 remembered consents.
 
+**Access requests** (decisions B58 to B64): with ``access_requests: true``,
+the people the upstream signed in but no member entry matched (B3), one
+entry per upstream subject, for 7 days after they last tried and at most
+200 at a time.
+
 **Writing your own store.** Pass it to :class:`~gatehouse_issuer.server.Issuer`
 as ``sessions=``. It needs :class:`SessionStore` and :class:`AuthorizationStore`;
 the rest only for the features that use them:
@@ -32,6 +37,8 @@ the rest only for the features that use them:
 :class:`~gatehouse_issuer.keys.gcpkms.KeyRecordStore`  ``keys.gcp_kms``
 ``member_store`` (a                         ``membership: store``
 :class:`~.membership.WritableMembershipStore`)
+``policy_store`` (a :class:`PolicyStore`)   ``policy: store``
+:class:`AccessRequestStore`                 ``access_requests: true``
 =========================================== ==========================================
 
 ``tests/test_store_contract.py`` is the contract; both stores here pass it.
@@ -54,11 +61,16 @@ from typing import Any, ContextManager, Iterator, Literal, Mapping, Protocol, ru
 from .membership import Member
 
 __all__ = [
+    "AccessRequest",
+    "AccessRequestStore",
     "AuthorizationStore",
     "CodeRedemption",
     "Consent",
     "PendingAuthorization",
     "PermissionSetStore",
+    "PolicyConflict",
+    "PolicyRevision",
+    "PolicyStore",
     "RevocationStore",
     "RotateResult",
     "Session",
@@ -71,7 +83,13 @@ __all__ = [
 REFRESH_PREFIX = "gir_"
 CODE_PREFIX = "gic_"
 PENDING_PREFIX = "gip_"
-SCHEMA_VERSION = "3"
+ACCESS_REQUEST_PREFIX = "gia_"
+SCHEMA_VERSION = "5"
+#: How many policy revisions the store keeps (decision B54's defaults).
+POLICY_REVISIONS_KEPT = 200
+#: How many access requests the store keeps, and for how long after each was last seen (B59).
+ACCESS_REQUESTS_KEPT = 200
+ACCESS_REQUEST_SECONDS = 7 * 86400
 
 RotateStatus = Literal["rotated", "sibling", "reused", "expired", "unknown", "revoked", "wrong_client"]
 
@@ -227,6 +245,88 @@ class PermissionSetStore(Protocol):
     def permission_sets(self, version: str) -> bytes | None: ...
 
 
+@dataclass(frozen=True)
+class PolicyRevision:
+    """One saved policy (``policy: store``, decision B54)."""
+
+    revision: int
+    body: Mapping[str, Any]
+    """The policy document: ``resources``, ``permission_sets``, ``groups``."""
+    saved_at: int
+    saved_by: str
+    """``admin:<sub>`` from the portal or the admin API, ``cli`` from the CLI."""
+    summary: str
+
+
+class PolicyConflict(Exception):
+    """Another save got in first: the store's newest revision isn't the one
+    this save started from."""
+
+    def __init__(self, current: int) -> None:
+        super().__init__(f"the policy is at revision {current} now")
+        self.current = current
+
+
+@runtime_checkable
+class PolicyStore(Protocol):
+    """Where ``policy: store`` keeps the policy: every save a revision."""
+
+    def policy_revision(self) -> int:
+        """The newest revision; 0 when nothing has been saved."""
+
+    def policy(self, revision: int) -> PolicyRevision | None: ...
+
+    def policy_revisions(self, *, limit: int = 50) -> list[PolicyRevision]:
+        """The newest revisions, newest first."""
+
+    def save_policy(self, body: Mapping[str, Any], *, expected: int, now: int, by: str, summary: str) -> int:
+        """Save ``body`` as the revision after ``expected``, and return it;
+        :class:`PolicyConflict` if ``expected`` isn't the newest any more."""
+
+
+@dataclass(frozen=True)
+class AccessRequest:
+    """Someone the upstream signed in whom no member entry matches (B3), so
+    an admin can approve them (decisions B58 to B64). Only what B58 lists."""
+
+    id: str
+    """Random (``gia_...``): URLs name a request by this, never by the upstream subject."""
+    upstream_issuer: str
+    upstream_subject: str
+    email: str | None
+    email_verified: bool
+    name: str | None
+    client_id: str | None
+    """The client they last tried to sign in to."""
+    first_seen: int
+    last_seen: int
+    attempts: int
+
+
+@runtime_checkable
+class AccessRequestStore(Protocol):
+    """Where ``access_requests: true`` keeps them (B59): one per upstream
+    subject, for :data:`ACCESS_REQUEST_SECONDS` after it was last seen, and at
+    most :data:`ACCESS_REQUESTS_KEPT`."""
+
+    def record_access_request(self, *, upstream_issuer: str, upstream_subject: str, email: str | None,
+                              email_verified: bool, name: str | None, client_id: str | None, now: int) -> int:
+        """Add a request, or update the subject's one (last seen, one more
+        attempt, the latest email, name and client). Drops expired requests,
+        and the ones seen least recently past the cap, never this one; returns
+        how many the cap dropped."""
+
+    def access_requests(self, *, now: int) -> list[AccessRequest]:
+        """Every unexpired request, the most recently seen first."""
+
+    def access_request(self, request_id: str, *, now: int) -> AccessRequest | None: ...
+
+    def delete_access_request(self, request_id: str) -> bool: ...
+
+    def delete_access_requests_for(self, upstream_subject: str) -> int:
+        """Delete the request for this upstream subject (it has become a member)."""
+
+
 @runtime_checkable
 class RevocationStore(Protocol):
     """What the revocation list is built from (decisions B32 to B34)."""
@@ -287,6 +387,23 @@ def _pending(row: Mapping[str, Any] | None) -> PendingAuthorization | None:
     )
 
 
+def _policy_revision(row: Mapping[str, Any] | None) -> PolicyRevision | None:
+    if row is None:
+        return None
+    return PolicyRevision(row["revision"], MappingProxyType(json.loads(row["body"])), row["saved_at"],
+                          row["saved_by"], row["summary"])
+
+
+def _access_request(row: Mapping[str, Any] | None) -> AccessRequest | None:
+    if row is None:
+        return None
+    return AccessRequest(
+        id=row["id"], upstream_issuer=row["upstream_issuer"], upstream_subject=row["upstream_subject"],
+        email=row["email"], email_verified=bool(row["email_verified"]), name=row["name"], client_id=row["client_id"],
+        first_seen=row["first_seen"], last_seen=row["last_seen"], attempts=row["attempts"],
+    )
+
+
 def _member(row: Mapping[str, Any] | None) -> Member | None:
     if row is None:
         return None
@@ -324,6 +441,9 @@ class SqlStore:
 
     def _lock_members(self, db: Any) -> None:
         """Keep other writers off the members table until the transaction ends."""
+
+    def _lock_policy(self, db: Any) -> None:
+        """Keep other writers off the policy revisions until the transaction ends."""
 
     def _one(self, query: str, args: tuple[Any, ...] = ()) -> Any:
         with self._read() as db:
@@ -630,9 +750,105 @@ class SqlStore:
                         json.dumps(dict(member.metadata)), now))
             return not existed
 
+    def create_member(self, member: Member, *, now: int) -> bool:
+        """Add a member only if nobody has the ID: False if someone does, in
+        the same transaction as the write, so approving an access request
+        can never replace a member (B64's defaults). ``ValueError`` as
+        :meth:`put_member`."""
+        with self._write() as db:
+            self._lock_members(db)
+            if db.execute("SELECT 1 AS ok FROM members WHERE id = ?", (member.id,)).fetchone() is not None:
+                return False
+            if db.execute("SELECT 1 AS ok FROM members WHERE upstream_subject = ?",
+                          (member.upstream_subject,)).fetchone() is not None:
+                raise ValueError("that upstream subject already belongs to another member")
+            db.execute("INSERT INTO members (id, upstream_subject, groups, org, metadata, updated_at)"
+                       " VALUES (?, ?, ?, ?, ?, ?)",
+                       (member.id, member.upstream_subject, json.dumps(list(member.groups)), member.org,
+                        json.dumps(dict(member.metadata)), now))
+            return True
+
     def delete_member(self, member_id: str) -> bool:
         with self._write() as db:
             return db.execute("DELETE FROM members WHERE id = ?", (member_id,)).rowcount == 1
+
+    # --- policy, for policy: store (decision B54) -------------------------------------------------
+
+    @property
+    def policy_store(self) -> SqlStore:
+        """The policy lives in this store too, a revision per save."""
+        return self
+
+    def policy_revision(self) -> int:
+        row = self._one("SELECT MAX(revision) AS newest FROM policy_revisions")
+        return int(row["newest"] or 0) if row is not None else 0
+
+    def policy(self, revision: int) -> PolicyRevision | None:
+        return _policy_revision(self._one("SELECT * FROM policy_revisions WHERE revision = ?", (revision,)))
+
+    def policy_revisions(self, *, limit: int = 50) -> list[PolicyRevision]:
+        with self._read() as db:
+            rows = db.execute("SELECT * FROM policy_revisions ORDER BY revision DESC LIMIT ?", (limit,)).fetchall()
+        return [_policy_revision(r) for r in rows]  # type: ignore[misc]
+
+    def save_policy(self, body: Mapping[str, Any], *, expected: int, now: int, by: str, summary: str) -> int:
+        with self._write() as db:
+            self._lock_policy(db)
+            row = db.execute("SELECT MAX(revision) AS newest FROM policy_revisions").fetchone()
+            current = int(row["newest"] or 0)
+            if current != expected:
+                raise PolicyConflict(current)
+            revision = current + 1
+            db.execute("INSERT INTO policy_revisions (revision, body, saved_at, saved_by, summary)"
+                       " VALUES (?, ?, ?, ?, ?)",
+                       (revision, json.dumps(body, sort_keys=True, separators=(",", ":")), now, by, summary))
+            db.execute("DELETE FROM policy_revisions WHERE revision <= ?", (revision - POLICY_REVISIONS_KEPT,))
+            return revision
+
+    # --- access requests, for access_requests: true (decisions B58 to B64) ---------------------------
+
+    def record_access_request(self, *, upstream_issuer: str, upstream_subject: str, email: str | None,
+                              email_verified: bool, name: str | None, client_id: str | None, now: int) -> int:
+        with self._write() as db:
+            db.execute("DELETE FROM access_requests WHERE last_seen <= ?", (now - ACCESS_REQUEST_SECONDS,))
+            db.execute("INSERT INTO access_requests (id, upstream_issuer, upstream_subject, email, email_verified,"
+                       " name, client_id, first_seen, last_seen, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)"
+                       " ON CONFLICT (upstream_subject) DO UPDATE SET upstream_issuer = excluded.upstream_issuer,"
+                       " email = excluded.email, email_verified = excluded.email_verified, name = excluded.name,"
+                       " client_id = excluded.client_id,"
+                       f" last_seen = {self._GREATEST}(access_requests.last_seen, excluded.last_seen),"
+                       " attempts = access_requests.attempts + 1",
+                       (ACCESS_REQUEST_PREFIX + secrets.token_urlsafe(16), upstream_issuer, upstream_subject, email,
+                        bool(email_verified), name, client_id, now, now))
+            # The cap is kept per write, so replicas writing at once can overshoot
+            # it by a few; the next write trims them (B59's defaults).
+            row = db.execute("SELECT COUNT(*) AS n FROM access_requests").fetchone()
+            excess = int(row["n"]) - ACCESS_REQUESTS_KEPT
+            if excess <= 0:
+                return 0
+            return db.execute("DELETE FROM access_requests WHERE id IN (SELECT id FROM access_requests"
+                              " WHERE upstream_subject != ? ORDER BY last_seen, id LIMIT ?)",
+                              (upstream_subject, excess)).rowcount
+
+    def access_requests(self, *, now: int) -> list[AccessRequest]:
+        with self._read() as db:
+            rows = db.execute("SELECT * FROM access_requests WHERE last_seen > ? ORDER BY last_seen DESC, id",
+                              (now - ACCESS_REQUEST_SECONDS,)).fetchall()
+        return [_access_request(r) for r in rows]  # type: ignore[misc]
+
+    def access_request(self, request_id: str, *, now: int) -> AccessRequest | None:
+        if not _shaped(request_id, ACCESS_REQUEST_PREFIX, 64):
+            return None
+        return _access_request(self._one("SELECT * FROM access_requests WHERE id = ? AND last_seen > ?",
+                                         (request_id, now - ACCESS_REQUEST_SECONDS)))
+
+    def delete_access_request(self, request_id: str) -> bool:
+        with self._write() as db:
+            return db.execute("DELETE FROM access_requests WHERE id = ?", (request_id,)).rowcount == 1
+
+    def delete_access_requests_for(self, upstream_subject: str) -> int:
+        with self._write() as db:
+            return db.execute("DELETE FROM access_requests WHERE upstream_subject = ?", (upstream_subject,)).rowcount
 
     # --- signing-key records, for a KMS key backend (decision B20) --------------------------------
 
@@ -750,6 +966,34 @@ CREATE TABLE IF NOT EXISTS principals (
 );
 """
 
+#: What schema 4 added: the policy, for policy: store (B54). Applied to any earlier schema.
+_SCHEMA_4 = """
+CREATE TABLE IF NOT EXISTS policy_revisions (
+    revision INTEGER PRIMARY KEY,
+    body TEXT NOT NULL,
+    saved_at INTEGER NOT NULL,
+    saved_by TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
+"""
+
+#: What schema 5 added: access requests, for access_requests: true (B58 to B64). Applied to any earlier schema.
+_SCHEMA_5 = """
+CREATE TABLE IF NOT EXISTS access_requests (
+    id TEXT PRIMARY KEY,
+    upstream_issuer TEXT NOT NULL,
+    upstream_subject TEXT NOT NULL UNIQUE,
+    email TEXT,
+    email_verified INTEGER NOT NULL DEFAULT 0,
+    name TEXT,
+    client_id TEXT,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    attempts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS access_requests_seen ON access_requests (last_seen);
+"""
+
 
 class SqliteStore(SqlStore):
     """The store in one SQLite file, the default. Writes are serialised in
@@ -779,9 +1023,9 @@ class SqliteStore(SqlStore):
         row = None
         if self._db.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
             row = self._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
-        if row is not None and row["value"] not in ("1", "2", SCHEMA_VERSION):
+        if row is not None and row["value"] not in ("1", "2", "3", "4", SCHEMA_VERSION):
             raise RuntimeError(f"{self.path} has schema {row['value']}, this version needs {SCHEMA_VERSION}")
-        self._db.executescript("BEGIN;" + _SCHEMA + _SCHEMA_2 + _SCHEMA_3 + "COMMIT;")
+        self._db.executescript("BEGIN;" + _SCHEMA + _SCHEMA_2 + _SCHEMA_3 + _SCHEMA_4 + _SCHEMA_5 + "COMMIT;")
         if "origin" not in {r["name"] for r in self._db.execute("PRAGMA table_info(sessions)")}:
             self._db.execute("ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'id_token'")
         if row is None:

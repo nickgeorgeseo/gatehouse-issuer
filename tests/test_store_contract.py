@@ -136,6 +136,46 @@ def test_members(store):
     assert members.delete_member("alice") and members.member("alice") is None
 
 
+def test_policy_revisions(store):
+    """policy: store (B54): every save a revision, compare-and-swap, the newest kept."""
+    from gatehouse_issuer.server.store import POLICY_REVISIONS_KEPT, PolicyConflict
+
+    assert store.policy_revision() == 0 and store.policy(1) is None and store.policy_revisions() == []
+    body = {"resources": {}, "permission_sets": {"a": ["order.own.read"]}, "groups": {}}
+    assert store.save_policy(body, expected=0, now=NOW, by="admin:root", summary="added a") == 1
+    with pytest.raises(PolicyConflict) as stale:
+        store.save_policy({}, expected=0, now=NOW, by="admin:olga", summary="late")
+    assert stale.value.current == 1
+    saved = store.policy(1)
+    assert saved.body == body and saved.saved_by == "admin:root" and saved.summary == "added a" and saved.saved_at == NOW
+    for n in range(2, POLICY_REVISIONS_KEPT + 3):
+        store.save_policy({"n": n}, expected=n - 1, now=NOW + n, by="cli", summary=str(n))
+    newest = store.policy_revision()
+    assert newest == POLICY_REVISIONS_KEPT + 2
+    assert store.policy(1) is None and store.policy(2) is None, "only the newest are kept"
+    listed = store.policy_revisions(limit=3)
+    assert [r.revision for r in listed] == [newest, newest - 1, newest - 2] and listed[0].body == {"n": newest}
+
+
+def test_racing_policy_saves_save_once(store):
+    from gatehouse_issuer.server.store import PolicyConflict
+
+    results = []
+
+    def save():
+        try:
+            results.append(store.save_policy({}, expected=0, now=NOW, by="t", summary="race"))
+        except PolicyConflict:
+            results.append("conflict")
+
+    threads = [threading.Thread(target=save) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results, key=str) == [1] + ["conflict"] * 7 and store.policy_revision() == 1
+
+
 def test_key_records(store):
     store.put_key_record("k1", {"kid": "k1", "state": "a"}, created_at=NOW)
     store.put_key_record("k2", {"kid": "k2"}, created_at=NOW + 1)
@@ -228,6 +268,71 @@ def test_racing_assertions_spend_once(store):
     assert sum(hammer(12, lambda: store.spend_assertion("bot", "jti", expires_at=NOW + 60, now=NOW))) == 1
 
 
+# --- access requests (B58 to B64) ----------------------------------------------------------------
+
+
+def sighting(store, sub="fb-sam", *, now=NOW, email="sam@example.com", verified=True, name="Sam", client="web"):
+    return store.record_access_request(upstream_issuer="https://idp.example.com", upstream_subject=sub, email=email,
+                                       email_verified=verified, name=name, client_id=client, now=now)
+
+
+def test_an_access_request_per_upstream_subject(store):
+    assert sighting(store, now=NOW - 10) == 0
+    (first,) = store.access_requests(now=NOW)
+    assert first.id.startswith("gia_") and first.attempts == 1 and first.email_verified is True
+    assert sighting(store, now=NOW, email=None, verified=False, name="Sam S.", client="cli") == 0
+    (again,) = store.access_requests(now=NOW)
+    assert (again.id, again.first_seen, again.last_seen, again.attempts) == (first.id, NOW - 10, NOW, 2)
+    assert (again.email, again.email_verified, again.name, again.client_id) == (None, False, "Sam S.", "cli")
+    sighting(store, now=NOW - 100)
+    assert store.access_requests(now=NOW)[0].last_seen == NOW, "a late write never moves last seen back"
+    assert store.access_request(first.id, now=NOW) == store.access_requests(now=NOW)[0]
+    assert store.access_request("gia_nope", now=NOW) is None and store.access_request("x" * 500, now=NOW) is None
+
+
+def test_access_requests_newest_first_and_expiring(store):
+    from gatehouse_issuer.server.store import ACCESS_REQUEST_SECONDS
+
+    sighting(store, "fb-old", now=NOW - ACCESS_REQUEST_SECONDS)
+    sighting(store, "fb-a", now=NOW - 5)
+    sighting(store, "fb-b", now=NOW - 1)
+    assert [r.upstream_subject for r in store.access_requests(now=NOW)] == ["fb-b", "fb-a"], "7 days, then gone"
+    old = [r for r in store.access_requests(now=NOW - 10) if r.upstream_subject == "fb-old"][0]
+    assert store.access_request(old.id, now=NOW) is None
+    sighting(store, "fb-c", now=NOW)
+    assert "fb-old" not in [r["upstream_subject"] for r in rows(store, "access_requests")], "deleted by the next write"
+
+
+def test_access_requests_are_capped_least_recently_seen_first(store):
+    from gatehouse_issuer.server.store import ACCESS_REQUESTS_KEPT
+
+    for i in range(ACCESS_REQUESTS_KEPT):
+        assert sighting(store, f"fb-{i:03}", now=NOW - 500 + i) == 0
+    assert sighting(store, "fb-new", now=NOW) == 1
+    subjects = {r.upstream_subject for r in store.access_requests(now=NOW)}
+    assert len(subjects) == ACCESS_REQUESTS_KEPT and "fb-000" not in subjects and "fb-new" in subjects
+    assert sighting(store, "fb-older", now=NOW - 10_000) == 1, "the one being recorded is never the one dropped"
+    assert "fb-older" in {r.upstream_subject for r in store.access_requests(now=NOW)}
+    assert sighting(store, "fb-new", now=NOW) == 0, "an update adds nothing"
+
+
+def test_creating_a_member_never_replaces_one(store):
+    assert store.create_member(Member("sam", "fb-sam", ("buyers",), None), now=NOW) is True
+    assert store.create_member(Member("sam", "fb-other", (), None), now=NOW) is False
+    assert store.member("sam").upstream_subject == "fb-sam"
+    with pytest.raises(ValueError, match="another member"):
+        store.create_member(Member("sam2", "fb-sam", (), None), now=NOW)
+    assert sum(hammer(8, lambda: store.create_member(Member("pat", "fb-pat", (), None), now=NOW))) == 1
+
+
+def test_deleting_access_requests(store):
+    sighting(store, "fb-a")
+    sighting(store, "fb-b")
+    a = [r for r in store.access_requests(now=NOW) if r.upstream_subject == "fb-a"][0]
+    assert store.delete_access_request(a.id) is True and store.delete_access_request(a.id) is False
+    assert store.delete_access_requests_for("fb-b") == 1 and store.access_requests(now=NOW) == []
+
+
 @pytest.mark.skipif(not POSTGRES, reason="set GATEHOUSE_ISSUER_TEST_POSTGRES")
 def test_replicas_starting_together_share_one_schema():
     from gatehouse_issuer.server.postgres import PostgresStore
@@ -256,10 +361,29 @@ def test_a_schema_1_store_moves_to_the_current_schema(tmp_path):
     db.close()
     store = SqliteStore(path)
     assert store.session("s_old").origin == "id_token"
-    assert store._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()["value"] == "3"
+    assert store._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()["value"] == "5"
     store.create_pending(binding="b", request={}, upstream={}, state=None, now=now, expires_at=now + 60)
+    assert store.policy_revision() == 0 and store.save_policy({}, expected=0, now=now, by="t", summary="s") == 1
+    sighting(store, now=now)
+    assert len(store.access_requests(now=now)) == 1
     store.close()
     assert SqliteStore(path).session("s_old") is not None, "and opens again"
+
+
+@pytest.mark.parametrize("old", ["2", "3", "4"])
+def test_a_schema_2_to_4_store_moves_to_schema_5(tmp_path, old):
+    path = tmp_path / "old.db"
+    SqliteStore(path).close()
+    db = sqlite3.connect(path)
+    db.execute("DROP TABLE access_requests")
+    db.execute("UPDATE meta SET value = ? WHERE key = 'schema'", (old,))
+    db.commit()
+    db.close()
+    store = SqliteStore(path)
+    assert store._db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()["value"] == "5"
+    sighting(store)
+    assert [r.upstream_subject for r in store.access_requests(now=NOW)] == ["fb-sam"]
+    store.close()
 
 
 def test_a_write_that_cant_begin_leaves_the_store_usable(tmp_path):
@@ -280,14 +404,14 @@ def test_a_store_from_a_newer_version_is_refused(tmp_path):
     path = tmp_path / "new.db"
     SqliteStore(path).close()
     db = sqlite3.connect(path)
-    db.execute("UPDATE meta SET value = '4' WHERE key = 'schema'")
+    db.execute("UPDATE meta SET value = '6' WHERE key = 'schema'")
     db.commit()
     db.close()
-    with pytest.raises(RuntimeError, match="schema 4"):
+    with pytest.raises(RuntimeError, match="schema 6"):
         SqliteStore(path)
 
 
-def test_a_schema_2_postgres_store_moves_to_schema_3():
+def test_a_schema_2_postgres_store_moves_to_schema_5():
     if not POSTGRES:
         pytest.skip("set GATEHOUSE_ISSUER_TEST_POSTGRES to run the Postgres store")
     from gatehouse_issuer.server.postgres import PostgresStore
@@ -296,14 +420,54 @@ def test_a_schema_2_postgres_store_moves_to_schema_3():
     first = PostgresStore(POSTGRES, schema=schema, max_size=2)
     with first._pool.connection() as conn:
         conn.execute("DROP TABLE permission_set_documents")
+        conn.execute("DROP TABLE policy_revisions")
+        conn.execute("DROP TABLE access_requests")
         conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema'")
         conn.commit()
     first.close()
     again = PostgresStore(POSTGRES, schema=schema, max_size=2)
-    assert again._one("SELECT value FROM meta WHERE key = 'schema'")["value"] == "3"
+    assert again._one("SELECT value FROM meta WHERE key = 'schema'")["value"] == "5"
     again.put_permission_sets("v", b"{}", now=NOW, prune_before=0)
     assert again.permission_sets("v") == b"{}"
+    assert again.save_policy({}, expected=0, now=NOW, by="t", summary="s") == 1
+    sighting(again)
+    assert len(again.access_requests(now=NOW)) == 1
     again.close()
+
+
+@pytest.mark.parametrize("old", ["3", "4"])
+def test_a_schema_3_or_4_postgres_store_moves_to_schema_5(old):
+    if not POSTGRES:
+        pytest.skip("set GATEHOUSE_ISSUER_TEST_POSTGRES to run the Postgres store")
+    from gatehouse_issuer.server.postgres import PostgresStore
+
+    schema = "m_" + secrets.token_hex(6)
+    first = PostgresStore(POSTGRES, schema=schema, max_size=2)
+    with first._pool.connection() as conn:
+        conn.execute("DROP TABLE access_requests")
+        conn.execute("UPDATE meta SET value = %s WHERE key = 'schema'", (old,))
+        conn.commit()
+    first.close()
+    again = PostgresStore(POSTGRES, schema=schema, max_size=2)
+    assert again._one("SELECT value FROM meta WHERE key = 'schema'")["value"] == "5"
+    sighting(again)
+    assert [r.upstream_subject for r in again.access_requests(now=NOW)] == ["fb-sam"]
+    again.close()
+
+
+def test_a_newer_postgres_store_is_refused():
+    if not POSTGRES:
+        pytest.skip("set GATEHOUSE_ISSUER_TEST_POSTGRES to run the Postgres store")
+    from gatehouse_issuer.server.postgres import PostgresStore
+
+    schema = "m_" + secrets.token_hex(6)
+    first = PostgresStore(POSTGRES, schema=schema, max_size=2)
+    with first._pool.connection() as conn:
+        conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema'")
+        conn.commit()
+    first.close()
+    with pytest.raises(RuntimeError, match="schema 6"):
+        PostgresStore(POSTGRES, schema=schema, max_size=2)
 
 
 # --- config ------------------------------------------------------------------------------------

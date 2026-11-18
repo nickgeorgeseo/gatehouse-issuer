@@ -3,8 +3,10 @@ permission sets behind them.
 
 It comes from the YAML config (config as code, decision Q10) and changes
 when the file does. With ``membership: store``, members live in the store
-instead (:class:`WritableMembershipStore`, for the admin API, decision B19)
-while groups, permission sets, clients and agents stay in the YAML.
+instead (:class:`WritableMembershipStore`, for the admin API, decision B19).
+With ``policy: store`` as well, so do the resource catalog, the groups and
+the permission sets (:mod:`.policy`, decision B54), while clients, agents,
+audiences and OAuth scopes stay in the YAML.
 
 For ``/authorize``: redirect URIs, ``first_party`` and an optional
 ``ceiling`` on public clients, OAuth scopes mapped to permission ceilings
@@ -29,6 +31,7 @@ from typing import Any, Iterable, Mapping, Protocol, Union, runtime_checkable
 from ..jwks import JWKSCache, KeySource, StaticKeys, check_fetch_url, parse_jwks
 from ..permissions import MalformedPermission, PermissionSet
 from ..permsets import document_version, encode_document
+from .policy import EMPTY_POLICY, Catalog, Policy, parse_policy
 from .values import ConfigError, identifier, mapping, only, strings
 
 __all__ = [
@@ -231,9 +234,13 @@ class Directory:
     scope_ceilings: Mapping[str, PermissionSet] = field(default_factory=lambda: MappingProxyType({}))
     assignable: frozenset[str] = frozenset()
     """Groups the admin API may put members in (B19). Others: YAML only."""
+    """OAuth scope → the most a token granted that scope may hold (B15)."""
     members_in_store: bool = False
     """``membership: store``: the YAML holds no members (B19)."""
-    """OAuth scope → the most a token granted that scope may hold (B15)."""
+    policy_in_store: bool = False
+    """``policy: store``: the catalog, groups and sets come from the store (B54)."""
+    catalog: Catalog = Catalog()
+    """The resources permissions may name (B57). Empty: any that parse."""
     client_metadata: MetadataPolicy = MetadataPolicy()
     authorize: AuthorizeSettings = AuthorizeSettings()
     reference_audiences: frozenset[str] = frozenset()
@@ -275,6 +282,34 @@ class Directory:
         """The union of the ceilings of these scopes. A scope with no
         ceiling adds nothing, so no scope at all means no permissions."""
         return PermissionSet.merge([self.scope_ceilings[s] for s in scopes if s in self.scope_ceilings])
+
+    @property
+    def policy(self) -> Policy:
+        """The catalog, sets and groups, as one :class:`~.policy.Policy`."""
+        return Policy(self.catalog, self.permission_sets, self.groups, self.assignable)
+
+    def with_policy(self, policy: Policy) -> Directory:
+        """This directory with ``policy``'s catalog, groups and sets (``policy: store``)."""
+        import dataclasses
+
+        return dataclasses.replace(self, catalog=policy.catalog, permission_sets=policy.permission_sets,
+                                   groups=policy.groups, assignable=policy.assignable)
+
+    def ceilings(self) -> list[tuple[str, PermissionSet]]:
+        """Every permission ceiling the YAML sets, with where: the patterns
+        outside the permission sets that a catalog checks (B57)."""
+        found = [(f"agents.{a}.ceiling", agent.ceiling) for a, agent in sorted(self.agents.items())]
+        found += [(f"scopes.{s}", c) for s, c in sorted(self.scope_ceilings.items())]
+        found += [(f"clients.{cid}.ceiling", c.ceiling) for cid, c in sorted(self.clients.items())
+                  if isinstance(c, PublicClient) and c.ceiling is not None]
+        return found
+
+    def missing_groups(self) -> list[tuple[str, str]]:
+        """``(service client, group)`` for each group a YAML service client
+        names that the policy doesn't have: with ``policy: store`` it grants
+        nothing, and the portal flags it."""
+        return [(cid, g) for cid, c in sorted(self.clients.items()) if isinstance(c, ServiceClient)
+                for g in c.groups if g not in self.groups]
 
 
 # --- parsing -------------------------------------------------------------------------
@@ -404,32 +439,32 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
     if issuer in audiences:
         raise ConfigError("audiences: the issuer can't be an audience of its own tokens")
 
-    permission_sets = {
-        identifier(name, "permission_sets"): _patterns(patterns, f"permission_sets.{name}")
-        for name, patterns in mapping(raw.get("permission_sets"), "permission_sets").items()
-    }
-    groups: dict[str, tuple[str, ...]] = {}
-    assignable: set[str] = set()
-    for name, sets in mapping(raw.get("groups"), "groups").items():
-        if isinstance(sets, dict):
-            # The long form: {sets: [...], assignable: true}.
-            only(sets, {"sets", "assignable"}, f"groups.{name}")
-            flag = sets.get("assignable", False)
-            if not isinstance(flag, bool):
-                raise ConfigError(f"groups.{name}.assignable must be true or false")
-            if flag:
-                assignable.add(name)
-            sets = sets.get("sets")
-        names = strings(sets, f"groups.{name}")
-        for s in names:
-            if s not in permission_sets:
-                raise ConfigError(f"groups.{name}: no permission set named {s!r}")
-        groups[identifier(name, "groups")] = tuple(names)
+    membership = raw.get("membership", "yaml")
+    if membership not in ("yaml", "store"):
+        raise ConfigError("membership must be yaml (members: in this file) or store (the admin API's store)")
+    policy_home = raw.get("policy", "yaml")
+    if policy_home not in ("yaml", "store"):
+        raise ConfigError("policy must be yaml (resources, permission_sets and groups in this file) or store "
+                          "(edited in the admin portal)")
+    if policy_home == "store":
+        if membership != "store":
+            raise ConfigError("policy: store needs membership: store too: members name groups, "
+                              "and the groups are no longer in this file")
+        for key in ("resources", "permission_sets", "groups"):
+            if raw.get(key):
+                raise ConfigError(f"policy: store keeps {key} in the store, so {key}: must be empty here; "
+                                  "seed the store with gatehouse-issuer policy import")
+        policy = EMPTY_POLICY
+    else:
+        policy = parse_policy(raw)
+    groups, catalog = policy.groups, policy.catalog
 
     def group_list(value: Any, where: str) -> tuple[str, ...]:
         names = strings(value, where)
         for g in names:
-            if g not in groups:
+            if policy_home == "store":
+                identifier(g, where)  # looked up in the store's policy when used
+            elif g not in groups:
                 raise ConfigError(f"{where}: no group named {g!r}")
         return tuple(names)
 
@@ -502,9 +537,6 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
     if type(consent_days) is not int or not 0 <= consent_days <= 365:
         raise ConfigError("authorize.consent_days must be a whole number of days between 0 and 365")
 
-    membership = raw.get("membership", "yaml")
-    if membership not in ("yaml", "store"):
-        raise ConfigError("membership must be yaml (members: in this file) or store (the admin API's store)")
     if membership == "store" and raw.get("members"):
         raise ConfigError(
             "membership: store keeps members in the store, so members: must be empty here; "
@@ -537,21 +569,26 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         )
         members[member_id] = by_upstream[upstream] = member
 
-    return Directory(
+    directory = Directory(
         audiences=audiences,
         clients=MappingProxyType(clients),
         agents=MappingProxyType(agents),
-        groups=MappingProxyType(groups),
-        permission_sets=MappingProxyType(permission_sets),
+        groups=policy.groups,
+        permission_sets=policy.permission_sets,
         members=MappingProxyType(members),
         _by_upstream=MappingProxyType(by_upstream),
         scope_ceilings=MappingProxyType(scope_ceilings),
-        assignable=frozenset(assignable),
+        assignable=policy.assignable,
         members_in_store=membership == "store",
+        policy_in_store=policy_home == "store",
+        catalog=catalog,
         client_metadata=client_metadata,
         authorize=AuthorizeSettings(default_scopes, consent_days),
         reference_audiences=reference_audiences,
     )
+    for where, ceiling in directory.ceilings():
+        catalog.check(ceiling, where)
+    return directory
 
 
 class StoreDirectory:

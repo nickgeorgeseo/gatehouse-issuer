@@ -32,6 +32,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from ...csrf import CsrfRefused, check_csrf
+from ..access_requests import note_refusal, profile
 from ..admission import Reject, run_hooks
 from ..clients.redirects import is_loopback_redirect, redirect_matches
 from ..errors import OAuthError
@@ -239,12 +240,17 @@ class AuthorizeEndpoint:
 
     def identity_record(self, identity: UpstreamIdentity) -> dict[str, Any]:
         """What the pending request keeps of the sign-in: the upstream
-        ``iss`` and ``sub``, and the claims hooks may read (B5)."""
+        ``iss`` and ``sub``, and the claims hooks may read (B5). With
+        ``access_requests: true``, also the email and name an access request
+        would keep (B58), apart from what sessions and codes get."""
         stored = {"iss": identity.issuer, "sub": identity.subject}
         for name in self.issuer.config.upstream.session_claims:
             if name in identity.claims:
                 stored[name] = identity.claims[name]
-        return {"upstream": json.loads(json.dumps(stored, default=str))}
+        record: dict[str, Any] = {"upstream": json.loads(json.dumps(stored, default=str))}
+        if self.issuer.access_requests is not None:
+            record["profile"] = profile(identity.claims)
+        return record
 
     async def signed_in(self, pending: PendingAuthorization, identity: UpstreamIdentity, request: Request) -> Response:
         if not await self.issuer.db(self.store.attach_identity, pending.handle, self.identity_record(identity),
@@ -260,6 +266,9 @@ class AuthorizeEndpoint:
         directory = self.issuer.directory
         member = directory.member_by_upstream(upstream["sub"])
         if member is None:
+            # Refused as B3 says, and kept for an admin to approve (B58 to B64).
+            await note_refusal(self.issuer, upstream_issuer=upstream.get("iss", ""), upstream_subject=upstream["sub"],
+                               details=pending.identity.get("profile"), client_id=pending.request.get("client_id"))
             return await self.fail(pending, "access_denied", "this user isn't a member")
         outcome = await run_hooks(self.issuer.hooks, upstream, member, "login")
         if isinstance(outcome, Reject):

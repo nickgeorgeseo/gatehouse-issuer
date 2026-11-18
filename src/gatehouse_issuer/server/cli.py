@@ -10,6 +10,8 @@
     gatehouse-issuer sessions revoke SID --config issuer.yaml
     gatehouse-issuer sessions revoke-member ID --config issuer.yaml
     gatehouse-issuer members import FILE|list --config issuer.yaml   (membership: store)
+    gatehouse-issuer policy export|schema SOURCE --config issuer.yaml
+    gatehouse-issuer policy import|replace FILE|history --config issuer.yaml   (policy: store)
     gatehouse-issuer client-key NAME --out NAME.pem
     gatehouse-issuer dev id-token UPSTREAM_SUB [--claim k=v ...] --config issuer.yaml --dev
 """
@@ -63,6 +65,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"ok: {config.issuer}")
     print(f"  upstream: {config.upstream.kind}  audiences: {len(d.audiences)}  clients: {len(d.clients)}  "
           f"agents: {len(d.agents)}  members: {len(d.members)}  permission sets: {len(d.permission_sets)}")
+    where = [name for name, on in (("members", d.members_in_store), ("policy", d.policy_in_store)) if on]
+    if where:
+        print(f"  in the store: {' and '.join(where)}")
+    if d.catalog.enabled:
+        print(f"  catalog: {len(d.catalog.resources)} resource(s); permissions are checked against it")
+    if config.schema_sources:
+        print(f"  schema sources: {', '.join(sorted(config.schema_sources))}")
     if config.kms_key is not None:
         print(f"  keys: Cloud KMS {config.kms_key}")
     elif config.keys_file.exists():
@@ -177,10 +186,107 @@ def cmd_members(args: argparse.Namespace) -> int:
     found = read_yaml(Path(args.file))
     raw["membership"] = "yaml"
     raw["members"] = found.get("members") if isinstance(found, dict) else found
+    if config.directory.policy_in_store:
+        # The members' groups are checked against the store's groups (B54);
+        # its catalog isn't needed for that, so YAML drift doesn't stop it.
+        from .policy import newest_loadable
+
+        raw["policy"] = "yaml"
+        stored = newest_loadable(store_for(config).policy_store).policy.to_document()
+        raw.update({key: stored[key] for key in ("permission_sets", "groups")})
     members = parse_directory(raw, issuer=config.issuer).members
     now = int(time.time())
     created = sum(store.put_member(m, now=now) for m in members.values())
     print(f"imported {len(members)} member(s): {created} new, {len(members) - created} replaced")
+    return 0
+
+
+def _yaml(document) -> str:
+    import yaml
+
+    return yaml.safe_dump(document, sort_keys=False, default_flow_style=None, width=100, allow_unicode=True)
+
+
+def cmd_policy(args: argparse.Namespace) -> int:
+    """The policy: ``import FILE``, ``replace FILE`` and ``history`` with
+    ``policy: store`` (B54), ``export`` either way, and ``schema SOURCE`` to
+    print the resources a ``schema_sources`` database would give (B56)."""
+    from . import store_for
+    from .audit import JsonlSink, event
+    from .config import read_yaml
+    from .policy import describe_changes, newest_loadable, parse_policy, summarise
+    from .schema_import import SchemaReadError, merged, propose, read_tables
+    from .store import PolicyConflict
+
+    config = _config(args)
+    in_store = config.directory.policy_in_store
+    if args.action == "schema":
+        source = config.schema_sources.get(args.target or "")
+        if source is None:
+            names = ", ".join(sorted(config.schema_sources)) or "none are named under schema_sources:"
+            return _fail(f"policy schema needs a source from schema_sources ({names})", 2)
+        current = config.directory.policy
+        if in_store:
+            current = newest_loadable(store_for(config).policy_store).policy
+        try:
+            proposals = propose(read_tables(source), current.catalog)
+        except SchemaReadError as exc:
+            return _fail(str(exc))
+        used = current.named(c for _, c in config.directory.ceilings())
+        resources = {p.name: merged(p, name=p.name, actions=p.actions, owner_field=p.owner_field,
+                                    org_field=p.org_field, used=used.get(p.name)).to_document() for p in proposals}
+        print(f"# {len(resources)} resource(s) from {source.describe()}; check the names, then add them with")
+        print("# gatehouse-issuer policy import FILE (policy: store) or paste them into resources: (policy: yaml)")
+        print(_yaml({"resources": resources}), end="")
+        return 0
+    if args.action == "export":
+        if in_store:
+            loaded = newest_loadable(store_for(config).policy_store)
+            document = loaded.policy.to_document()
+            print(f"# policy revision {loaded.revision}, from the store")
+            if loaded.problem:
+                print(f"# (the newest, {loaded.head}, doesn't load: {loaded.problem})")
+        else:
+            document = config.directory.policy.to_document()
+            print("# the policy in the YAML")
+        print(_yaml(document), end="")
+        return 0
+    if not in_store:
+        return _fail(f"policy {args.action} is for policy: store; the policy is in the config, so edit it there", 2)
+    store = store_for(config).policy_store
+    if args.action == "history":
+        for r in store.policy_revisions(limit=50):
+            print(f"#{r.revision}  {_when(r.saved_at)}  {r.saved_by}  {r.summary}")
+        return 0
+    if not args.target:
+        return _fail(f"policy {args.action} needs a YAML file with resources:, permission_sets: and groups:", 2)
+    found = read_yaml(Path(args.target))
+    if not isinstance(found, dict) or not set(found) & {"resources", "permission_sets", "groups"}:
+        return _fail(f"{args.target} has no resources:, permission_sets: or groups:", 2)
+    loaded = newest_loadable(store)
+    if loaded.problem:
+        print(f"gatehouse-issuer: {loaded.problem}; working from revision {loaded.revision}, and saving over it",
+              file=sys.stderr)
+    old = loaded.policy.to_document()
+    if args.action == "replace":
+        document = {key: found.get(key) or {} for key in ("resources", "permission_sets", "groups")}
+    else:
+        document = {key: {**old.get(key, {}), **(found.get(key) or {})} for key in ("resources", "permission_sets",
+                                                                                    "groups")}
+    new = parse_policy(document).to_document()
+    lines = describe_changes(old, new)
+    if not lines and loaded.head == loaded.revision:
+        print(f"nothing to change; the policy stays at revision {loaded.revision}")
+        return 0
+    summary = summarise(lines) if lines else f"saved revision {loaded.revision} again, over one that doesn't load"
+    try:
+        saved = store.save_policy(new, expected=loaded.head, now=int(time.time()), by="cli", summary=summary)
+    except PolicyConflict:
+        return _fail("the policy changed while this ran; run it again")
+    JsonlSink(config.audit_jsonl).write(event("policy_saved", outcome="ok", by="cli", revision=saved, reason=summary))
+    print(f"saved revision {saved}: {summary}")
+    for line in lines:
+        print(f"  {line}")
     return 0
 
 
@@ -282,6 +388,16 @@ def main(argv: list[str] | None = None) -> int:
     members.add_argument("action", choices=["import", "list"])
     members.add_argument("file", nargs="?", help="for import: a YAML file with a members: list")
     members.set_defaults(fn=cmd_members)
+
+    policy = command("policy", "the resource catalog, permission sets and groups", epilog=(
+        "export: print the policy as YAML. schema SOURCE: print the resources a database named under "
+        "schema_sources would give. With policy: store: import FILE adds or replaces the resources, permission "
+        "sets and groups the file names; replace FILE makes the file the whole policy (export, edit, replace); "
+        "history: the newest revisions."))
+    policy.add_argument("action", choices=["import", "replace", "export", "history", "schema"])
+    policy.add_argument("target", nargs="?", help="for import and replace: a YAML file; for schema: a "
+                        "schema_sources name")
+    policy.set_defaults(fn=cmd_policy)
 
     client_key = command("client-key", "make a key pair for an agent or service client, and print its JWK",
                          config=False)

@@ -1,5 +1,78 @@
 # Changelog
 
+## Unreleased: access requests
+
+Approving people who signed in but aren't members, to decisions B58 to
+B64. Nothing changes for a config that doesn't turn it on.
+
+- **Access requests** (B58 to B61, B64): with `access_requests: true` (it
+  needs `admin_ui: true`), a sign-in the upstream accepted but no member
+  entry matches is still refused with the same `access_denied` (B3, B62),
+  and is also kept: the upstream `iss` and `sub`, the ID token's `email`,
+  `email_verified` and `name`, and the client they tried. One entry per
+  person, for 7 days after they last tried, and at most 200, the one seen
+  least recently dropped first. It's recorded at `/token`,
+  `/cookie/sign-in` and `/authorize`.
+- **The portal** lists them under People for admins with
+  `member.any.read`, marks an email the provider didn't verify, and
+  approves one into a member with the ID, groups, org and metadata the
+  admin picks, checked as adding a member (`member.<scope>.manage` by the
+  chosen org, assignable groups only). Approving never replaces an existing
+  member. Dismissing needs `member.any.manage` and a ticked box. With
+  `membership: yaml`, it shows the entry to paste instead.
+- **The admin API** has `GET /admin/access-requests`,
+  `POST /admin/access-requests/{id}/approve` and
+  `DELETE /admin/access-requests/{id}`.
+- **Audit** (B63): `member_saved` with reason `approved from an access
+  request`, `access_request_dismissed`, and `access_request_dropped` (with
+  `count`) when the cap pushes one out. No line carries the email, the name
+  or the upstream subject.
+- The store's schema is 5 (an `access_requests` table). SQLite stores at
+  schema 1 to 4, and Postgres stores at 2 to 4, move to it when they open.
+  A store of your own needs the `AccessRequestStore` protocol to turn the
+  feature on.
+
+## Unreleased: the admin portal
+
+A policy editor, schema import and a better console, to decisions B54 to
+B57. Nothing changes for a config that doesn't use them.
+
+- **A resource catalog** (B55, B57): `resources:` names each resource's
+  scopes, actions and fields, and which fields decide `own` and `org`. Once
+  it lists one resource, a pattern naming anything it doesn't have is
+  refused, in the permission sets and in every ceiling. The issuer's own
+  resources are always in it. Scopes stay `own` ⊆ `org` ⊆ `any`; the token
+  format and the validators don't change.
+- **Policy in the store** (B54): with `policy: store` (and `membership:
+  store`), the catalog, groups and permission sets live in the store as
+  revisions, compare-and-swap, the newest 200 kept. Editing needs the new
+  permission `policy.any.manage`; a change that would take it from the
+  admin making it, a group anyone is still in, or a resource, action or
+  field a set still uses is refused. Every save is audited as
+  `policy_saved`, with the new audit field `revision`.
+- **Schema import** (B56): databases named under `schema_sources:`
+  (Postgres with no password in the DSN, or a SQLite file) are read, schema
+  only and read-only, into proposed resources. An import keeps whatever the
+  permission sets and the YAML's ceilings already name on a resource.
+- **The admin portal** has a new look (a sidebar, light and dark themes,
+  still no JavaScript) and new pages: groups, permission sets with a
+  pattern builder and plain-English meanings, resources with their
+  `permits()` calls, import, history with restore, and every live session.
+  A member's page shows what they can do on each resource at each scope,
+  and which fields are hidden. Deleting anything needs a ticked box.
+- **The admin API** has `GET` and `PUT /admin/policy` and
+  `GET /admin/policy/revisions`. It now allows only what both the admin
+  token and the caller's current groups allow, so an admin moved out of a
+  group loses those rights at once, not when the token expires.
+- A reload that switches `membership:` or `policy:` between the YAML and
+  the store is refused with a message to restart; before, it applied only
+  after one, silently.
+- **The CLI** has `policy import`, `replace`, `export`, `history` and
+  `schema SOURCE`; `members import` checks groups against the store's policy
+  under `policy: store`; `check` reports the catalog and what's in the store.
+- The store's schema is 4 (a `policy_revisions` table). SQLite and Postgres
+  stores at schema 1 to 3 move to it when they open.
+
 ## Unreleased: maintenance before 0.1.0
 
 A pass for modularity and simplicity, to decisions B50 to B53. Behaviour is

@@ -37,8 +37,9 @@ from .grants import ACCESS_TOKEN_TYPE, GrantHandler, TokenRequest, default_grant
 from .grants.authorization_code import AuthorizationCodeGrant
 from .membership import ClientTokens, Directory, Member, PublicClient, ServiceClient, StoreDirectory, WritableMembershipStore
 from .permsets import OwnPermissionSets, PermsBasis
+from .policy import PolicySource
 from .revocations import Reconciler
-from .store import AuthorizationStore, RevocationStore, SessionStore
+from .store import AccessRequestStore, AuthorizationStore, PolicyStore, RevocationStore, SessionStore
 from .upstream import Upstream
 
 #: A client that may sign users in: from the YAML, or from its metadata document.
@@ -81,7 +82,9 @@ class Issuer:
     - ``login``: how ``/authorize`` signs users in, from the config by
       default, or ``None`` to turn it off;
     - ``members``: where members live with ``membership: store`` (default:
-      the store's ``member_store``).
+      the store's ``member_store``);
+    - ``policy``: where the policy lives with ``policy: store`` (default:
+      the store's ``policy_store``).
     """
 
     def __init__(
@@ -101,6 +104,7 @@ class Issuer:
         documents: MetadataDocuments | None = None,
         login: LoginDelegate | Literal["auto"] | None = "auto",
         members: WritableMembershipStore | None = None,
+        policy: PolicyStore | None = None,
     ) -> None:
         self.config = config
         self.keys = keys
@@ -125,8 +129,20 @@ class Issuer:
                 raise ValueError("membership: store needs a member store for this session store; pass members=")
         self.members = members
         """Where members live with ``membership: store`` (B19); else ``None``."""
+        if policy is None and config.directory.policy_in_store:
+            policy = getattr(sessions, "policy_store", None)
+            if policy is None:
+                raise ValueError("policy: store needs a policy store for this session store; pass policy=")
+        self.policy: PolicySource | None = None if policy is None else PolicySource(
+            policy, on_error=lambda reason: self.record("policy_load_failed", outcome="refused", reason=reason))
+        """The store's policy with ``policy: store`` (B54); else ``None``."""
         if config.revocations.enabled and not isinstance(sessions, RevocationStore):
             raise ValueError("revocations: enabled needs a store that keeps them (a RevocationStore)")
+        if config.access_requests and not isinstance(sessions, AccessRequestStore):
+            raise ValueError("access_requests: true needs a store that keeps them (an AccessRequestStore)")
+        self.access_requests: AccessRequestStore | None = sessions if config.access_requests else None  # type: ignore[assignment]
+        """Sign-ins refused for having no member entry, kept for an admin
+        with ``access_requests: true`` (B58 to B64); else ``None``."""
         self.documents = documents or MetadataDocuments(clock=clock)
         self.permission_sets = OwnPermissionSets(self)
         self.reconciler = Reconciler(self)
@@ -151,8 +167,12 @@ class Issuer:
     @property
     def directory(self) -> Directory:
         """Who may do what, with members from the store under ``membership:
-        store``. Each read may pick up a reload of the config."""
+        store`` and the catalog, groups and sets from it under ``policy:
+        store``. Each read may pick up a reload of the config or a new
+        policy revision."""
         directory = self.base_directory
+        if self.policy is not None:
+            directory = self.policy.compose(directory)
         if self.members is not None:
             return StoreDirectory(directory, self.members)  # type: ignore[return-value]
         return directory

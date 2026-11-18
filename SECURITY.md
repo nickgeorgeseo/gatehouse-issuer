@@ -148,7 +148,50 @@ permission is checked against the member the request is about, so `org`
 reaches only the caller's own org. Where a member lands (created, or moved
 to another org) is checked against that org alone, never as `own`, so an
 org admin can't move themselves into another org. A member can be put only in groups
-marked `assignable`, and policy is never written there.
+marked `assignable`. Policy is written there only with `policy: store`, and
+only by a caller holding `policy.any.manage`, a whole document at a time
+against the revision it read (409 if another save got in first).
+
+**Policy edits** (`policy: store`, from the API, the portal or the CLI):
+every save is parsed in full before it's stored, as the YAML is, so a
+pattern that doesn't parse, or names something the catalog lacks, is
+refused rather than saved. A change is also refused if it would take
+`policy.any.manage` from the admin making it, remove a group someone is
+still in or a service client names, or remove a catalog entry a
+permission set or a YAML ceiling uses. A form that sends a whole object
+carries the revision it was rendered from, so it can't undo a change saved
+after it was opened. A stored revision that fails to parse (one written by
+another version, say) is never used: every replica puts the newest one
+before it that parses in force, with none nobody may do anything, and the
+next save supersedes it.
+
+**Admin rights follow the caller's groups now:** the admin API and portal
+allow only what both the admin token and the caller's current groups
+allow, so moving an admin out of a group ends those rights at their next
+request, not when their token expires.
+
+**Access requests** (`access_requests: true`, off by default): a sign-in
+is recorded only at the two places B3 refuses it, after the upstream ID
+token has passed every check, so a forged or expired token adds nothing.
+What's kept is fixed (the upstream `iss` and `sub`, `email`,
+`email_verified`, `name`, and the client), each cut to a set length and
+stripped of control characters, and the refused person sees exactly what
+they saw before. Anyone who can sign in upstream can add entries, so the
+store is bounded: one per upstream subject, 7 days after they last tried,
+and 200 at most, with each drop audited (`access_request_dropped`), on top
+of the per-IP rate limits. Requests are named in URLs by a random ID,
+never by the upstream subject. Listing them needs `member.any.read`,
+because a request belongs to no org; approving makes the same checks as
+creating a member (by the org chosen, assignable groups only) and only ever
+creates one, so it can't re-point an existing member's upstream subject;
+dismissing needs `member.any.manage` and a ticked box.
+
+**Schema import:** only databases the config names under `schema_sources`
+are read, never a connection string from a request. Postgres is read with
+one parameterised query on `information_schema`, in a read-only
+transaction with a 5 s statement timeout; a SQLite file is opened with
+`mode=ro` and `query_only`. Table and column names are only ever shown
+(escaped) and turned into names that must match `[a-z0-9_]+`.
 
 ## What's trusted
 
@@ -164,6 +207,9 @@ marked `assignable`, and policy is never written there.
 | **A strict-mode validator's key** | A validator with an `Introspector` signs `private_key_jwt` assertions, so it holds a key, which plain validators don't. Whoever holds the key can ask about tokens for its audiences. | Only where strict mode is worth it; keep `introspects` to that validator's own audience. Or use the revocation list, which needs no key. |
 | **The revocation list's freshness** | A validator in strict mode by list trusts the issuer to list what it revoked, and refuses everything when it can't get a list younger than `max_stale`. The issuer becomes a dependency of that validator's availability, as with introspection. | Run the issuer with replicas; keep `max_stale` short. A validator that must keep working through an issuer outage shouldn't run in strict mode. |
 | **Public permission sets** | With an audience marked `perms_by_reference`, anyone can read every permission set's patterns at `/permission-sets/<v>`. Tokens already show the patterns they carry; the document shows them all. | Name sets and resources nothing sensitive, or keep tokens inline and trim the sets. |
+| **`policy.any.manage`** | With `policy: store`, whoever holds it can change any permission set and group, their own included, so it is root in all but name. Changes are audited (`policy_saved`) and kept as revisions, which can be restored. | Give it to few admins, review the history, and keep a copy of the policy outside the store (`gatehouse-issuer policy export`). |
+| **A schema source's role** | The portal and `policy schema` read a `schema_sources` database's table and column names with the role its DSN names. | Give that role access to the schema and nothing more; it never needs to read a row. |
+| **An access request's name and email** | They are what the person's ID token says. Some providers let anyone sign up and type any name or email, so "ceo@yourcompany.com" may be no one of the kind. The portal marks an email the provider didn't verify. | Approve only people you can place by other means; prefer providers that verify email; give approved members the smallest groups that work. |
 | **The admin UI's browser** | An admin signed in to `/admin/ui/` holds an admin token in a cookie on the issuer's host for up to 12 hours (30 minutes idle). Anything that can act in that browser on the issuer's origin can act as that admin. | Sign out when done; give admins only the permissions they use; host nothing else that runs untrusted script on the issuer's origin. |
 | **The store's credentials** | Whoever can write to the store (the SQLite file, or the Postgres database) can end sessions, add members (with `membership: store`), and change key timestamps (with KMS keys). | Give the issuer's database user only its schema. The DSN never holds the password; libpq's `PGPASSWORD`, `~/.pgpass` or IAM does. |
 | **Cloud KMS IAM** | With `keys.gcp_kms`, whoever may sign with the CryptoKey can mint tokens. | Give the serving account `cloudkms.signerVerifier` and `publicKeyViewer` on that one key only; run `keys init`, `rotate`, `revoke` and `prune` as an operator with `cloudkms.admin`. |
@@ -186,6 +232,7 @@ token already issued. What revocation does, and how long until it bites:
 | Revoke every session of a member (`sessions revoke-member ID`) | At once | The same: at most 330 s |
 | Remove a member from the config | At the issuer's next `/token` or `/revocations` request after the file reloads (checked every 2 s): their live sessions are revoked | At most one access-token lifetime; at a strict-mode validator, within seconds |
 | Change a member's permissions in the config | At their next refresh, once the file reloads | At most one access-token lifetime |
+| Change a permission set or group in the store (`policy: store`) | At their next refresh: at once on the replica that saved it, within 2 s on the others | At most one access-token lifetime |
 | Remove an agent or a client from the config | At once, once the file reloads: no new tokens | At most one access-token lifetime; at a validator with a revocation list, refused within seconds, as the list names it |
 | An admission rule changes (a new agreement version) | At the session's next refresh, which revokes it | At most one access-token lifetime |
 | A refresh token is reused after the grace window | At once: the whole session is revoked | At most 330 s |
@@ -266,3 +313,8 @@ token material. `/token` refuses parameters in the URL, so a token can't
 land in an access log, and the server runs with uvicorn's access log off.
 `sub` is a member ID you chose, and `sid`/`jti` are random, but the audit
 log is still a record of who did what. Keep its retention in line with that.
+
+With `access_requests: true`, the store keeps the email and name of people
+who aren't members, for 7 days after they last tried to sign in (a
+dismissal or an approval removes them sooner). The audit trail never
+carries them, nor their upstream subject.

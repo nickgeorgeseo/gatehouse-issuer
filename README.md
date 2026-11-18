@@ -7,6 +7,8 @@ and for any service that validates JWTs.** It mints short-lived, narrowly
 scoped access tokens. Your services and MCP servers only validate them,
 offline, from a public JWKS: none of them holds a key that could mint one.
 
+![An AI agent holding its user's whole token can do anything the user can, if a prompt injection gets to it. With gatehouse-issuer, alice signs in with her identity provider, the issuer swaps her ID token for a 5-minute token, and her agent trades that for a token of its own. The MCP server gets the agent's token, never hers, and every service checks tokens offline with public keys: only the issuer holds a signing key. The agent's token is for one MCP server, names the agent, holds her permissions cut down to the agent's ceiling, is pinned to cancelling order 4418, and lasts 5 minutes. At the MCP server her own token is refused with a 401, order 4420 is refused because it belongs to someone else, order 4417 because the token is pinned to 4418, and cancelling 4418 is approved. Ends on gatehouse-issuer: JWT, JWKS, OAuth 2.1, RFC 8693.](docs/social/explainer.gif)
+
 ```
 pip install "gatehouse-issuer[server]"      # the issuer
 pip install gatehouse-issuer                # a validator, for any Python service
@@ -337,6 +339,26 @@ audience, PKCE, and a ceiling for every scope.
   of what `fields_allowed` and `redact` return.
 - One pattern that doesn't parse rejects the whole token.
 
+**A resource catalog** says what permissions may name. Once it lists one
+resource, a pattern naming a resource, action or field it doesn't have is
+refused when the config loads, so `-ordr.own.read.cost` can't quietly deny
+nothing. `*` still matches anything, and the issuer's own resources
+(`member`, `session`, `consent`, `policy`, `key`) are always there:
+
+```yaml
+resources:
+  order:
+    scopes: [own, org, any]      # which apply; a table nobody owns has only any
+    owner_field: owner_id        # what decides own, for permits(owner=...)
+    org_field: org_id
+    actions: [read, create, update, delete, cancel]
+    fields: [id, status, total, cost, owner_id, org_id]
+```
+
+You don't have to write it by hand: `gatehouse-issuer policy schema app`
+reads the tables of a database named under `schema_sources:` and prints
+them as resources, and the admin portal does the same with a preview.
+
 The spec is [`spec/permissions.md`](spec/permissions.md), and
 [`spec/vectors.json`](spec/vectors.json) is the test suite a port to any
 other language has to pass (133 cases).
@@ -406,8 +428,21 @@ is in [SECURITY.md](SECURITY.md#revocation-latency).
 it when the file changes. A broken edit keeps the last good directory and
 says so. With `membership: store`, members live in the store instead, for
 apps where people sign up: seed it with `gatehouse-issuer members import
-people.yaml`, then manage it with the admin API. Groups, permission sets
-and clients stay in the YAML either way.
+people.yaml`, then manage it with the admin API. Clients, agents,
+audiences and OAuth scopes stay in the YAML either way.
+
+**Policy in the store.** With `policy: store` as well, the resource
+catalog, groups and permission sets live in the store too, and admins edit
+them in the portal. Every save is a revision that records who made it and
+what changed, any revision can be restored, and replicas pick a save up
+within 2 seconds. Seed it, and back it up, from the command line:
+
+```bash
+gatehouse-issuer policy import policy.yaml     # add or replace what the file names
+gatehouse-issuer policy export > policy.yaml   # the newest revision, as YAML
+gatehouse-issuer policy replace policy.yaml    # the file becomes the whole policy
+gatehouse-issuer policy history
+```
 
 **Postgres.** `store: {postgres: postgresql://issuer@db.internal/issuer}`
 (the password comes from `PGPASSWORD`, `~/.pgpass` or IAM, never the
@@ -477,21 +512,87 @@ their ASGI app in `gatehouse_issuer.csrf.CookieBearer`, which refuses a
 cross-site write before turning the cookie into a bearer token.
 
 **The admin API.** Add `https://auth.example.com/admin` to `audiences` and
-call `/admin/members`, `/admin/sessions` and `/admin/consents` with an
-access token for it. What a caller may do is a permission like any other:
-`member.org.manage` lets an org admin manage the members of their own
-org, and nobody else's. Members can be put only in groups marked
-`assignable: true`.
+call `/admin/members`, `/admin/sessions`, `/admin/consents` and
+`/admin/policy` with an access token for it. What a caller may do is a
+permission like any other: `member.org.manage` lets an org admin manage
+the members of their own org, and nobody else's. Members can be put only
+in groups marked `assignable: true`. `PUT /admin/policy` takes the whole
+policy and the revision it replaces, and answers 409 if someone saved
+first, so automation can keep the policy in git.
 
-**The admin UI.** `admin_ui: true` serves a console at `/admin/ui/` for the
-same work: find, add, edit and delete members (with `membership: store`),
-and revoke their sessions and consents. It also previews a member's token:
-their permissions, and its size for each audience against the budget and
-the cookie limit. Two read-only views need permissions of their own: the
-policy (`policy.any.read`) and the signing keys (`key.any.read`). Admins
-sign in through `/authorize`, so it needs `upstream.login`. Their sessions
-last 30 minutes idle and 12 hours at most. The pages run no JavaScript,
-and every form is checked against the issuer's origin.
+**The admin portal.** `admin_ui: true` serves it at `/admin/ui/`:
+
+- **Members**: find them by ID, subject, org, name or email; add, edit and
+  delete them (with `membership: store`); revoke their sessions and
+  consents. Each member's page shows what they can do, resource by
+  resource and scope by scope, which fields are hidden from them, and how
+  big their token is against the budget and the cookie limit.
+- **Sessions**: every live session you may see, filtered by member or
+  client, with a revoke button on each.
+- **Access requests** (with `access_requests: true`, and `member.any.read`
+  to see them): people who signed in at the identity provider but have no
+  member entry. They're still refused, and see nothing new, but you no
+  longer have to dig up their Firebase UID: pick an ID, groups and an org
+  and approve, and they're a member; or dismiss them. Approving is checked
+  as adding a member, by the org you choose. An email the provider didn't
+  verify is marked, since anyone could have typed it.
+- **Groups, permission sets and resources** (`policy.any.read` to see them,
+  and with `policy: store`, `policy.any.manage` to change them). A set's
+  page builds patterns from the catalog (pick a resource, then its scope,
+  action and field), explains each one in words, flags one another already
+  covers, and shows what the set allows. A resource's page shows the
+  `permits()` call for each action.
+- **Import from a database**: pick a source under `schema_sources:`, and
+  each table becomes a resource with its columns as fields, `read`,
+  `create`, `update` and `delete`, and the owner and org columns guessed
+  (`owner_id`, `user_id`, `org_id`, `tenant_id`, ...). Untick or rename what
+  you don't want; nothing is saved until you accept.
+- **History**: every change, who made it and what it was, with restore.
+- **Clients & agents** and **signing keys**, read-only (`policy.any.read`
+  and `key.any.read`).
+
+`policy.any.manage` can grant anything, so treat it as root. The portal
+refuses a change that would take it from the admin making it, a group
+anyone is still in, and a resource, action or field a set still uses.
+Admins sign in through `/authorize`, so the portal needs `upstream.login`.
+Their sessions last 30 minutes idle and 12 hours at most. The pages run no
+JavaScript, every form is checked against the issuer's origin, and
+deleting anything needs a ticked box.
+
+**Reading a database's schema** for the catalog needs only a role that can
+see it, and never a password in the config:
+
+```yaml
+schema_sources:
+  app:
+    postgres: postgresql://catalog_reader@db.internal/app   # PGPASSWORD or ~/.pgpass
+    schema: public
+  local:
+    sqlite: ./app.db
+```
+
+Only table and column names are read, in a read-only transaction with a
+5-second timeout; SQLite files are opened read-only.
+
+**Access requests** are off by default, because they keep a little about
+people who aren't members:
+
+```yaml
+admin_ui: true
+access_requests: true
+```
+
+When someone the upstream signed in isn't a member, the issuer keeps their
+upstream `iss` and `sub`, the `email`, `email_verified` and `name` their ID
+token carries, and the app they tried, one entry per person, for 7 days
+after they last tried, and at most 200 (the oldest seen goes first, and
+`access_request_dropped` is audited). Approving creates the member
+(`member_saved`, reason `approved from an access request`); dismissing
+writes `access_request_dismissed`. With `membership: yaml`, the portal
+shows the entry to paste into `members:` instead. The admin API has the
+same: `GET /admin/access-requests`, `POST
+/admin/access-requests/{id}/approve` (the body of `PUT /admin/members/{id}`,
+plus `id`) and `DELETE /admin/access-requests/{id}`.
 
 ## Embed it in your own app
 
@@ -561,7 +662,10 @@ Everything has a secure default; this is the full list.
 | `clients` | | `type: public` (sign-in, refresh; with `redirect_uris`, `/authorize`, plus `first_party`, `name`, `ceiling`, `tokens`) or `type: service` (`client_credentials`, with `jwk`/`jwks`/`jwks_url`, `groups`, `org`, `introspects`) |
 | `agents` | | `audience`, `resources`, `ceiling`, `scopes`, and the agent's public key |
 | `groups`, `permission_sets`, `members` | | who may do what; members have `id`, `sub_from_upstream`, `groups`, `org`, `metadata`; a group is a list of sets, or `{sets: [...], assignable: true}` |
+| `resources` | | the catalog: per resource `scopes`, `actions`, `fields`, `owner_field`, `org_field`, `description`; once it lists one, patterns must name what it has |
 | `membership` | `yaml` | `store` keeps members in the store, for the admin API |
+| `policy` | `yaml` | `store` keeps `resources`, `groups` and `permission_sets` in the store, edited in the admin portal; needs `membership: store` |
+| `schema_sources` | | databases whose schemas the portal and `policy schema` may read: `{postgres: <dsn>, schema}` or `{sqlite: <path>}` |
 | `tokens.access_seconds` | 300 | access-token lifetime |
 | `tokens.agent_seconds` | 300 | agent-token lifetime (never past the user's token) |
 | `tokens.refresh_idle_seconds` | 3600 | a session ends this long after its last refresh |
@@ -577,6 +681,7 @@ Everything has a secure default; this is the full list.
 | `cookies.clients`, `cookies.origins` | off | cookie mode's front ends, and the origins accepted without `Sec-Fetch-Site` |
 | `revocations.enabled` | `false` | serve the revocation list at `/revocations`, for strict-mode validators |
 | `admin_ui` | `false` | the admin console at `/admin/ui/`; needs `<issuer>/admin` in `audiences`, `upstream.login`, and an https issuer |
+| `access_requests` | `false` | keep sign-ins refused for having no member entry, for an admin to approve; needs `admin_ui` |
 | `data_dir` | `.gatehouse-issuer` beside the config, or `$GATEHOUSE_ISSUER_DATA_DIR` | with `--dev`, its `dev/` folder |
 | `audit.jsonl` | `-` (stdout) | |
 | `rate_limits.per_ip`, `.per_client` | 60 and 120 a minute | token buckets, per process |
@@ -593,7 +698,7 @@ Everything has a secure default; this is the full list.
 | `POST /introspect` | RFC 7662, for strict-mode validators |
 | `GET /authorize` | the authorization code flow, with `upstream.login` set; also `/authorize/callback`, `/authorize/complete`, `/authorize/continue`, `/authorize/consent`, `/authorize/dev` |
 | `POST /cookie/sign-in`, `/cookie/refresh`, `/cookie/sign-out` | cookie mode |
-| `/admin/members`, `/admin/sessions`, `/admin/consents` | the admin API, with `<issuer>/admin` in `audiences` |
+| `/admin/members`, `/admin/sessions`, `/admin/consents`, `/admin/policy`, `/admin/access-requests` | the admin API, with `<issuer>/admin` in `audiences` |
 | `GET /admin/ui/` | the admin console, with `admin_ui: true` |
 | `GET /revocations` | the signed revocation list, with `revocations.enabled` |
 | `GET /permission-sets/<v>` | a permission-set document by version, when an audience takes sets by reference |
