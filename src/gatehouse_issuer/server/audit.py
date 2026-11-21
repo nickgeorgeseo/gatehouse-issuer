@@ -35,6 +35,8 @@ FIELDS = (
     "subject_client_id",
     "subject_jti",
     "authorization_details",
+    "pinned_by",
+    "needs_user_pin",
     "kid",
     "by",
     "count",

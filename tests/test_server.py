@@ -442,6 +442,85 @@ def test_bad_authorization_details(h, details):
     assert code == "invalid_authorization_details"
 
 
+# --- pins the user sets (B65, B66) ----------------------------------------------------------------
+
+CANCEL_4418 = [{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
+
+
+def pinned_refresh(h, details=CANCEL_4418):
+    """alice signs in, then her front end pins a token to the task she picked."""
+    response = h.refresh(signed_in(h)["refresh_token"], authorization_details=json.dumps(details))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_a_user_pins_a_token_at_refresh(h):
+    body = pinned_refresh(h)
+    assert body["authorization_details"] == CANCEL_4418, "RFC 9396 §7: returned as granted"
+    token = h.validator(AGENT_AUD).verify(body["access_token"])
+    assert token.client_id == "web" and token.act is None
+    assert token.claims["perms"] == ("order.own.cancel",)
+    assert [d.to_claim() for d in token.authorization_details] == CANCEL_4418
+    assert h.events("token_issued")[-1]["authorization_details"] == CANCEL_4418
+    # Only that token is narrowed: the next refresh is her whole session again (RFC 9396 §6.1).
+    later = h.refresh(body["refresh_token"]).json()
+    assert "authorization_details" not in later
+    assert "order.own.read" in h.validator(AGENT_AUD).verify(later["access_token"]).claims["perms"]
+
+
+@pytest.mark.parametrize("details", ["not json", "[]", '[{"type": "order", "locations": ["https://x"]}]'])
+def test_a_bad_pin_at_refresh_doesnt_spend_the_refresh_token(h, details):
+    refresh = signed_in(h)["refresh_token"]
+    code, _ = error(h.refresh(refresh, authorization_details=details))
+    assert code == "invalid_authorization_details"
+    assert h.refresh(refresh).status_code == 200
+
+
+def test_an_agent_keeps_the_users_pins(h):
+    user = pinned_refresh(h)["access_token"]
+    body = h.agent_exchange(user).json()
+    assert body["authorization_details"] == CANCEL_4418
+    token = h.validator(MCP).verify(body["access_token"])
+    assert token.agent == "agent:support-bot"
+    assert token.claims["perms"] == ("order.own.cancel",)
+    assert [d.to_claim() for d in token.authorization_details] == CANCEL_4418
+    exchanged = h.events("token_exchanged")[-1]
+    assert exchanged["pinned_by"] == "user" and exchanged["authorization_details"] == CANCEL_4418
+
+
+def test_an_agent_may_only_narrow_the_users_pins(h):
+    user = pinned_refresh(h, [{"type": "order", "actions": ["cancel", "note"]}])["access_token"]
+    narrower = [{"type": "order", "identifier": "4418", "actions": ["note"]}]
+    body = h.agent_exchange(user, authorization_details=json.dumps(narrower)).json()
+    token = h.validator(MCP).verify(body["access_token"])
+    assert [d.to_claim() for d in token.authorization_details] == narrower
+    assert token.claims["perms"] == ("order.own.note",)
+    for wider in ([{"type": "order", "actions": ["read"]}], [{"type": "order"}], [{"type": "invoice", "actions": ["note"]}]):
+        code, description = error(h.agent_exchange(user, authorization_details=json.dumps(wider)))
+        assert code == "invalid_authorization_details" and "more than the user's token is pinned to" in description
+    one_order = pinned_refresh(h)["access_token"]
+    another = [{"type": "order", "identifier": "4417", "actions": ["cancel"]}]
+    assert error(h.agent_exchange(one_order, authorization_details=json.dumps(another)))[0] == "invalid_authorization_details"
+
+
+def test_needs_user_pin_cuts_what_the_user_didnt_pin(h):
+    h.edit_config(lambda raw: raw["agents"]["support-bot"].update(needs_user_pin=["order.*.cancel"]))
+    user = signed_in(h)["access_token"]
+    token = h.validator(MCP).verify(h.agent_exchange(user).json()["access_token"])
+    assert set(token.claims["perms"]) == {"order.own.read", "-order.own.read.cost", "order.own.note"}
+    exchanged = h.events("token_exchanged")[-1]
+    assert exchanged["needs_user_pin"] == ["order.*.cancel"] and "pinned_by" not in exchanged
+    # A pin the agent chooses itself doesn't lift it.
+    own = h.validator(MCP).verify(h.agent_exchange(user, authorization_details=json.dumps(CANCEL_4418)).json()["access_token"])
+    assert own.claims["perms"] == ()
+    assert h.events("token_exchanged")[-1]["pinned_by"] == "agent"
+    # The user's pin does, for the record she pinned.
+    user_pinned = pinned_refresh(h)["access_token"]
+    allowed = h.validator(MCP).verify(h.agent_exchange(user_pinned).json()["access_token"])
+    assert allowed.claims["perms"] == ("order.own.cancel",)
+    assert "needs_user_pin" not in h.events("token_exchanged")[-1]
+
+
 def test_an_agent_can_only_exchange_tokens_sent_to_it(h):
     for_api = signed_in(h, resource=API)["access_token"]
     code, description = error(h.agent_exchange(for_api))

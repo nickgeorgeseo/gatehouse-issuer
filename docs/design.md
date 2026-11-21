@@ -558,3 +558,24 @@ Defaults set on 2026-11-18 to build B58 to B64, named so they can be objected to
 - `access_requests: true` needs a store that keeps them (an `AccessRequestStore`, which both built-in stores are). An issuer given a custom store without one refuses to start, as `revocations: enabled` does. Like the store's other settings, turning it on or off needs a restart.
 - The store's schema becomes 5, with one new table, `access_requests`. SQLite upgrades from 1 to 4, and Postgres from 2 to 4, in place.
 - The portal lists requests under People, newest first, for an admin with `member.any.read`, and the overview shows a count. With the feature off, neither appears.
+
+## Agent intent decisions
+
+Decided by Nick on 2026-11-21, after a review found that only the agent could pin its own token, and as binding as the tables above. The numbering continues from B64. They widen B12, under which an agent's `authorization_details` came from the agent alone: in an agent a model drives, that pin is whatever the model decided, a prompt-injected one included.
+
+| # | Question | Decision |
+|---|---|---|
+| B65 | Where the user sets a pin | **On the `refresh_token` grant.** The front end sends `authorization_details` with its refresh token when the user picks a task ("cancel order 4418"), and gets an access token pinned to it, which it hands to the agent. Only the front end holds the refresh token, so the agent can't pass a pin of its own off as the user's. RFC 9396 §6.1 lets a client ask for fewer permissions at refresh. Cost accepted: each pinned request rotates the refresh token. Rejected: an exchange that narrows the user's access token, which the agent backend holds too, so it could pin its own. |
+| B66 | Actions an agent may take only under a user's pin | **Per agent, in the permission language:** `needs_user_pin: ["order.*.cancel"]`. When the user's token carries no `authorization_details`, those patterns are cut from the agent's ceiling, so the agent still reads and writes what else its ceiling allows. Pins the agent sends itself don't lift it. Rejected: refusing the whole exchange (the agent couldn't get a token for reads either); no requirement (every front end would have to remember to pin). |
+| B67 | Pins in cookie mode | **Not yet.** `/cookie/refresh` refuses `authorization_details`: a pinned access cookie would replace the front end's own, and B25 keeps tokens out of cookie-mode responses. It needs its own design. |
+| B68 | The example | The order-desk example shows it: alice's front end pins "cancel 4418" at refresh, the agent has `needs_user_pin`, and the run shows a cancel under a pin only the agent chose refused, and the user-pinned one allowed. |
+
+Defaults set on 2026-11-21 to build B65 to B68, named so they can be objected to:
+
+- A refresh with `authorization_details` narrows only the access token it returns: the session, its refresh token and later refreshes are unchanged (RFC 9396 §6.1). The token's `perms` are the user's ∩ the entries' patterns, as B12 does for agents, and it carries the entries. An unparseable or unsupported entry is `invalid_authorization_details` (RFC 9396 §5).
+- An agent's exchange of a user token that carries `authorization_details` keeps them: the agent's token carries the user's entries, or narrower ones the agent sends. Each entry the agent sends must fit inside one of the user's: the same `type`; its `actions` among that entry's (or that entry names none); its `identifier` the same (or that entry names none). Anything else is `invalid_authorization_details`.
+- A user's entry with no `identifier` ("cancel any of my orders") satisfies `needs_user_pin` for that action on every record: it's the user's choice.
+- `needs_user_pin` patterns are grants, never denials (`-...`), and the resource catalog (B57) checks them as it checks ceilings.
+- The cut is a denial added to the ceiling. Minting simplifies `perms`, which drops the grants a denial covers and then the denial itself, so the agent's token just lacks those patterns, and `permits()` says there's no grant. The issuer's audit line is where the cut is named.
+- A token response that carries `authorization_details`, from a refresh or an agent's exchange, returns them as granted (RFC 9396 §7).
+- The issuer's audit line for a refresh records the entries; the line for an agent's exchange records them, with `pinned_by` `user` or `agent`, and names the patterns `needs_user_pin` cut.

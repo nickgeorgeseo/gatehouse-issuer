@@ -3,10 +3,10 @@
     python -m examples.order_desk_http.run
 
 It starts the issuer (dev mode) and the order desk MCP server on
-127.0.0.1, signs alice in through the fake upstream, hands her token to
-the support-bot agent backend, and lets it work. Then it prints what the
-agent saw and both audit trails: the order desk's (mcp-gatehouse) and the
-issuer's.
+127.0.0.1, signs alice in through the fake upstream, has her front end pin
+a token to the one cancel she picked, hands both tokens to the support-bot
+agent backend, and lets it work. Then it prints what the agent saw and
+both audit trails: the order desk's (mcp-gatehouse) and the issuer's.
 
 The order desk's approver is a person at its terminal. Without a terminal
 (or with ``--approve no``) the cancel is refused, failing closed;
@@ -80,9 +80,15 @@ def run(*, workdir: Path, approve: str = "ask", issuer_port: int | None = None, 
     with Background(create_app(issuer), issuer_port), Background(mcp.streamable_http_app(), mcp_port):
         # 1. alice signs in at her front end, which gets a token for the agent backend.
         id_token = issuer.upstream.mint("alice@dev")
-        user = TokenClient(issuer_url, client_id="web").sign_in(id_token, resource=agent_audience)
+        front_end = TokenClient(issuer_url, client_id="web")
+        user = front_end.sign_in(id_token, resource=agent_audience)
 
-        # 2. Her token is no good at the order desk itself: it isn't for it.
+        # 2. She picks "cancel order 4418". Her front end pins a token to that at
+        #    refresh (B65): only it holds the refresh token, so the agent can't.
+        picked = front_end.refresh(user.refresh_token, resource=agent_audience,
+                                   authorization_details=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}])
+
+        # 3. Her token is no good at the order desk itself: it isn't for it.
         request = urllib.request.Request(mcp_url, method="POST", data=b"{}", headers={
             "Authorization": f"Bearer {user.access_token}", "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream"})
@@ -92,9 +98,9 @@ def run(*, workdir: Path, approve: str = "ask", issuer_port: int | None = None, 
         except urllib.error.HTTPError as exc:
             forwarded_status = exc.code
 
-        # 3. The agent backend works for her with tokens of its own.
+        # 4. The agent backend works for her with tokens of its own.
         bot = SupportBot(issuer_url, mcp_url, agent_key)
-        steps = anyio.run(bot.handle, user.access_token)
+        steps = anyio.run(bot.handle, user.access_token, picked.access_token)
 
     gatehouse_lines = read_jsonl(gatehouse_log)
     issuer_lines = read_jsonl(workdir / "issuer-audit.jsonl")
@@ -121,7 +127,10 @@ def report(steps, forwarded_status, gatehouse_lines, issuer_lines) -> None:
         if line.get("act"):
             extra += f" act={line['act']['sub']!r} for client {line.get('subject_client_id')!r}"
         if line.get("authorization_details"):
-            extra += f" pinned={json.dumps(line['authorization_details'])}"
+            by = f" by {line['pinned_by']}" if line.get("pinned_by") else ""
+            extra += f" pinned{by}={json.dumps(line['authorization_details'])}"
+        if line.get("needs_user_pin"):
+            extra += f" cut={json.dumps(line['needs_user_pin'])} (needs the user's pin)"
         print(f"  {line['event']:<15} {who}{extra}  jti={line.get('jti')}")
 
 

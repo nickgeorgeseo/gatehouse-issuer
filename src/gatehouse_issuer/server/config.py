@@ -7,7 +7,7 @@ upstream:
   session_claims: [agreement_version]
 audiences: [https://agent.example.com, https://mcp.example.com]
 clients:   {web: {type: public, audiences: [https://agent.example.com]}}
-agents:    {support-bot: {audience: ..., resources: [...], ceiling: [...], jwk: {...}}}
+agents:    {support-bot: {audience: ..., resources: [...], ceiling: [...], needs_user_pin: [...], jwk: {...}}}
 groups:    {buyers: [buyer-basic]}
 permission_sets: {buyer-basic: ["order.own.read", "-order.own.read.cost", "order.own.cancel"]}
 members:   [{id: alice, sub_from_upstream: firebase-uid-123, groups: [buyers], org: acme}]

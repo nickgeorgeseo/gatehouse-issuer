@@ -340,6 +340,17 @@ def test_a_refresh_keeps_the_reference(big):
     assert claims_of(r.json()["access_token"])["perms_ref"]["sets"] == ["buyer-basic", "huge"]
 
 
+def test_a_pinned_refresh_of_a_referencing_session_is_inline_and_only_the_pin(big):
+    """B65: the pins narrow her permissions to one action, so the token fits again."""
+    body = big.sign_in(resource=API).json()
+    pin = [{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
+    r = big.refresh(body["refresh_token"], resource=API, authorization_details=json.dumps(pin))
+    assert r.status_code == 200, r.text
+    claims = claims_of(r.json()["access_token"])
+    assert "perms_ref" not in claims and claims["perms"] == ["order.own.cancel"]
+    assert claims["authorization_details"] == pin
+
+
 def test_an_agent_token_from_a_referencing_token_keeps_its_version(tmp_path):
     h = make_big(tmp_path, change=lambda raw: raw["agents"]["support-bot"].__setitem__("ceiling", ["*"]))
     user = h.sign_in().json()["access_token"]

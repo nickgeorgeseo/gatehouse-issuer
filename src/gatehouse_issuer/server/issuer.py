@@ -408,6 +408,9 @@ class Issuer:
             body["issued_token_type"] = ACCESS_TOKEN_TYPE
         if claims.scope:
             body["scope"] = claims.scope
+        if claims.authorization_details:
+            # RFC 9396 §7: the entries as granted.
+            body["authorization_details"] = [d.to_claim() for d in claims.authorization_details]
         if refresh_token is not None:
             body["refresh_token"] = refresh_token
         return body

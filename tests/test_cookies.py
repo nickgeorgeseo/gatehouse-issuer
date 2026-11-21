@@ -110,6 +110,16 @@ def test_refresh_needs_the_cookie_and_never_takes_the_token_in_the_body(h, brows
     assert r.status_code == 400 and "never in the body" in r.json()["error_description"]
 
 
+def test_cookie_mode_doesnt_pin_tokens_yet(h, browser):
+    """B67: a pinned access cookie would replace the front end's own."""
+    sign_in(h, browser)
+    before = browser.cookies.get(ACCESS_COOKIE)
+    r = post(browser, "/cookie/refresh", {"client_id": "web", "authorization_details": '[{"type": "order"}]'})
+    assert r.status_code == 400 and "doesn't pin tokens yet" in r.json()["error_description"]
+    assert browser.cookies.get(ACCESS_COOKIE) == before
+    assert post(browser, "/cookie/refresh", {"client_id": "web"}).status_code == 200, "the refresh cookie wasn't spent"
+
+
 def test_a_reused_refresh_cookie_revokes_the_session_and_clears_the_cookies(tmp_path):
     h = Harness(tmp_path, overrides={"cookies": {"clients": ["web"]}, "tokens": {"refresh_grace_seconds": 0}})
     browser = TestClient(create_app(h.issuer), base_url="https://testserver")

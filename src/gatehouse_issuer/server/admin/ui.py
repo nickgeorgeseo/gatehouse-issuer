@@ -372,8 +372,9 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
             (code(cid), e(type(c).__name__.replace("Client", "").lower()),
              codes(sorted(c.audiences)), codes(sorted(c.scopes)), "yes" if getattr(c, "first_party", False) else "no")
             for cid, c in sorted(d.clients.items())])
-        agents = table(["Agent", "Audience", "Resources", "Ceiling"], [
-            (code(aid), code(a.audience), codes(sorted(a.resources)), patterns(a.ceiling.to_claim()))
+        agents = table(["Agent", "Audience", "Resources", "Ceiling", "Needs the user's pin"], [
+            (code(aid), code(a.audience), codes(sorted(a.resources)), patterns(a.ceiling.to_claim()),
+             patterns(a.needs_user_pin.to_claim()))
             for aid, a in sorted(d.agents.items())])
         scopes = table(["Scope", "Ceiling"], [(code(s), patterns(c.to_claim())) for s, c in sorted(d.scope_ceilings.items())])
         groups = table(["Group", "Permission sets", "Assignable"], [

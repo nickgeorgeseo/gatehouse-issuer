@@ -61,6 +61,8 @@ class TokenResponse:
     expires_in: int
     refresh_token: str | None = None
     scope: str | None = None
+    authorization_details: list[dict[str, Any]] | None = None
+    """The entries the token is pinned to, as granted (RFC 9396 §7)."""
 
     def __repr__(self) -> str:  # never print a token
         return f"TokenResponse(expires_in={self.expires_in}, scope={self.scope!r}, refresh_token={'…' if self.refresh_token else None})"
@@ -112,7 +114,8 @@ class TokenClient:
 
     @staticmethod
     def _response(body: Mapping[str, Any]) -> TokenResponse:
-        return TokenResponse(body["access_token"], int(body["expires_in"]), body.get("refresh_token"), body.get("scope"))
+        return TokenResponse(body["access_token"], int(body["expires_in"]), body.get("refresh_token"), body.get("scope"),
+                             body.get("authorization_details"))
 
     def sign_in(self, id_token: str, *, resource: str, scope: str | None = None) -> TokenResponse:
         """Exchange an upstream ID token for a token pair (public clients)."""
@@ -122,10 +125,22 @@ class TokenClient:
             form.append(("scope", scope))
         return self._response(self._post("/token", form))
 
-    def refresh(self, refresh_token: str, *, resource: str | None = None) -> TokenResponse:
+    def refresh(
+        self,
+        refresh_token: str,
+        *,
+        resource: str | None = None,
+        authorization_details: Sequence[Mapping[str, Any]] | None = None,
+    ) -> TokenResponse:
+        """Rotate the refresh token for a new pair. With
+        ``authorization_details``, the access token is pinned to the task the
+        user picked, for the front end to hand an agent; the session isn't
+        narrowed (decision B65). Keep the new refresh token either way."""
         form = [("grant_type", "refresh_token"), ("refresh_token", refresh_token), ("client_id", self.client_id)]
         if resource:
             form.append(("resource", resource))
+        if authorization_details:
+            form.append(("authorization_details", json.dumps(list(authorization_details))))
         return self._response(self._post("/token", form))
 
     def exchange_for_agent(

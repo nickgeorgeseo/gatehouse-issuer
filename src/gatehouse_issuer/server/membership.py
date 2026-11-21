@@ -137,6 +137,9 @@ class Agent:
     ceiling: PermissionSet
     scopes: frozenset[str]
     keys: KeySource = field(repr=False, compare=False)
+    needs_user_pin: PermissionSet = field(default_factory=PermissionSet)
+    """Patterns of the ceiling the agent holds only when the user pinned the
+    token it exchanges (B66); cut from its ceiling otherwise."""
 
 
 Client = Union[PublicClient, ServiceClient]
@@ -299,6 +302,8 @@ class Directory:
         """Every permission ceiling the YAML sets, with where: the patterns
         outside the permission sets that a catalog checks (B57)."""
         found = [(f"agents.{a}.ceiling", agent.ceiling) for a, agent in sorted(self.agents.items())]
+        found += [(f"agents.{a}.needs_user_pin", agent.needs_user_pin) for a, agent in sorted(self.agents.items())
+                  if len(agent.needs_user_pin)]
         found += [(f"scopes.{s}", c) for s, c in sorted(self.scope_ceilings.items())]
         found += [(f"clients.{cid}.ceiling", c.ceiling) for cid, c in sorted(self.clients.items())
                   if isinstance(c, PublicClient) and c.ceiling is not None]
@@ -513,7 +518,7 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         if agent_id in RESERVED_CLIENT_IDS:
             raise ConfigError(f"{where}: {agent_id!r} is reserved for the issuer's own admin UI")
         entry = mapping(entry, where)
-        only(entry, {"audience", "resources", "ceiling", "scopes", "jwk", "jwks", "jwks_url"}, where)
+        only(entry, {"audience", "resources", "ceiling", "needs_user_pin", "scopes", "jwk", "jwks", "jwks_url"}, where)
         audience = entry.get("audience")
         if audience not in audiences:
             raise ConfigError(f"{where}.audience must be one of the issuer's audiences: the agent backend's own URL")
@@ -522,9 +527,13 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         resources = _audience_list(entry.get("resources"), f"{where}.resources", audiences)
         if not resources:
             raise ConfigError(f"{where}.resources: list the MCP servers or services it may exchange tokens for")
+        needs_user_pin = _patterns(entry.get("needs_user_pin"), f"{where}.needs_user_pin")
+        if needs_user_pin.denials:
+            raise ConfigError(f"{where}.needs_user_pin lists what the agent may do only under the user's pin: "
+                              f"grants, not denials ({needs_user_pin.denials[0]})")
         agents[agent_id] = Agent(
             agent_id, audience, resources, _patterns(entry["ceiling"], f"{where}.ceiling"),
-            _scopes(entry.get("scopes"), f"{where}.scopes"), _keys(entry, where),
+            _scopes(entry.get("scopes"), f"{where}.scopes"), _keys(entry, where), needs_user_pin,
         )
 
     client_metadata = _metadata_policy(raw.get("client_metadata"), audiences, scope_ceilings)

@@ -71,6 +71,7 @@ def test_a_scope_the_resource_lacks_is_refused(tmp_path):
 
 @pytest.mark.parametrize("ceiling", [
     lambda raw: raw["agents"]["support-bot"].__setitem__("ceiling", ["order.own.reed"]),
+    lambda raw: raw["agents"]["support-bot"].__setitem__("needs_user_pin", ["order.*.cancle"]),
     lambda raw: raw.__setitem__("scopes", {"orders:read": ["ordr.own.read"]}),
 ])
 def test_ceilings_in_the_yaml_are_checked_too(tmp_path, ceiling):

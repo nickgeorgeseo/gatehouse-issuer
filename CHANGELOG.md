@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased: pins the user sets
+
+An agent's `authorization_details` used to come from the agent alone, so in
+an agent a model drives, a pin was whatever the model decided. Decisions
+B65 to B68. Nothing changes for a config that doesn't use them.
+
+- **A user pins at refresh** (B65): the `refresh_token` grant takes
+  `authorization_details`, and the access token it returns is pinned to
+  them (the user's permissions ∩ `type.*.action`). The session and later
+  refreshes aren't narrowed. A malformed entry is
+  `invalid_authorization_details`, and doesn't spend the refresh token.
+  `TokenClient.refresh(..., authorization_details=...)`.
+- **An agent keeps the user's pins**: exchanging a pinned user token gives
+  a token with the same entries, or narrower ones the agent sends; wider
+  ones are `invalid_authorization_details`.
+- **`needs_user_pin`** (B66): per agent, patterns cut from its ceiling
+  unless the user pinned the token it exchanges. Pins the agent sends
+  itself don't lift it. The resource catalog checks them like ceilings, and
+  the admin portal's setup page shows them.
+- Token responses that carry `authorization_details` return them as
+  granted (RFC 9396 §7), and so does `TokenResponse`. The issuer's audit
+  lines gain `pinned_by` (`user` or `agent`) and `needs_user_pin` (what was
+  cut).
+- Cookie mode refuses `authorization_details` at `/cookie/refresh` for now
+  (B67).
+- The order-desk example (B68): alice's front end pins "cancel 4418", the
+  agent's own pin on 4417 cancels nothing, and her pinned cancel goes
+  through.
+
 ## Unreleased: access requests
 
 Approving people who signed in but aren't members, to decisions B58 to

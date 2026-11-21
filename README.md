@@ -46,8 +46,9 @@ come from:
 - **An agent acts for the user** by exchanging the user's token for one of
   its own (RFC 8693): audience the MCP server, `act` naming the agent,
   permissions cut down to the agent's ceiling, and optionally pinned to one
-  record with `authorization_details` (RFC 9396). The agent never forwards
-  the user's token.
+  record with `authorization_details` (RFC 9396). For what matters, the
+  user sets that pin, not the agent, so a prompt-injected model can't
+  choose the record. The agent never forwards the user's token.
 - **An MCP client signs a user in directly**: Claude Code, Cursor, or the
   MCP SDK's own OAuth client, at `/authorize` with PKCE. It finds the
   issuer through the MCP server's protected resource metadata, the user
@@ -198,20 +199,25 @@ The order desk's audit log (mcp-gatehouse), one line per call:
   lookup_order  ok      for 'alice' via 'support-bot'
   add_note      ok      for 'alice' via 'support-bot'
   lookup_order  denied  for 'alice' via 'support-bot'  policy: has order.own.read; order 4420 belongs to someone else
-  cancel_order  denied  for 'alice' via 'support-bot'  policy: has order.own.cancel; order 4420 belongs to someone else
+  cancel_order  denied  for 'alice' via 'support-bot'  policy: no grant for order.own.cancel
   cancel_order  denied  for 'alice' via 'support-bot'  policy: token is pinned to order 4418; this is order 4417
   lookup_order  denied  for 'alice' via 'support-bot'  policy: no grant for order.own.read
   cancel_order  ok      for 'alice' via 'support-bot'
 
 The issuer's audit log:
   token_issued    sub='alice' client='web'
-  token_exchanged sub='alice' client='support-bot' act='agent:support-bot' for client 'web'
-  token_exchanged sub='alice' client='support-bot' act='agent:support-bot' for client 'web' pinned=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
+  token_issued    sub='alice' client='web' pinned=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
+  token_exchanged sub='alice' client='support-bot' act='agent:support-bot' for client 'web' cut=["order.*.cancel"] (needs the user's pin)
+  token_exchanged sub='alice' client='support-bot' act='agent:support-bot' for client 'web' pinned by agent=[{"type": "order", "identifier": "4417", "actions": ["cancel"]}] cut=["order.*.cancel"] (needs the user's pin)
+  token_exchanged sub='alice' client='support-bot' act='agent:support-bot' for client 'web' pinned by user=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
 ```
 
 The gatehouse line says "alice via support-bot"; the issuer's line for the
 same token (joined by `jti` and `sid`) adds that support-bot was acting for
-alice's session in the `web` front end.
+alice's session in the `web` front end. The first `cancel_order` is the
+agent pinning its own token to 4417, as a prompt-injected model would: it
+gets no cancel at all. The last three use the token alice's front end
+pinned to 4418.
 
 ## Agents
 
@@ -223,23 +229,52 @@ from gatehouse_issuer.client import TokenClient, load_private_key
 
 issuer = TokenClient("https://auth.example.com", client_id="support-bot",
                      private_key=load_private_key("support-bot.pem"))
-token = issuer.exchange_for_agent(
-    user_token,
-    resource="https://mcp.example.com",
-    authorization_details=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}],
-)
+token = issuer.exchange_for_agent(user_token, resource="https://mcp.example.com")
 ```
 
 The agent's token:
 
 - is for the MCP server only (`aud`), and names the agent in `client_id`
   and `act: {"sub": "agent:support-bot"}`;
-- holds the user's permissions ∩ the agent's `ceiling` ∩ what the
-  `authorization_details` name: here `order.*.cancel`, and `permits()`
-  refuses any order but 4418;
+- holds the user's permissions ∩ the agent's `ceiling`, and ∩ whatever
+  `authorization_details` pin it (below);
 - shares the user's session, so revoking the user revokes the agent's
   next exchange, and expires with the user's token or after 5 minutes,
   whichever is sooner. There's no refresh token.
+
+**Pins, and who sets them.** `authorization_details` (RFC 9396) pins a
+token to records: `[{"type": "order", "identifier": "4418", "actions":
+["cancel"]}]` cuts it to `order.*.cancel`, and `permits()` refuses any
+order but 4418. An agent can pin its own token, which limits a token that
+leaks. But in an agent a model drives, a pin the agent chooses is whatever
+the model decided, a prompt-injected one included. For the actions that
+matter, the user sets the pin:
+
+```python
+# The front end, when the user picks "cancel order 4418":
+front_end = TokenClient("https://auth.example.com", client_id="web")
+picked = front_end.refresh(refresh_token, resource="https://agent.example.com",
+                           authorization_details=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}])
+# It keeps picked.refresh_token, and hands picked.access_token to the agent with the task.
+```
+
+Only the front end holds the refresh token, so the agent can't make a
+user's pin itself. Only that access token is pinned; the session isn't.
+The agent's token from it keeps the pin, and an agent may narrow it but
+never widen it. In the agent's config, `needs_user_pin` names what it may
+do only under a user's pin:
+
+```yaml
+agents:
+  support-bot:
+    ceiling: ["order.own.read", "order.own.note", "order.own.cancel"]
+    needs_user_pin: ["order.*.cancel"]   # cut, unless the user pinned the token
+```
+
+Without the user's pin those patterns are cut from the agent's token,
+whatever it pins itself, so it still reads and writes notes but cancels
+nothing. The issuer's audit line says who pinned each token and what was
+cut. Cookie mode doesn't pin tokens yet.
 
 The agent proves who it is with `private_key_jwt`: a short JWT it signs with
 its own key, sent as the `actor_token`. The issuer holds only the public
@@ -664,7 +699,7 @@ Everything has a secure default; this is the full list.
 | `admission` | `[]` | hooks, as `module:function` |
 | `audiences` | required | every service and MCP server tokens may be for: a URL, or `{url, perms_by_reference: true}` for one whose tokens may name their permission sets |
 | `clients` | | `type: public` (sign-in, refresh; with `redirect_uris`, `/authorize`, plus `first_party`, `name`, `ceiling`, `tokens`) or `type: service` (`client_credentials`, with `jwk`/`jwks`/`jwks_url`, `groups`, `org`, `introspects`) |
-| `agents` | | `audience`, `resources`, `ceiling`, `scopes`, and the agent's public key |
+| `agents` | | `audience`, `resources`, `ceiling`, `needs_user_pin` (patterns cut unless the user pinned the token), `scopes`, and the agent's public key |
 | `groups`, `permission_sets`, `members` | | who may do what; members have `id`, `sub_from_upstream`, `groups`, `org`, `metadata`; a group is a list of sets, or `{sets: [...], assignable: true}` |
 | `resources` | | the catalog: per resource `scopes`, `actions`, `fields`, `owner_field`, `org_field`, `description`; once it lists one, patterns must name what it has |
 | `membership` | `yaml` | `store` keeps members in the store, for the admin API |

@@ -123,6 +123,9 @@ def cookie_routes(issuer: Issuer, *, limited: Callable[[Request, TokenRequest], 
             raise invalid_grant("no refresh cookie: sign in again")
         if form.get("refresh_token") is not None:
             raise invalid_request("cookie mode sends the refresh token as a cookie, never in the body")
+        if form.get("authorization_details") is not None:
+            # B67: a pinned access cookie would replace the front end's own.
+            raise invalid_request("cookie mode doesn't pin tokens yet: authorization_details is refused here")
         rotate = TokenRequest(
             params={**form.params, "grant_type": "refresh_token", "refresh_token": token, "client_id": client_id},
             resources=form.resources, max_token_bytes=MAX_COOKIE_TOKEN,

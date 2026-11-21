@@ -7,6 +7,11 @@ permission changes apply within one access-token lifetime (design G5).
 A session that began at ``/authorize`` for a client that isn't first-party
 keeps its scope ceilings and its ``act`` at every refresh (B15), read from
 the config as it is now. The client's own refresh lifetime applies (B17).
+
+A refresh may carry ``authorization_details``: the user picked a task, and
+the front end wants a token pinned to it, to hand to an agent (B65). Only
+that access token is narrowed; the session and later refreshes aren't
+(RFC 9396 §6.1).
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from ..admission import Reject, run_hooks
 from ..errors import invalid_grant, invalid_scope, invalid_target
 from ..permsets import PermsBasis
 from . import TokenRequest
+from .pins import parse_details, pinned_perms
 
 if TYPE_CHECKING:
     from ..issuer import Issuer
@@ -35,6 +41,8 @@ class RefreshTokenGrant:
         client = await issuer.authenticate_client(request, audit)
         client_id = client.id
 
+        # Checked before the rotation, so a malformed pin doesn't spend the refresh token.
+        details = parse_details(request.get("authorization_details"), audit)
         idle, _ = issuer.lifetimes(client)
         result = await issuer.db(
             issuer.sessions.rotate_refresh, request.require("refresh_token"), client_id, now=issuer.now(),
@@ -82,11 +90,16 @@ class RefreshTokenGrant:
         else:
             perms, act = directory.permissions_for(member.groups), None
             basis = PermsBasis(directory.set_names_for(member.groups))
+        if details:
+            pins = pinned_perms(details)
+            perms = perms.intersect(pins)
+            basis = PermsBasis(basis.sets, pins if basis.ceiling is None else basis.ceiling.intersect(pins), basis.version)
         token, claims = await issuer.mint(
             sub=member.id, aud=target, client_id=client_id, sid=session.sid, perms=perms, scope=scope,
-            org=member.org, act=act, basis=basis, budget=request.max_token_bytes,
+            org=member.org, act=act, details=details, basis=basis, budget=request.max_token_bytes,
         )
         issuer.record("token_issued", outcome="ok", jti=claims.jti, aud=target, scope=scope,
                       act=act["sub"] if act else None,
+                      authorization_details=[d.to_claim() for d in details] if details else None,
                       reason="grace window sibling" if result.status == "sibling" else None, **audit)
         return issuer.token_response(token, claims, refresh_token=result.refresh_token)
