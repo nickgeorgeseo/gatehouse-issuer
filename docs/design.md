@@ -1,7 +1,7 @@
 # Open-source token issuer for mcp-gatehouse: design review
 
 **Status:** Design, 2026-11-16. Open questions decided the same day (see [Decisions](#decisions)). Phases 1, 2 and 3 are built; see the [CHANGELOG](../CHANGELOG.md).
-**Name:** `gatehouse-issuer` (MIT, Python). Check that the name is free on PyPI and GitHub before the first commit.
+**Name:** `gatehouse-issuer` (MIT, Python), the GitHub repository's name. Check that the name is free on PyPI and npm before 0.1.0 is published.
 **Based on:** `my_auth`, a private system built around Feb/Mar 2026, written down here from memory.
 
 This document has four parts:
@@ -231,7 +231,7 @@ flowchart LR
 | Issuer server | Container image plus a Python package | Stateless apart from the store. Scales horizontally. |
 | Validator library | `pip install gatehouse-issuer` | JWKS caching, claim checks, the permission matcher |
 | mcp-gatehouse adapter | `pip install gatehouse-issuer[gatehouse]` | `TokenVerifier`, `permits()` policy, a `Scope` helper |
-| Admin CLI | `gatehouse-issuer admin ...` | Manage members, groups and sets, and revoke sessions. Config as code in phase 1. |
+| Admin CLI | `gatehouse-issuer sessions`, `members` and `policy` | List and revoke sessions; import and list members, and import, export and replace the policy, when they live in the store. Config as code by default. |
 | Permission spec plus test vectors | `spec/permissions.md` and `spec/vectors.json` | The contract any port has to pass |
 | Client helper (optional) | A small JavaScript snippet or package | Refresh once on 401 and retry. Handles cookie mode. |
 
