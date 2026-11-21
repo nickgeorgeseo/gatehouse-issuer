@@ -7,7 +7,11 @@ and for any service that validates JWTs.** It mints short-lived, narrowly
 scoped access tokens. Your services and MCP servers only validate them,
 offline, from a public JWKS: none of them holds a key that could mint one.
 
-![An AI agent holding its user's whole token can do anything the user can, if a prompt injection gets to it. With gatehouse-issuer, alice signs in with her identity provider, the issuer swaps her ID token for a 5-minute token, and her agent trades that for a token of its own. The MCP server gets the agent's token, never hers, and every service checks tokens offline with public keys: only the issuer holds a signing key. The agent's token is for one MCP server, names the agent, holds her permissions cut down to the agent's ceiling, is pinned to cancelling order 4418, and lasts 5 minutes. At the MCP server her own token is refused with a 401, order 4420 is refused because it belongs to someone else, order 4417 because the token is pinned to 4418, and cancelling 4418 is approved. Ends on gatehouse-issuer: JWT, JWKS, OAuth 2.1, RFC 8693.](docs/social/explainer.gif)
+<!-- PyPI doesn't resolve relative paths: make these two absolute URLs before 0.1.0 goes to PyPI. -->
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/social/architecture.png">
+  <img src="docs/social/explainer.gif" alt="How gatehouse-issuer works: alice's agent trades her token for one of its own: good only at one MCP server, cut to what the agent may do, and gone in 5 minutes. The bullets below walk through it.">
+</picture>
 
 ```
 pip install "gatehouse-issuer[server]"      # the issuer
