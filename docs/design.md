@@ -101,19 +101,19 @@ Ordered by how much they matter for an open-source release. Each one ends with a
 
 ### Security
 
-**G1. A shared HS256 secret lets every validator mint tokens.**
+<a id="g1"></a>**G1. A shared HS256 secret lets every validator mint tokens.**
 Every service that verifies holds the signing secret, the MCP server included. So "only the issuer mints" is a convention, not something the cryptography enforces. An MCP server is the service most exposed to prompt injection and untrusted tool output, so it's the worst place to hold a key that can mint a token for any user with any permissions. An open-source project can't ask strangers to trust that convention.
 → **Recommendation:** Sign asymmetrically (ES256 by default, with RS256 available). Only the issuer holds the private key. Validators fetch public keys from `/.well-known/jwks.json`, so they have nothing to configure and nothing secret to hold.
 
-**G2. Key rotation breaks tokens that are in flight.**
+<a id="g2"></a>**G2. Key rotation breaks tokens that are in flight.**
 If rotating replaces the one secret, every token signed with the old secret fails at once, and services that cache the secret disagree until their caches refresh.
 → **Recommendation:** Give every key a `kid`, and publish the current key and the next one in the JWKS. Rotate on a schedule: add the new key, wait one JWKS cache period, start signing with it, then drop the old key once the longest-lived access token signed with it has expired. Document a separate runbook for an emergency rotation after a key compromise.
 
-**G3. There's no audience, so a token is valid at every service.**
+<a id="g3"></a>**G3. There's no audience, so a token is valid at every service.**
 A token sent to one service, logged by it, or stolen from it can be replayed against any other service, the MCP server included. The MCP authorization spec requires MCP servers to accept only tokens issued for them (RFC 8707 resource indicators) and forbids passing a token through to a downstream service. Forwarding "the user's `my_auth` token" to the MCP server is exactly that passthrough.
 → **Recommendation:** Every token carries `aud`, and every validator checks it. The agent never forwards the user's token. It exchanges it for a separate token whose audience is the MCP server ([G9](#g9)).
 
-**G4. Revocation is undefined.**
+<a id="g4"></a>**G4. Revocation is undefined.**
 Access tokens last 5 minutes and are validated offline, so they can't be revoked one at a time without a lookup. That's acceptable if it's a stated decision. What's missing is everything around it: revoking a refresh token, detecting a stolen one, and deciding what "log out everywhere" means.
 → **Recommendation:**
 - Refresh tokens are opaque random strings, stored hashed, and grouped into a **session** (`sid`).
@@ -121,31 +121,31 @@ Access tokens last 5 minutes and are validated offline, so they can't be revoked
 - Revoking a session or a user kills all their refresh tokens. Their access tokens die within 5 minutes.
 - Optional strict mode for high-risk validators: a small revoked-`sid` list that validators poll or receive by push. This is off by default.
 
-**G5. Permission changes don't take effect immediately.**
+<a id="g5"></a>**G5. Permission changes don't take effect immediately.**
 Permissions are baked into the access token, so a change applies at the next refresh, up to 5 minutes later. That's a reasonable default, but it has to be written down.
 → **Recommendation:** Document "permission changes apply within one access-token lifetime." When a change must apply now (offboarding, a security incident), revoke the user's sessions ([G4](#g4)). mcp-gatehouse helps on its own here: it loads the record on every call, so ownership and record state are always current, even when the permission list in the token is up to 5 minutes old.
 
-**G6. Cookies have unstated requirements.**
+<a id="g6"></a>**G6. Cookies have unstated requirements.**
 - **CSRF:** A cookie is sent automatically, so every state-changing endpoint needs `SameSite=Lax` or `Strict` plus a CSRF defence (a double-submit token or an Origin check).
 - **Domains:** Each Cloud Run service has its own `*.run.app` hostname, and browsers won't send a cookie to a different hostname. The original setup presumably sat behind a custom domain or load balancer, but that wasn't recorded.
 - **Size:** Browsers cap a cookie at about 4 KB. A fully resolved, field-level permission list can exceed that ([G11](#g11)).
 - **MCP clients aren't browsers.** Claude Code, Cursor and other MCP clients send `Authorization: Bearer`. They don't send cookies.
 → **Recommendation:** Make the bearer header the primary transport. Cookies become an optional mode for browser front ends, with `__Host-` prefixed cookies, CSRF protection built in, and a refresh cookie scoped to the issuer's refresh path so it isn't sent to every service.
 
-**G7. Admission checks run in the frontend.**
+<a id="g7"></a>**G7. Admission checks run in the frontend.**
 The frontend checks custom claims for signup completion and the buyer agreement. That check is only UX: the issuer has to enforce it too, and the original design says it does. What's unclear is what happens to an existing session when the agreement version changes.
 → **Recommendation:** Run admission checks in the issuer, at login **and at every refresh**. Make them pluggable hooks ([section 3.4](#34-pluggable-pieces)), so "signed agreement v3" is one deployer's rule and not hard-coded.
 
 ### Flow and design
 
-**G8. The refresh flow is ambiguous, and it races.**
+<a id="g8"></a>**G8. The refresh flow is ambiguous, and it races.**
 "The backend calls the refresh service itself" means every protected service needs the refresh token, the issuer's address and logic to set cookies. When a page fires several requests at an expired token, each service refreshes in parallel, and with rotation all but one of them present a retired refresh token. That trips reuse detection ([G4](#g4)) or produces a set of competing new tokens. Step 3, where the issuer is invoked "on the first call to a protected service," is also unclear about who calls it and with what.
 → **Recommendation:** Clients talk to the issuer directly, and services only validate:
 - To log in, the client exchanges its upstream ID token at the issuer's `/token` endpoint (RFC 8693 token exchange).
 - When an access token expires, the service returns 401, and the client SDK refreshes once and retries. A grace window of a few seconds lets concurrent requests share one rotation.
 - If the goal is that frontend code never handles refresh, a small client SDK (or an optional backend-for-frontend) hides it. Services stay pure validators.
 
-**G9. The agent acts with the user's full power.**
+<a id="g9"></a>**G9. The agent acts with the user's full power.**
 The agent carries the user's own token, so a prompt-injected agent can do anything the user can do, for as long as the session lasts. mcp-gatehouse's documentation describes this threat ("allowed isn't the same as wanted") and expects narrow, short-lived tokens issued per task. This issuer is where those tokens come from.
 → **Recommendation:** Add a token-exchange grant for agents. The agent backend presents the user's access token as `subject_token` and its own credential as `actor_token`, and asks for `resource=<MCP server URL>` and, optionally, a subset of permissions. The issuer returns a token that:
 - has the MCP server as its audience,
@@ -154,15 +154,15 @@ The agent carries the user's own token, so a prompt-injected agent can do anythi
 - can optionally carry `authorization_details` (RFC 9396) naming one record, so a token minted for "cancel order 4417" can't cancel order 4418,
 - lives no longer than the user's token, and by default 5 minutes.
 
-**G10. MCP clients can't connect directly.**
+<a id="g10"></a>**G10. MCP clients can't connect directly.**
 The original design supports only its own frontend and agent. To let a user add the MCP server to Claude Code, Cursor or VS Code, the issuer has to act as an OAuth 2.1 authorization server, as the MCP authorization spec requires: authorization code with PKCE, authorization server metadata (RFC 8414), and client registration (Client ID Metadata Documents, or dynamic client registration). The MCP server also has to publish protected resource metadata (RFC 9728) that points to the issuer.
 → **Recommendation:** Do this in phase 2. Design the claims and endpoints now so phase 2 adds grants without changing the token format.
 
-**G11. Embedding fully resolved permissions doesn't scale.**
+<a id="g11"></a>**G11. Embedding fully resolved permissions doesn't scale.**
 If "resolved" means wildcards are expanded into every field, the token grows with your schema. Even without expansion, a user in many groups can carry hundreds of strings.
-→ **Recommendation:** Resolve without expanding. The token carries the merged grant and deny patterns, wildcards intact and duplicates removed, and validators evaluate them with the shared matcher ([3.3](#33-permission-language-spec)). Add a size budget (for example 8 KB per token), and fail at issuance with a clear error rather than issuing a token that some proxy will truncate. If a deployment exceeds the budget, the fallback is to carry permission-set IDs plus a version and have validators resolve them from a cached copy. That fallback is phase 2 at the earliest.
+→ **Recommendation:** Resolve without expanding. The token carries the merged grant and deny patterns, wildcards intact and duplicates removed, and validators evaluate them with the shared matcher ([3.3](#33-token-format-claims-spec)). Add a size budget (for example 8 KB per token), and fail at issuance with a clear error rather than issuing a token that some proxy will truncate. If a deployment exceeds the budget, the fallback is to carry permission-set IDs plus a version and have validators resolve them from a cached copy. That fallback is phase 2 at the earliest.
 
-**G12. The permission language's semantics are underspecified.** Questions that a cross-language implementation must answer identically:
+<a id="g12"></a>**G12. The permission language's semantics are underspecified.** Questions that a cross-language implementation must answer identically:
 - Do scopes nest? Does `order.any.read` imply `org` and `own`? (Decided: yes, `any` ⊇ `org` ⊇ `own`. See [3.3](#33-token-format-claims-spec) for how denials interact with nesting.)
 - Does `*` match only one segment, or the rest of the string? Is `order.*` valid? Is `*.own.read.*`?
 - Does a permission with no field, such as `order.own.read`, mean every field, or the action itself without field access?
@@ -172,24 +172,24 @@ If "resolved" means wildcards are expanded into every field, the token grows wit
 - Is `-` allowed in the middle of a pattern? Are segments case-sensitive? Which characters are allowed?
 → **Recommendation:** Write a short formal spec plus a shared **JSON file of test vectors** (pattern set, request, expected result), so every implementation, in any language, proves it agrees.
 
-**G13. The endpoint `permissions` object is unexplained.**
+<a id="g13"></a>**G13. The endpoint `permissions` object is unexplained.**
 `{ resource, admin, actions }` overlaps with the permission strings, and its semantics weren't recorded.
 → **Recommendation:** Drop it. Each endpoint or tool declares the permission it needs in the same language, for example `require("order", "cancel")`, and the scope is resolved against the record ([3.5](#35-mcp-gatehouse-integration)). Admin is a permission like any other (`member.org.manage`), not a separate axis.
 
-**G14. Session lifetime is unclear.**
+<a id="g14"></a>**G14. Session lifetime is unclear.**
 Firebase refresh tokens are long-lived and refresh silently, so step 5 means a session effectively never ends while the browser has Firebase state. "One hour of inactivity" then only means "go back to Firebase silently."
 → **Recommendation:** Make the policy explicit and configurable: an idle timeout (refresh-token lifetime), an absolute session maximum (for example 30 days), and re-login behaviour that depends on the upstream identity provider.
 
 ### Adoption
 
-**G15. Everything is tied to one vendor:** Firebase for identity, Firestore-style membership storage, GCP Secret Manager and Cloud Run.
+<a id="g15"></a>**G15. Everything is tied to one vendor:** Firebase for identity, Firestore-style membership storage, GCP Secret Manager and Cloud Run.
 → **Recommendation:** Every one of these becomes a pluggable piece with a sensible default ([3.4](#34-pluggable-pieces)).
 
-**G16. A private library is the only way to validate.**
+<a id="g16"></a>**G16. A private library is the only way to validate.**
 Other people's services might be written in Go, TypeScript or Rust.
 → **Recommendation:** Use only standards on the wire (a JWT, a JWKS, OAuth metadata), so any JWT library can validate a token. Ship a Python validator first, with first-class mcp-gatehouse support. Other languages need only a port of the permission matcher, and the test vectors ([G12](#g12)) make that safe.
 
-**G17. Things that were never mentioned:** clock-skew leeway, `jti` for audit correlation, an audit log of issuance and revocation, rate limiting on `/token`, the issuer as a single point of failure (validation keeps working offline from a cached JWKS, but nobody can log in or refresh while the issuer is down), machine-to-machine callers (client credentials grant), and how to administer groups and permission sets.
+<a id="g17"></a>**G17. Things that were never mentioned:** clock-skew leeway, `jti` for audit correlation, an audit log of issuance and revocation, rate limiting on `/token`, the issuer as a single point of failure (validation keeps working offline from a cached JWKS, but nobody can log in or refresh while the issuer is down), machine-to-machine callers (client credentials grant), and how to administer groups and permission sets.
 → **Recommendation:** Each of these is covered in section 3.
 
 ---
