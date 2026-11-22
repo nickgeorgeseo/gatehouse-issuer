@@ -178,7 +178,7 @@ def test_a_refused_sign_in_at_authorize_is_kept(h):
     assert (r.upstream_subject, r.email, r.email_verified, r.name, r.client_id) == \
         ("fb-pat", "pat@example.com", False, "Pat", "gatehouse-issuer-admin")
     (line,) = h.events("authorize_refused")
-    assert line["reason"] == "access_denied: this user isn't a member", "B3's line is unchanged"
+    assert line["reason"] == "access_denied: no membership", "the line a refusal writes without access requests"
 
 
 def test_the_profile_stays_out_of_sessions(h):

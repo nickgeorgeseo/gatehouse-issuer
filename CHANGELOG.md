@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased: sign-up
+
+Every user had to be a member before their first sign-in, so an app with
+self-signup called the admin API on every sign-up. Decisions B69 to B72.
+Nothing changes for a config without `new_members:`.
+
+- **`new_members:`** (with `membership: store`): a user the upstream signs
+  in who isn't a member joins at their first sign-in, at the sign-in
+  exchange, `/cookie/sign-in` and `/authorize`, once the admission hooks
+  admit them (B69). A hook that rejects stores nothing. `email_domains`
+  narrows it to verified emails in those domains.
+- A member who joins gets a random ID, `m-` and 12 base32 characters, as
+  their `sub` (B70), and their verified email in `metadata`.
+- `new_members.groups` may name only groups marked `assignable` (B71).
+  With `policy: store`, a group that's gone or no longer assignable refuses
+  every join until it's fixed, and the portal flags it.
+- `org_from_claim` reads a new member's `org` from an upstream claim the
+  identity provider controls (B72).
+- Joins are audited as `member_joined`. A refused join tells the client
+  "this user isn't a member", as before, and the audit line says why.
+- The member store protocol gains `join_member`: two first sign-ins at once
+  make one member. The admin UI's sign-in never makes one. The portal's
+  setup page shows the setting.
+- With access requests on too, joining comes first: a sign-in that
+  can't join is kept as an access request, one a hook rejects isn't, and
+  joining clears any request kept for that person.
+
 ## Unreleased: pins the user sets
 
 An agent's `authorization_details` used to come from the agent alone, so in

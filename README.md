@@ -470,6 +470,25 @@ apps where people sign up: seed it with `gatehouse-issuer members import
 people.yaml`, then manage it with the admin API. Clients, agents,
 audiences and OAuth scopes stay in the YAML either way.
 
+**Sign-up.** Without anything else, a user who signs in upstream but isn't
+a member is refused. With `membership: store`, `new_members:` lets them
+join at their first sign-in instead, on every sign-in path:
+
+```yaml
+membership: store
+new_members:
+  groups: [customers]            # only groups marked assignable: true
+  email_domains: [acme.com]      # optional: verified emails in these domains only
+  org_from_claim: org_id         # optional: a claim your identity provider sets
+```
+
+A member who joins gets a random ID (`m-7k2q5x4w3c6v`) as their `sub`, so
+switching identity providers later doesn't change it, and their verified
+email in `metadata`, so the portal shows who it is. Your admission hooks
+run first and see the member about to be made; one that rejects stores
+nothing. Each join is audited as `member_joined`. Admins still come from
+the YAML or the admin API: the portal's own sign-in never makes a member.
+
 **Policy in the store.** With `policy: store` as well, the resource
 catalog, groups and permission sets live in the store too, and admins edit
 them in the portal. Every save is a revision that records who made it and
@@ -703,6 +722,7 @@ Everything has a secure default; this is the full list.
 | `groups`, `permission_sets`, `members` | | who may do what; members have `id`, `sub_from_upstream`, `groups`, `org`, `metadata`; a group is a list of sets, or `{sets: [...], assignable: true}` |
 | `resources` | | the catalog: per resource `scopes`, `actions`, `fields`, `owner_field`, `org_field`, `description`; once it lists one, patterns must name what it has |
 | `membership` | `yaml` | `store` keeps members in the store, for the admin API |
+| `new_members` | off | with `membership: store`, users join at first sign-in: `groups` (assignable only), optional `email_domains` and `org_from_claim` |
 | `policy` | `yaml` | `store` keeps `resources`, `groups` and `permission_sets` in the store, edited in the admin portal; needs `membership: store` |
 | `schema_sources` | | databases whose schemas the portal and `policy schema` may read: `{postgres: <dsn>, schema}` or `{sqlite: <path>}` |
 | `tokens.access_seconds` | 300 | access-token lifetime |

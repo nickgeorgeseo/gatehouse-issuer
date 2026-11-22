@@ -13,12 +13,15 @@ permission_sets: {buyer-basic: ["order.own.read", "-order.own.read.cost", "order
 members:   [{id: alice, sub_from_upstream: firebase-uid-123, groups: [buyers], org: acme}]
 ```
 
+With ``membership: store``, ``new_members: {groups: [...], email_domains:
+[...], org_from_claim: ...}`` lets users join at their first sign-in.
+
 Everything else has a secure default. Relative paths are relative to the
 config file. With ``--dev``, the default key file and SQLite store live in
 ``<data_dir>/dev/``, so nothing dev mode generated (its signing key, sessions
 begun with the fake identity provider's tokens) is used outside it. The
 directory sections (``audiences``, ``clients``,
-``agents``, ``groups``, ``permission_sets``, ``members``) reload when the
+``agents``, ``groups``, ``permission_sets``, ``members``, ``new_members``) reload when the
 file changes; the rest needs a restart.
 """
 
@@ -62,7 +65,7 @@ __all__ = [
 
 DIRECTORY_KEYS = (
     "audiences", "clients", "agents", "groups", "permission_sets", "members", "scopes", "client_metadata", "authorize",
-    "membership", "policy", "resources",
+    "membership", "policy", "resources", "new_members",
 )
 TOP_KEYS = (
     "issuer", "data_dir", "keys", "store", "tokens", "upstream", "admission", "audit",

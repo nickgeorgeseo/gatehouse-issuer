@@ -136,6 +136,18 @@ def test_members(store):
     assert members.delete_member("alice") and members.member("alice") is None
 
 
+def test_joining_makes_one_member_per_upstream_subject(store):
+    """Two first sign-ins at once (B69): the second gets the first's member."""
+    members = store.member_store
+    first = Member("m-aaaaaaaaaaaa", "fb-zoe", ("buyers",), "acme", {"email": "zoe@example.com"})
+    assert members.join_member(first, now=NOW) == first
+    late = Member("m-bbbbbbbbbbbb", "fb-zoe", ("admins",), None)
+    assert members.join_member(late, now=NOW) == first and members.member("m-bbbbbbbbbbbb") is None
+    with pytest.raises(ValueError, match="ID is taken"):
+        members.join_member(Member("m-aaaaaaaaaaaa", "fb-yan", (), None), now=NOW)
+    assert members.member_by_upstream("fb-yan") is None and len(members.members()) == 1
+
+
 def test_policy_revisions(store):
     """policy: store (B54): every save a revision, compare-and-swap, the newest kept."""
     from gatehouse_issuer.server.store import POLICY_REVISIONS_KEPT, PolicyConflict

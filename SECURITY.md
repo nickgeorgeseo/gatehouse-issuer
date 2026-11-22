@@ -45,7 +45,12 @@ the reasons [`spec/tokens.md`](spec/tokens.md) gives. Both languages pass
 - **Sign-in:** the upstream ID token's signature against the provider's
   JWKS (asymmetric algorithms only), `iss`, `aud` (and `azp`), `exp`,
   `iat`, a usable `sub`, and for Firebase a past `auth_time`. Then that
-  `sub` must map to a member, and every admission hook must admit.
+  `sub` must map to a member, and every admission hook must admit. With
+  `new_members:`, a `sub` that maps to no member may join instead: only
+  with a verified email in `email_domains` when that's set, only into
+  groups still marked `assignable`, and only once the hooks admit the
+  member about to be made. Two first sign-ins at once make one member.
+  The admin UI's sign-in never makes one.
 - **Refresh:** the refresh token exists, belongs to the client presenting
   it, its session is live, and it hasn't been used before (see
   [refresh tokens](#refresh-tokens)). The member must still exist, and the
@@ -222,6 +227,7 @@ transaction with a 5 s statement timeout; a SQLite file is opened with
 | **The key file and its host** | The private signing key is in `keys.json` (mode 0600, refused if others can read it). Whoever reads it can mint any token. | Mount it as a secret, or keep the key in Cloud KMS (`keys.gcp_kms`), where it never leaves the KMS. Other KMSs fit the `KeyBackend` protocol. |
 | **An agent's or service's private key** | Whoever holds it can act as that client, within its ceiling or groups. | Keep it in the agent's own secret store, rotate it by changing the JWK in the config, and keep ceilings narrow. |
 | **A pin the agent chooses** | An agent's own `authorization_details` say what the agent decided; in an agent a model drives, a prompt-injected decision included. Such a pin limits a token that leaks, not the agent. | Put what the user must choose under the agent's `needs_user_pin`, so it needs a pin the user's front end made at refresh, and keep mcp-gatehouse's approval on destructive tools. |
+| **Who may join** (`new_members:`) | Whoever the upstream signs in becomes a member with `new_members.groups`: with open sign-up at the provider, anyone. Their `org` is whatever the provider puts in `org_from_claim`, and `org` scope reaches every record in that org. | Give those groups `own`-scoped permissions only; add `email_domains` (verified emails only) for a B2B app; name an org claim the provider sets and the user can't (never a profile field); add the rules your app needs as admission hooks. |
 | **The front end's refresh token** | A user's pin is whatever the holder of the session's refresh token asks for at refresh. The agent never holds it, so it can't make one. | Keep the refresh token in the front end only, never with the task you hand the agent; pin from what the user actually picked. |
 | **The validator's own code** | `permits()` decides "own" and "org" from the record your loader returned. A loader that reads the wrong row is enforced faithfully. | Load through the database's own access control, as mcp-gatehouse's `examples/orders_postgres.py` does. |
 | **Field filtering** | `fields_allowed` and `redact` remove fields only where a tool calls them. A tool that forgets shows every field the token didn't explicitly deny (a field nobody granted never opens a call, though: a call needs a grant covering every field). | Return records through `redact()` in every tool that returns one, and test it. |

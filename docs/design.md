@@ -579,3 +579,27 @@ Defaults set on 2026-11-21 to build B65 to B68, named so they can be objected to
 - The cut is a denial added to the ceiling. Minting simplifies `perms`, which drops the grants a denial covers and then the denial itself, so the agent's token just lacks those patterns, and `permits()` says there's no grant. The issuer's audit line is where the cut is named.
 - A token response that carries `authorization_details`, from a refresh or an agent's exchange, returns them as granted (RFC 9396 §7).
 - The issuer's audit line for a refresh records the entries; the line for an agent's exchange records them, with `pinned_by` `user` or `agent`, and names the patterns `needs_user_pin` cut.
+
+## Sign-up decisions
+
+Decided by Nick on 2026-11-21, after a review found that admitting each user by hand was the biggest step in fitting the issuer to an app with self-signup, and as binding as the tables above. The numbering continues from B68. They widen B3: a user signed in upstream with no member entry is still refused, unless `new_members:` is set.
+
+| # | Question | Decision |
+|---|---|---|
+| B69 | Who may become a member at first sign-in | **Anyone the upstream signs in, once the admission hooks admit them**, with `membership: store` and a `new_members:` section. Nothing is stored when a hook rejects. An optional `email_domains:` list narrows it to users whose upstream says `email_verified: true` for an email in one of those domains. Rejected: requiring a domain list (it rules out consumer sign-up). |
+| B70 | The member ID of someone who joined | **Random, from the issuer:** `m-` and 12 lower-case base32 characters (60 bits). B2 holds: switching identity providers doesn't change their `sub`. Rejected: the upstream `sub` as-is (breaks B2); their email (emails change, and it would put personal data in every token and log line). |
+| B71 | Which groups a member who joined gets | **`new_members.groups`, and only groups marked `assignable`**, the admin API's rule (B19), so a typo can't make every stranger who signs up an admin. With `policy: yaml` it's checked when the config loads. With `policy: store` it's checked at every join: a group that's gone or no longer assignable refuses every join until it's fixed (fail closed), and the portal flags it. Rejected: any group. |
+| B72 | Where their `org` comes from | **A claim the deployer names**, `new_members.org_from_claim: org_id`, which must be one the identity provider controls (an Auth0 Organizations `org_id`, a Firebase custom claim set by your backend, Entra's `tid`). With the claim missing, the member has no org. Rejected: a map of email domains to orgs; no org until an admin sets one. |
+
+Defaults set on 2026-11-21 to build B69 to B72, named so they can be objected to:
+
+- `new_members:` needs `membership: store`, since a member who joins is written to the store. `groups:` is required and may be empty, for a member who gets no permissions until an admin adds groups.
+- Joining happens on every sign-in path: the sign-in exchange, `/cookie/sign-in` and `/authorize`. It never happens at the admin UI's sign-in (`gatehouse-issuer-admin`): admins are added by hand.
+- The hooks run with stage `login` and the member about to be created (its ID, groups and org). The `admission_rejected` line for one they reject has no `sub`, since that ID never existed.
+- A verified email (`email_verified` is the boolean `true`) is copied into the member's `metadata` as `email`, so the portal shows who a random ID belongs to. Nothing else from the upstream is stored with the member.
+- `email_domains` matches the part after the last `@`, lower-cased, exactly: a subdomain needs its own entry.
+- `org_from_claim`: a value that isn't a non-empty string of at most 128 characters refuses the join, rather than joining with no org.
+- Two first sign-ins at once for one upstream subject make one member: the store creates a member only when no member has that subject, and both sign-ins get the one that won. The store protocol gains `join_member` for it.
+- A join is audited as `member_joined`, with the new `sub`, the client and the grant.
+- A refused join looks the same to the client as before ("this user isn't a member"); the audit line says why (a hook, an unverified email, a domain, a group).
+- With `access_requests: true` as well (B58 to B64), joining comes first (decided by Nick on 2026-11-23, when the two were merged). A sign-in that neither matches a member nor joins (no `new_members:`, or a join refused for its email, domain, org claim or groups) is B3's refusal, and is kept as an access request. One the hooks reject isn't kept, so an admin can't approve someone past a hook. A join deletes any request kept for that upstream subject, as saving a member through the API or the portal does.

@@ -385,12 +385,18 @@ def admin_ui_routes(issuer: Issuer, *, limit: Callable[[Request], Response | Non
             for name, ps in sorted(d.permission_sets.items())])
         cm = d.client_metadata
         metadata = ("<p>Off.</p>" if not cm.enabled else f"<p>On for {codes(sorted(cm.audiences))}.</p>")
+        nm = d.new_members
+        joining = ("<p>Off: a user who isn't a member is refused.</p>" if nm is None else table(["Setting", "Value"], [
+            ("Groups", codes(list(nm.groups)) if nm.groups else "none"),
+            ("Email domains", codes(sorted(nm.email_domains)) if nm.email_domains else "any, or no email"),
+            ("Org from claim", code(nm.org_from_claim) if nm.org_from_claim else "none: no org")]))
         source = "the store (policy: store)" if view.in_store else "the YAML"
         warnings = "".join(f"<p class=warn>{e(w)}</p>" for w in view.warnings)
         body = (f"<h1>Clients &amp; agents</h1><p class=lead>From the YAML, read-only here. Groups and permission sets "
                 f"come from {e(source)}; permission-set version {code(d.permission_set_document[0])}.</p>{warnings}"
                 + card(audiences, "Audiences") + card(clients, "Clients") + card(agents, "Agents")
                 + card(scopes, "OAuth scopes") + card(metadata, "Clients with a metadata document")
+                + card(joining, "New members at sign-in")
                 + card(groups, "Groups") + card(sets, "Permission sets"))
         return ui.render(caller, "Clients & agents", body, current="policy")
 

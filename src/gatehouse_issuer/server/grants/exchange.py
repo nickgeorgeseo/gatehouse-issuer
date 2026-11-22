@@ -2,9 +2,9 @@
 
 **Sign-in.** A public client sends the user's upstream ID token
 (``subject_token_type`` ``...:id_token``) and the ``resource`` it wants a
-token for. The issuer checks the ID token, maps it to a member, runs the
-admission hooks, starts a session, and returns an access token and a
-refresh token.
+token for. The issuer checks the ID token, maps it to a member (or, with
+``new_members:``, makes one, decision B69), runs the admission hooks,
+starts a session, and returns an access token and a refresh token.
 
 **An agent acting for the user.** An agent backend sends the user's access
 token (``...:access_token``), which must have been issued for the agent's
@@ -30,9 +30,9 @@ from typing import TYPE_CHECKING, Any
 from ...claims import agent_subject
 from ...permissions import PermissionSet
 from ...validator import InvalidToken
-from ..access_requests import note_refusal, profile
-from ..admission import Reject, run_hooks
-from ..errors import access_denied, invalid_client, invalid_grant, invalid_request, unauthorized_client
+from ..access_requests import profile
+from ..errors import OAuthError, invalid_client, invalid_grant, invalid_request, unauthorized_client
+from ..joining import sign_in_member
 from ..membership import RESERVED_CLIENT_IDS, PublicClient
 from ..upstream import UpstreamRejected
 from ..permsets import PermsBasis
@@ -89,23 +89,17 @@ class TokenExchangeGrant:
         except UpstreamRejected as exc:
             raise invalid_grant(f"the ID token was refused: {exc.reason}").with_audit(**audit) from None
 
-        member = directory.member_by_upstream(identity.subject)
-        if member is None:
-            # Refused as B3 says, and kept for an admin to approve (B58 to B64).
-            await note_refusal(issuer, upstream_issuer=identity.issuer, upstream_subject=identity.subject,
-                               details=profile(identity.claims), client_id=client_id)
-            raise access_denied("this user isn't a member", audit_reason="no membership").with_audit(**audit)
-        audit["sub"] = member.id
-
         stored = {"iss": identity.issuer, "sub": identity.subject}
         for name in issuer.config.upstream.session_claims:
             if name in identity.claims:
                 stored[name] = identity.claims[name]
-        outcome = await run_hooks(issuer.hooks, stored, member, "login")
-        if isinstance(outcome, Reject):
-            issuer.record("admission_rejected", outcome="refused", reason=outcome.reason, grant="id_token",
-                          sub=member.id, client_id=client_id)
-            raise access_denied(outcome.reason).with_audit(recorded=True)
+        try:
+            member = await sign_in_member(issuer, identity.subject, claims=identity.claims, hook_claims=stored,
+                                          grant="id_token", client_id=client_id,
+                                          upstream_issuer=identity.issuer, profile=profile(identity.claims))
+        except OAuthError as exc:
+            raise (exc if exc.recorded else exc.with_audit(**audit)) from None
+        audit["sub"] = member.id
 
         perms = directory.permissions_for(member.groups)
         now = issuer.now()
