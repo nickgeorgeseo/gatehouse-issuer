@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: the README, here and on PyPI
+
+- **The README is an onboarding path:** the pitch, the quickstart, agents,
+  MCP clients and permissions, then a glossary and the eight files to read
+  first when reviewing for security. Going to production, administering it,
+  embedding it, and the configuration and endpoint tables move to
+  `docs/production.md`, `docs/admin.md`, `docs/embedding.md` and
+  `docs/reference.md`. Quickstart step 3 prints what the issuer answered
+  when no token comes back.
+- **The README on PyPI** (B73): its links and its explainer are GitHub URLs
+  in the package description, so they work there; README.md keeps them
+  relative. Building now needs `hatch-fancy-pypi-readme`, which pip fetches
+  as it does `hatchling`.
+
 ## Unreleased: a test for every behaviour
 
 A pass before 0.1.0 that gave every behaviour a test (Python branch coverage

@@ -204,6 +204,19 @@ jobs:
                      if f"gatehouse_issuer/spec/{n}" not in names]
           print(wheel, "is missing" if missing else "has the spec", *missing)
           sys.exit(1 if missing else 0)
+      # B73: PyPI can't follow a relative link, so pyproject.toml makes
+      # README.md's absolute in the description. One it doesn't catch fails here.
+      - name: The PyPI description has no relative links
+        shell: python
+        run: |
+          import email, glob, re, sys, zipfile
+          (wheel,) = glob.glob("dist/*.whl")
+          z = zipfile.ZipFile(wheel)
+          (metadata,) = [n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
+          description = email.message_from_bytes(z.read(metadata)).get_payload(decode=True).decode()
+          relative = re.findall(r'\]\((?![a-z]+:|#)[^)\s]+\)|src="(?![a-z]+:)[^"]+"', description)
+          print(wheel, "has relative links:" if relative else "has no relative links", *relative)
+          sys.exit(1 if relative else 0)
       - run: ls -l dist
 
   docker:

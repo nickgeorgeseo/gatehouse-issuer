@@ -603,3 +603,11 @@ Defaults set on 2026-11-21 to build B69 to B72, named so they can be objected to
 - A join is audited as `member_joined`, with the new `sub`, the client and the grant.
 - A refused join looks the same to the client as before ("this user isn't a member"); the audit line says why (a hook, an unverified email, a domain, a group).
 - With `access_requests: true` as well (B58 to B64), joining comes first (decided by Nick on 2026-11-23, when the two were merged). A sign-in that neither matches a member nor joins (no `new_members:`, or a join refused for its email, domain, org claim or groups) is B3's refusal, and is kept as an access request. One the hooks reject isn't kept, so an admin can't approve someone past a hook. A join deletes any request kept for that upstream subject, as saving a member through the API or the portal does.
+
+## Release decisions
+
+Decided by Nick on 2026-11-22, preparing 0.1.0, and as binding as the tables above. The numbering continues from B72.
+
+| # | Question | Decision |
+|---|---|---|
+| B73 | The README's links and images on PyPI, which can't follow a relative one | **Made absolute at build, pointing at `main`.** README.md keeps its relative links, which work on GitHub, on a branch and in a clone. `hatch-fancy-pypi-readme`, a build-only dependency, rewrites them in the description PyPI shows: images to `raw.githubusercontent.com/…/main/`, other files to `github.com/…/blob/main/`, with `#anchors` left alone. CI fails a wheel whose description still has a relative link or image. They resolve once the repository is public. Rejected: a build hook of our own (code to keep for what the plugin does); absolute links in README.md (on GitHub they'd open `main` even from a branch or a fork); links to the release tag (they'd 404 until it's pushed, and every release would have to be tagged `v<version>`). |
