@@ -701,9 +701,38 @@ def test_dev_token_says_when_something_that_isnt_http_is_on_the_port(capsys, tmp
     def banner():
         conn, _ = listener.accept()
         with conn:
+            conn.recv(65536)  # the whole request first, so the client reads the banner rather than a reset
             conn.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
+            while conn.recv(65536):  # and keep the line open until the client hangs up
+                pass
 
     threading.Thread(target=banner, daemon=True).start()
+    try:
+        code, out, err = served.token(capsys, "alice@dev")
+    finally:
+        listener.close()
+    assert code == 1 and out == ""
+    assert err == f"gatehouse-issuer: {served.url} didn't answer like the issuer; something else seems to be on that port\n"
+
+
+def test_dev_token_says_when_something_on_the_port_drops_the_connection(capsys, tmp_path, no_env):
+    """A reset means something took the connection: not "nothing answered"."""
+    import socket
+    import struct
+    import threading
+
+    served = DevServed(capsys, tmp_path)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", served.port))
+    listener.listen()
+
+    def reset():
+        conn, _ = listener.accept()
+        conn.recv(65536)
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # close with a RST
+        conn.close()
+
+    threading.Thread(target=reset, daemon=True).start()
     try:
         code, out, err = served.token(capsys, "alice@dev")
     finally:

@@ -430,7 +430,10 @@ def _dev_token(args: argparse.Namespace, config, id_token: str) -> int:
         return _fail(f"the issuer refused: {exc.error}" + (f": {exc.description}" if exc.description else ""))
     except (http.client.HTTPException, ValueError, KeyError, TypeError):
         return _fail(f"{url} didn't answer like the issuer; something else seems to be on that port")
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError) as exc:
+        if isinstance(getattr(exc, "reason", exc), (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            # Something took the connection and dropped it: not the issuer, but not nothing either.
+            return _fail(f"{url} didn't answer like the issuer; something else seems to be on that port")
         return _fail(f"nothing answered at {url}; is `gatehouse-issuer serve --dev` running?")
     print(pair.access_token)
     return 0
