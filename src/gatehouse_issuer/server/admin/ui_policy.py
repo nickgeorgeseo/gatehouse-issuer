@@ -21,7 +21,7 @@ from starlette.routing import Route
 
 from ...permissions import SCOPES, MalformedPermission, Pattern, PermissionSet, is_name
 from ..policy import MAX_DESCRIPTION, Named, Policy, Resource, describe_changes, parse_policy, shown
-from ..schema_import import Proposal, SchemaReadError, merged, propose, read_tables
+from ..schema_import import Proposal, SchemaReadError, merged, propose, read_tables, unimported
 from ..values import ConfigError
 from .caller import Caller, Refused
 from .ui_pages import (ago, badge, button, card, checkboxes, code, codes, confirm, e, redirect, select, table,
@@ -222,11 +222,17 @@ def routes(ui: Ui) -> list[Route]:
         except SchemaReadError as exc:
             raise Refused(502, "schema_unreadable", str(exc)) from None
         proposals = propose(tables, view.policy.catalog)
+        left_out = unimported(tables, view.policy.catalog)
         parts.append(f"<p>From {code(chosen)}: {e(source.describe())}. {len(proposals)} table"
                      f"{'s' if len(proposals) != 1 else ''}. Untick what you don't want; names, actions and the "
                      "fields that decide own and org can be changed here, the rest afterwards.</p>")
+        if left_out:
+            parts.append(card("<p>Not imported: add these by hand under Resources if you need them.</p>"
+                              + table(["Table", "Why"], [(code(t), e(why)) for t, why in left_out]),
+                              "Tables left out"))
         if not proposals:
-            parts.append(card("<p class=muted>No tables or views this role can see.</p>"))
+            if not left_out:
+                parts.append(card("<p class=muted>No tables or views this role can see.</p>"))
             return ui.render(caller, "Import", "".join(parts), current="resources")
         used = view.policy.named(c for _, c in issuer.base_directory.ceilings())
         rows = [proposal_row(i, p, used) for i, p in enumerate(proposals)]

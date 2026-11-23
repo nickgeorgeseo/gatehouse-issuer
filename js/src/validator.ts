@@ -145,6 +145,8 @@ export class TokenValidator {
     if (!Number.isSafeInteger(maxTokenBytes) || maxTokenBytes <= 0) throw new ConfigurationError("maxTokenBytes must be a positive whole number");
     this.maxTokenBytes = maxTokenBytes;
     this.clock = options.clock ?? systemClock;
+    // Left out means the issuer's own JWKS; an empty string is a mistake, not that.
+    if (options.jwksUrl === "") throw new ConfigurationError("jwksUrl is empty");
     this.keys = options.keys ?? new JwksCache(options.jwksUrl ?? issuerUrl(this.issuer, JWKS_PATH), { clock: this.clock });
     this.sets = options.permissionSets ?? null;
     const revocations = options.revocations ?? null;

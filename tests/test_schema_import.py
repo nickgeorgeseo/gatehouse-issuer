@@ -11,7 +11,7 @@ from gatehouse_issuer.server import ConfigError, parse_config
 from gatehouse_issuer.keys import generate_es256
 from gatehouse_issuer.server.policy import Catalog, Named, parse_policy
 from gatehouse_issuer.server.schema_import import (SchemaReadError, SchemaSource, Table, merged, parse_schema_sources,
-                                                   propose, read_tables, singular, snake)
+                                                   propose, read_tables, singular, snake, unimported)
 
 from .server_support import POSTGRES, base_config
 
@@ -99,6 +99,20 @@ def test_two_tables_never_share_a_name():
     tables = [Table("orders", False, (("id", "int"),)), Table("order", False, (("id", "int"),))]
     names = [p.name for p in propose(tables, Catalog())]
     assert names == ["order", "order_record"]
+    assert unimported(tables, Catalog()) == []
+
+
+def test_the_tables_it_cant_name_are_listed_with_why():
+    """A table left out is said, so the import isn't taken for the whole database (B77)."""
+    cols = (("id", "int"),)
+    tables = [Table(n, False, cols) for n in ("注文", "---", "orders", "Orders", "ORDERS", "Orders_", "session")]
+    assert [(p.table, p.name) for p in propose(tables, Catalog())] == [
+        ("orders", "order"), ("Orders", "orders"), ("ORDERS", "orders_record"), ("session", "session_record")]
+    assert unimported(tables, Catalog()) == [
+        ("注文", "no a-z or 0-9 in its name to make a resource name from"),
+        ("---", "no a-z or 0-9 in its name to make a resource name from"),
+        ("Orders_", "order, orders, orders_record are all taken"),
+    ]
 
 
 def test_an_existing_resource_only_gains(shop):

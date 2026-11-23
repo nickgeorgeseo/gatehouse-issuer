@@ -38,31 +38,51 @@ def _spec_reasons():
 REASONS = _spec_reasons()
 
 
+class _Broken(Exception):
+    """An error none of this package's own: what a source of the deployer's own might raise."""
+
+
+class _Failing:
+    """A key or permission-set source that fails with a :class:`_Broken` (``source_error``)."""
+
+    def get(self, _):
+        raise _Broken("the source fell over")
+
+    async def aget(self, _):
+        raise _Broken("the source fell over")
+
+
 def _revocations(settings):
     if "revocation_list" not in settings:
         return None
     text = settings["revocation_list"]
+    broken = settings.get("source_error")
 
     def fetch(url, timeout, max_bytes):
+        if broken == "revocation_fetch":
+            raise _Broken("the fetcher fell over")
         if text is None:
             raise OSError("the issuer couldn't be reached")
         return text.encode("utf-8")
 
-    return RevocationList(settings["issuer"], keys=StaticKeys(VECTORS["jwks"]), fetch=fetch,
+    keys = _Failing() if broken == "revocation_keys" else StaticKeys(VECTORS["jwks"])
+    return RevocationList(settings["issuer"], keys=keys, fetch=fetch,
                           clock=lambda: settings["now"], max_stale=settings.get("revocation_max_stale", 30))
 
 
 def _validator(case):
     settings = {**VECTORS["validator"], **case.get("validator", {})}
+    broken = settings.get("source_error")
+    assert broken in {None, "keys", "permission_sets", "revocation_fetch", "revocation_keys"}
     return TokenValidator(
         settings["issuer"],
         settings["audience"],
-        keys=StaticKeys(VECTORS["jwks"]),
+        keys=_Failing() if broken == "keys" else StaticKeys(VECTORS["jwks"]),
         leeway=settings["leeway"],
         dev=settings["dev"],
         max_token_bytes=settings["max_token_bytes"],
         clock=lambda: settings["now"],
-        permission_sets=StaticPermissionSets(VECTORS["permission_sets"]),
+        permission_sets=_Failing() if broken == "permission_sets" else StaticPermissionSets(VECTORS["permission_sets"]),
         revocations=_revocations(settings),
     )
 
@@ -123,6 +143,9 @@ def test_vector(case):
             validator.verify(case["token"])
         assert info.value.reason == case["reason"], case["note"]
         assert case["token"] == "" or case["token"] not in info.value.reason
+        if "source_error" in case.get("validator", {}):
+            # Refused, and chained to what the source raised, so it can be debugged.
+            assert isinstance(info.value.__cause__, _Broken) or isinstance(info.value.__cause__.__cause__, _Broken)
     else:
         verified = validator.verify(case["token"])
         fields = _fields(verified)

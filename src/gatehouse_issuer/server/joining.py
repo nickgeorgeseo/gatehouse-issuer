@@ -120,6 +120,8 @@ async def _join(issuer: Issuer, candidate: Member, *, grant: str, client_id: str
     assert store is not None
     for _ in range(3):
         try:
+            if candidate.id in issuer.directory.service_client_ids():  # a client's sub (B74)
+                raise ValueError("that member ID is taken")
             member = await issuer.db(store.join_member, candidate, now=issuer.now())
             break
         except ValueError:  # its random ID is taken: 60 bits, so all but never

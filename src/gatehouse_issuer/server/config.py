@@ -488,12 +488,19 @@ def parse_config(raw: Any, *, base_dir: Path, dev: bool = False, source: Path | 
     parsed_limits = {}
     for key in ("per_ip", "per_client"):
         if key in limits:
-            entry = mapping(limits[key], f"rate_limits.{key}")
-            only(entry, {"per_minute", "burst"}, f"rate_limits.{key}")
-            try:
-                parsed_limits[key] = Limit(float(entry.get("per_minute", 0)), int(entry.get("burst", 0)))
-            except (TypeError, ValueError) as exc:
-                raise ConfigError(f"rate_limits.{key}: {exc}") from None
+            where = f"rate_limits.{key}"
+            entry = mapping(limits[key], where)
+            only(entry, {"per_minute", "burst"}, where)
+            for field in ("per_minute", "burst"):
+                if field not in entry:
+                    raise ConfigError(f"{where}.{field} is required")
+            per_minute, burst = entry["per_minute"], entry["burst"]
+            # As strict as the rest of the config: no "5", no 2.7, no true (B78).
+            if type(per_minute) not in (int, float) or not per_minute > 0 or per_minute == float("inf"):
+                raise ConfigError(f"{where}.per_minute must be a positive number of requests a minute")
+            if type(burst) is not int or burst < 1:
+                raise ConfigError(f"{where}.burst must be a whole number, at least 1")
+            parsed_limits[key] = Limit(float(per_minute), burst)
     rate_limits = RateLimits(**parsed_limits)
 
     proxies = []
@@ -572,6 +579,8 @@ class ConfigSource:
         self._lock = threading.Lock()
         self._last_check = time.monotonic()
         self._stamp = self._stat()
+        self.check: Callable[[Directory], str | None] | None = None
+        """Run on each reloaded directory: a reason refuses the reload (B74)."""
 
     def _stat(self) -> tuple[int, int] | None:
         if self.config.source is None:
@@ -612,6 +621,13 @@ class ConfigSource:
                                  f"{reason}\n")
                 if self._on_error:
                     self._on_error(reason)
+                return self._directory
+            problem = self.check(fresh.directory) if self.check else None
+            if problem:
+                sys.stderr.write(f"gatehouse-issuer: config reload refused, keeping the last good directory: "
+                                 f"{problem}\n")
+                if self._on_error:
+                    self._on_error(problem)
                 return self._directory
             changed = [k for k in TOP_KEYS if k not in DIRECTORY_KEYS and _settings(fresh, k) != _settings(self.config, k)]
             if changed:

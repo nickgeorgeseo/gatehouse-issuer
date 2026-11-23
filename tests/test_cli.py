@@ -412,6 +412,23 @@ def test_policy_schema_reads_against_the_stored_catalog(capsys, tmp_path):
     assert "order" in yaml.safe_load(out)["resources"]
 
 
+def test_policy_schema_says_what_it_left_out(capsys, tmp_path):
+    import sqlite3
+
+    shop = tmp_path / "shop.db"
+    with sqlite3.connect(shop) as db:
+        db.executescript('create table orders (id integer, "é" text); create table "注文" (id integer);')
+    raw = base_config(generate_es256(), generate_es256())
+    raw["schema_sources"] = {"shop": {"sqlite": str(shop)}}
+    path = tmp_path / "issuer.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    code, out, _ = run(capsys, "policy", "schema", "shop", "--config", str(path))
+    assert code == 0
+    assert "#   table 注文: no a-z or 0-9 in its name to make a resource name from\n" in out
+    assert "#   from orders, the column(s) é: not a usable field name\n" in out
+    assert list(yaml.safe_load(out)["resources"]) == ["order"], "the comments leave it pasteable"
+
+
 def test_policy_schema_on_a_source_that_cant_be_read(capsys, tmp_path):
     raw = base_config(generate_es256(), generate_es256())
     raw["schema_sources"] = {"shop": {"sqlite": "shop.db"}}
@@ -437,7 +454,7 @@ def test_dev_id_token_claims_that_arent_json_are_strings(capsys, tmp_path):
 
 
 def test_a_dev_id_token_signs_alice_in_as_the_quickstart_says(capsys, tmp_path):
-    """README steps 2 and 3, end to end: serve --dev, dev id-token, then /token."""
+    """The README's "What these did", end to end: serve --dev, dev id-token, then /token."""
     from starlette.testclient import TestClient
 
     from gatehouse_issuer.server import build_issuer, create_app, load_config
@@ -498,3 +515,274 @@ def test_a_path_it_cant_write_is_one_line_not_a_traceback(capsys, tmp_path):
     assert code == 1
     assert err.startswith("gatehouse-issuer: No such file or directory: ") and str(tmp_path / "missing") in err
     assert "Traceback" not in err and err.count("\n") == 1
+
+
+# --- init and dev token: the quickstart's commands ---------------------------------------------------------------
+
+
+def test_init_writes_the_quickstart_config_and_it_loads_in_dev_mode(capsys, tmp_path, monkeypatch, no_env):
+    from gatehouse_issuer.server import load_config
+    from gatehouse_issuer.server.cli import QUICKSTART_CONFIG
+
+    monkeypatch.chdir(tmp_path)
+    code, out, err = run(capsys, "init")
+    assert code == 0 and err == ""
+    assert out == ("wrote issuer.yaml: an issuer at http://localhost:8000 with the fake IdP, one client (web) and "
+                   "one member (alice@dev)\nnext, to run it: gatehouse-issuer serve --dev\n")
+    assert (tmp_path / "issuer.yaml").read_text() == QUICKSTART_CONFIG
+    config = load_config(tmp_path / "issuer.yaml", dev=True)
+    d = config.directory
+    assert config.issuer == "http://localhost:8000" and config.upstream.kind == "dev"
+    assert set(d.clients) == {"web"} and d.audiences == {"http://localhost:9000/mcp"}
+    assert d.members["alice"].upstream_subject == "alice@dev"
+
+
+def test_the_readme_quickstart_config_is_the_one_init_writes():
+    """The README shows the config init writes; the two must not drift."""
+    from pathlib import Path
+
+    from gatehouse_issuer.server.cli import QUICKSTART_CONFIG
+
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    blocks = [b.split("```", 1)[0] for b in readme.split("```yaml\n")[1:]]
+    assert QUICKSTART_CONFIG in blocks
+
+
+def test_init_takes_a_port_and_a_path_and_names_them_in_the_next_command(capsys, tmp_path, monkeypatch, no_env):
+    from gatehouse_issuer.server import load_config
+
+    monkeypatch.chdir(tmp_path)
+    code, out, _ = run(capsys, "init", "--port", "8765", "--config", "dev.yaml")
+    assert code == 0 and out.endswith("next, to run it: gatehouse-issuer serve --config dev.yaml --port 8765 --dev\n")
+    config = load_config(tmp_path / "dev.yaml", dev=True)
+    assert config.issuer == "http://localhost:8765"
+    assert config.directory.audiences == {"http://localhost:9000/mcp"}, "the MCP server's port stays"
+    monkeypatch.setenv("GATEHOUSE_ISSUER_CONFIG", "dev2.yaml")
+    code, out, _ = run(capsys, "init")
+    assert code == 0 and out.endswith("next, to run it: gatehouse-issuer serve --dev\n"), "serve reads it from there too"
+
+
+def test_init_never_overwrites_a_file(capsys, tmp_path):
+    path = tmp_path / "issuer.yaml"
+    path.write_text("issuer: mine\n")
+    code, out, err = run(capsys, "init", "--config", str(path))
+    assert code == 1 and out == ""
+    assert err == f"gatehouse-issuer: {path} exists; not overwriting it\n"
+    assert path.read_text() == "issuer: mine\n"
+
+
+def test_init_refuses_a_port_that_isnt_one(capsys, tmp_path):
+    code, _, err = run(capsys, "init", "--port", "0", "--config", str(tmp_path / "issuer.yaml"))
+    assert code == 2 and err == "gatehouse-issuer: --port 0 isn't a port (1 to 65535)\n"
+    assert not (tmp_path / "issuer.yaml").exists()
+
+
+class DevServed:
+    """``init`` then ``serve --dev`` on a free port, over real HTTP; the audit
+    lines collect in ``audit`` instead of stdout."""
+
+    def __init__(self, capsys, tmp_path, edit=None):
+        from examples.support import free_port
+
+        self.capsys = capsys
+        self.port = free_port()
+        self.url = f"http://localhost:{self.port}"
+        self.path = tmp_path / "issuer.yaml"
+        assert run(capsys, "init", "--port", str(self.port), "--config", str(self.path))[0] == 0
+        if edit is not None:
+            raw = yaml.safe_load(self.path.read_text())
+            edit(raw)
+            self.path.write_text(yaml.safe_dump(raw))
+        self.audit: list[dict] = []
+
+    def __enter__(self):
+        from examples.support import Background
+        from gatehouse_issuer.server import build_issuer, create_app, load_config
+        from gatehouse_issuer.server.audit import CallableSink
+
+        issuer = build_issuer(load_config(self.path, dev=True), audit=CallableSink(self.audit.append))
+        self._server = Background(create_app(issuer), self.port)
+        self._server.__enter__()
+        self.capsys.readouterr()  # the server's DEV MODE banner, not the command's
+        return self
+
+    def __exit__(self, *exc):
+        self._server.__exit__(*exc)
+
+    def token(self, capsys, *argv):
+        return run(capsys, "dev", "token", *argv, "--config", str(self.path), "--dev")
+
+
+def test_dev_token_signs_in_at_the_running_issuer_and_prints_the_access_token_alone(capsys, tmp_path, no_env):
+    from gatehouse_issuer import TokenValidator
+
+    with DevServed(capsys, tmp_path) as served:
+        code, out, err = served.token(capsys, "alice@dev")
+        assert code == 0 and err == ""
+        token = out.removesuffix("\n")
+        assert "\n" not in token and "." in token, "the access token and nothing else, for $(...)"
+        verified = TokenValidator(served.url, "http://localhost:9000/mcp", dev=True).verify(token)
+        assert (verified.subject, verified.client_id, verified.perms.allows("order.own.cancel")) == ("alice", "web", True)
+        issued = [a for a in served.audit if a.get("event") == "token_issued"]
+        assert len(issued) == 1 and issued[0]["sub"] == "alice", "a real sign-in, audited by the issuer"
+        code, out, _ = run(capsys, "sessions", "list", "--config", str(served.path), "--dev")
+        assert code == 0 and " alice  via web " in out, "a real session, with a refresh token behind it"
+
+
+def test_dev_token_needs_dev(capsys, tmp_path):
+    with DevServed(capsys, tmp_path) as served:
+        code, out, err = run(capsys, "dev", "token", "alice@dev", "--config", str(served.path))
+    assert code == 2 and out == "" and err == "gatehouse-issuer: dev commands need --dev: they use the fake identity provider\n"
+    assert not served.audit
+
+
+def test_dev_token_needs_the_dev_upstream(capsys, config_path):
+    code, _, err = run(capsys, "dev", "token", "alice@dev", "--config", str(config_path), "--dev")
+    assert code == 2 and "the config's upstream isn't the dev upstream" in err
+
+
+def test_dev_token_says_when_nothing_answers(capsys, tmp_path, no_env):
+    served = DevServed(capsys, tmp_path)  # written, never served
+    code, out, err = served.token(capsys, "alice@dev")
+    assert code == 1 and out == ""
+    assert err == (f"gatehouse-issuer: nothing answered at {served.url}; is `gatehouse-issuer serve --dev` "
+                   "running?\n")
+
+
+def test_dev_token_passes_on_the_issuers_oauth_error(capsys, tmp_path, no_env):
+    with DevServed(capsys, tmp_path) as served:
+        code, out, err = served.token(capsys, "alice@dev", "--resource", "http://localhost:9999/other")
+        assert code == 1 and out == ""
+        assert err == ("gatehouse-issuer: the issuer refused: invalid_target: this client may not get tokens for "
+                       "that resource\n")
+        code, out, err = served.token(capsys, "mallory@dev")
+        assert code == 1 and out == "" and err.startswith("gatehouse-issuer: the issuer refused: ")
+        assert err.count("\n") == 1
+
+
+@pytest.mark.parametrize(("status", "body"), [(200, b"<html>my app</html>"), (404, b"<html>Not Found</html>"),
+                                              (404, b'{"detail": "Not Found"}'), (200, b'{"ok": true}')])
+def test_dev_token_says_when_something_else_is_on_the_port(capsys, tmp_path, no_env, status, body):
+    import http.server
+    import threading
+
+    served = DevServed(capsys, tmp_path)
+
+    class Other(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", served.port), Other)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        code, out, err = served.token(capsys, "alice@dev")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert code == 1 and out == "" and err.count("\n") == 1
+    assert err.startswith(f"gatehouse-issuer: {served.url} ") and err.endswith("something else seems to be on that port\n")
+
+
+def test_dev_token_says_when_something_that_isnt_http_is_on_the_port(capsys, tmp_path, no_env):
+    import socket
+    import threading
+
+    served = DevServed(capsys, tmp_path)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", served.port))
+    listener.listen()
+
+    def banner():
+        conn, _ = listener.accept()
+        with conn:
+            conn.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
+
+    threading.Thread(target=banner, daemon=True).start()
+    try:
+        code, out, err = served.token(capsys, "alice@dev")
+    finally:
+        listener.close()
+    assert code == 1 and out == ""
+    assert err == f"gatehouse-issuer: {served.url} didn't answer like the issuer; something else seems to be on that port\n"
+
+
+def two_clients(raw):
+    """A second public client with two audiences, and a service client, which never counts."""
+    raw["audiences"].append("http://localhost:9001/api")
+    raw["clients"]["app"] = {"type": "public", "audiences": ["http://localhost:9000/mcp", "http://localhost:9001/api"]}
+    raw["clients"]["billing"] = {"type": "service", "audiences": ["http://localhost:9001/api"],
+                                 "jwk": jwk_for(generate_es256())}
+
+
+def jwk_for(key):
+    from .server_support import jwk_for as made
+
+    return made(key)
+
+
+def test_dev_token_picks_the_client_and_audience_only_when_theres_one(capsys, tmp_path, no_env):
+    from gatehouse_issuer import TokenValidator
+
+    with DevServed(capsys, tmp_path, edit=two_clients) as served:
+        code, out, err = served.token(capsys, "alice@dev")
+        assert code == 1 and out == ""
+        assert err == "gatehouse-issuer: the config has 2 public clients (app, web); pick one with --client\n"
+        code, out, err = served.token(capsys, "alice@dev", "--client", "app")
+        assert code == 1 and err == ("gatehouse-issuer: the config has 2 audiences (http://localhost:9000/mcp, "
+                                     "http://localhost:9001/api); pick one with --resource\n")
+        assert not served.audit, "nothing reached the issuer"
+        code, out, _ = served.token(capsys, "alice@dev", "--client", "web")
+        assert code == 0
+        assert TokenValidator(served.url, "http://localhost:9000/mcp", dev=True).verify(out.strip()).client_id == "web"
+        code, out, _ = served.token(capsys, "alice@dev", "--client", "app", "--resource", "http://localhost:9001/api")
+        assert code == 0
+        token = TokenValidator(served.url, "http://localhost:9001/api", dev=True).verify(out.strip())
+        assert (token.subject, token.client_id) == ("alice", "app")
+
+
+# --- without the server extra ------------------------------------------------------------------
+
+
+def test_without_the_server_extra_the_command_says_what_to_install():
+    """The entry point is gatehouse_issuer._cli, so a bare install hears which extra it lacks."""
+    import subprocess
+    import sys
+
+    code = ("import sys; sys.modules['anyio'] = None\n"
+            "from gatehouse_issuer._cli import main; sys.exit(main(['--version']))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1, r.stderr
+    assert r.stderr == ("gatehouse-issuer: the command needs the server extra (anyio isn't installed): "
+                        "pip install 'gatehouse-issuer[server]'\n")
+
+
+def test_with_it_the_entry_point_is_the_cli(capsys):
+    from gatehouse_issuer import __version__
+    from gatehouse_issuer._cli import main
+
+    with pytest.raises(SystemExit):
+        main(["--version"])
+    assert __version__ in capsys.readouterr().out
+
+
+def test_a_missing_module_that_isnt_the_extras_is_raised(monkeypatch):
+    import builtins
+
+    from gatehouse_issuer import _cli
+
+    real = builtins.__import__
+
+    def fake(name, *args, **kwargs):
+        if name == "server.cli" or name.endswith("server.cli"):
+            raise ModuleNotFoundError("No module named 'mystery'", name="mystery")
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake)
+    with pytest.raises(ModuleNotFoundError, match="mystery"):
+        _cli.main([])

@@ -289,6 +289,11 @@ class Directory:
     def client(self, client_id: str) -> Client | None:
         return self.clients.get(client_id)
 
+    def service_client_ids(self) -> frozenset[str]:
+        """The IDs a ``client_credentials`` token carries as its ``sub``
+        (B9), which no member ID may also be (B74)."""
+        return frozenset(cid for cid, c in self.clients.items() if isinstance(c, ServiceClient))
+
     def agent(self, agent_id: str) -> Agent | None:
         return self.agents.get(agent_id)
 
@@ -614,6 +619,9 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
             raise ConfigError(f"{where}.org must be a non-empty string")
         if member_id in members:
             raise ConfigError(f"{where}: member ID {member_id!r} is used twice")
+        if isinstance(clients.get(member_id), ServiceClient):
+            raise ConfigError(f"{where}: member ID {member_id!r} is a service client's ID, and both would get "
+                              "it as the sub in their tokens; give one of them another ID")
         if upstream in by_upstream:
             raise ConfigError(f"{where}: upstream subject {upstream!r} is mapped twice")
         member = Member(

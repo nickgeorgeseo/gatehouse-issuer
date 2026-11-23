@@ -181,6 +181,8 @@ test("the list's URL can be set, and must be https or loopback", () => {
   assert.equal(new RevocationList(ISSUER, { url: "https://cdn.example.com/rl" }).url, "https://cdn.example.com/rl");
   assert.equal(new RevocationList(`${ISSUER}/`).url, `${ISSUER}/revocations`);
   assert.throws(() => new RevocationList(ISSUER, { url: "http://cdn.example.com/rl" }), TypeError);
+  assert.throws(() => new RevocationList(ISSUER, { url: "" }), (e: unknown) => e instanceof TypeError && e.message === "url is empty");
+  assert.equal(new RevocationList(ISSUER, { url: undefined }).url, `${ISSUER}/revocations`);
   assert.equal(REVOCATIONS_TYP, "revocations+jwt");
 });
 

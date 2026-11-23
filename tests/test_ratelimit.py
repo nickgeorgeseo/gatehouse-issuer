@@ -40,10 +40,20 @@ def test_a_limit_needs_a_positive_rate_and_a_burst(per_minute, burst):
 
 
 @pytest.mark.parametrize("entry,match", [
-    ({"per_minute": 0, "burst": 5}, "rate_limits.per_ip: a rate limit needs"),
-    ({"burst": 5}, "rate_limits.per_ip: a rate limit needs"),
-    ({"per_minute": "fast", "burst": 5}, "rate_limits.per_ip"),
-    ({"per_minute": 60, "burst": None}, "rate_limits.per_ip"),
+    ({"burst": 5}, r"rate_limits\.per_ip\.per_minute is required"),
+    ({"per_minute": 60}, r"rate_limits\.per_ip\.burst is required"),
+    ({"per_minute": 0, "burst": 5}, r"rate_limits\.per_ip\.per_minute must be a positive number"),
+    ({"per_minute": -1, "burst": 5}, r"rate_limits\.per_ip\.per_minute must be a positive number"),
+    ({"per_minute": "5", "burst": 5}, r"rate_limits\.per_ip\.per_minute must be a positive number"),
+    ({"per_minute": True, "burst": 5}, r"rate_limits\.per_ip\.per_minute must be a positive number"),
+    ({"per_minute": float("nan"), "burst": 5}, r"rate_limits\.per_ip\.per_minute must be a positive number"),
+    ({"per_minute": float("inf"), "burst": 5}, r"rate_limits\.per_ip\.per_minute must be a positive number"),
+    ({"per_minute": 60, "burst": None}, r"rate_limits\.per_ip\.burst must be a whole number"),
+    ({"per_minute": 60, "burst": 2.7}, r"rate_limits\.per_ip\.burst must be a whole number"),
+    ({"per_minute": 60, "burst": 2.0}, r"rate_limits\.per_ip\.burst must be a whole number"),
+    ({"per_minute": 60, "burst": "5"}, r"rate_limits\.per_ip\.burst must be a whole number"),
+    ({"per_minute": 60, "burst": True}, r"rate_limits\.per_ip\.burst must be a whole number"),
+    ({"per_minute": 60, "burst": 0}, r"rate_limits\.per_ip\.burst must be a whole number, at least 1"),
     ({"per_minute": 60, "burst": 5, "brust": 1}, "unknown key 'brust'"),
     ([60, 5], "rate_limits.per_ip must be a mapping"),
 ])
@@ -62,6 +72,8 @@ def test_rate_limit_defaults_and_overrides(tmp_path):
     raw["rate_limits"] = {"per_client": {"per_minute": 10, "burst": 2}}
     limits = parse_config(raw, base_dir=tmp_path).rate_limits
     assert limits.per_client == Limit(10, 2) and limits.per_ip == Limit(60, 30), "one key overridden, the other default"
+    raw["rate_limits"] = {"per_ip": {"per_minute": 0.5, "burst": 1}}
+    assert parse_config(raw, base_dir=tmp_path).rate_limits.per_ip == Limit(0.5, 1), "a rate below one a minute"
 
 
 def _raw():

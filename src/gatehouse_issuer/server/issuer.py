@@ -41,6 +41,7 @@ from .policy import PolicySource
 from .revocations import Reconciler
 from .store import AccessRequestStore, AuthorizationStore, PolicyStore, RevocationStore, SessionStore
 from .upstream import Upstream
+from .values import ConfigError
 
 #: A client that may sign users in: from the YAML, or from its metadata document.
 UserClient = Union[PublicClient, MetadataClient]
@@ -136,6 +137,13 @@ class Issuer:
         self.policy: PolicySource | None = None if policy is None else PolicySource(
             policy, on_error=lambda reason: self.record("policy_load_failed", outcome="refused", reason=reason))
         """The store's policy with ``policy: store`` (B54); else ``None``."""
+        if members is not None:  # after the stores are checked
+            store = members
+            clash = member_client_clash(store, config.directory)
+            if clash:
+                raise ConfigError(clash)
+            if isinstance(self._source, ConfigSource):
+                self._source.check = lambda directory: member_client_clash(store, directory)
         if config.revocations.enabled and not isinstance(sessions, RevocationStore):
             raise ValueError("revocations: enabled needs a store that keeps them (a RevocationStore)")
         if config.access_requests and not isinstance(sessions, AccessRequestStore):
@@ -656,3 +664,13 @@ def _grant_name(grant_type: str | None) -> str | None:
         return None
     return {"urn:ietf:params:oauth:grant-type:token-exchange": "token_exchange"}.get(grant_type, grant_type[:64])
 
+
+def member_client_clash(store: WritableMembershipStore, directory: Directory) -> str | None:
+    """Why ``directory``'s service clients can't sit beside the store's
+    members: one's ID is a member's, and both would carry it as ``sub``
+    (B9, B74). ``None`` when none is."""
+    for client_id in sorted(directory.service_client_ids()):
+        if store.member(client_id) is not None:
+            return (f"clients.{client_id}: {client_id!r} is also a member's ID in the store, and both would get it "
+                    "as the sub in their tokens; give the client another ID")
+    return None

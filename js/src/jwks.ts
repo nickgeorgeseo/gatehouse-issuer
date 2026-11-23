@@ -43,6 +43,24 @@ function coordinateOk(value: unknown): value is string {
   }
 }
 
+// P-256 (SEC 2, FIPS 186-4): y^2 = x^3 - 3x + B over the integers mod P.
+const P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+
+const toBigInt = (bytes: Uint8Array): bigint => BigInt("0x" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(""));
+
+/**
+ * Whether two coordinateOk coordinates are a point on P-256, each below P.
+ * Checked here because not every runtime's importKey does: Deno's accepts a
+ * point off the curve, and reduces a coordinate of P or more.
+ */
+function onCurve(x: string, y: string): boolean {
+  const X = toBigInt(b64urlDecode(x));
+  const Y = toBigInt(b64urlDecode(y));
+  if (X >= P || Y >= P) return false;
+  return (Y * Y) % P === (((X * X * X - 3n * X + B) % P) + P) % P;
+}
+
 /**
  * The usable ES256 keys in a JWKS, by `kid`. A key without a `kid`, of
  * another type or curve, with an `alg` other than ES256, marked for something
@@ -65,7 +83,7 @@ export async function parseJwks(document: unknown): Promise<Map<string, CryptoKe
     if (entry["kty"] !== "EC" || entry["crv"] !== "P-256") continue;
     const x = entry["x"];
     const y = entry["y"];
-    if (!coordinateOk(x) || !coordinateOk(y)) continue;
+    if (!coordinateOk(x) || !coordinateOk(y) || !onCurve(x, y)) continue;
     let key: CryptoKey;
     try {
       key = await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", x, y, ext: true }, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);

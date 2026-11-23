@@ -106,6 +106,11 @@ test("a base URL without a trailing slash gets one, and the default fetcher read
 test("the default base URL is the issuer's /permission-sets/", () => {
   assert.equal(new PermissionSetCache("https://auth.example.com/").baseUrl, `https://auth.example.com${PERMISSION_SETS_PATH}`);
   assert.equal(PERMISSION_SETS_PATH, "/permission-sets/");
+  assert.equal(new PermissionSetCache("https://auth.example.com", { baseUrl: undefined }).baseUrl, `https://auth.example.com${PERMISSION_SETS_PATH}`);
+});
+
+test("an empty baseUrl is refused, not taken for the default", () => {
+  assert.throws(() => new PermissionSetCache("https://auth.example.com", { baseUrl: "" }), (e: unknown) => e instanceof TypeError && e.message === "baseUrl is empty");
 });
 
 test("the record of failures is bounded too, oldest first out", async () => {

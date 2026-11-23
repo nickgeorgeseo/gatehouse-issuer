@@ -2,6 +2,7 @@
 
 ::
 
+    gatehouse-issuer init [--port 8000] [--config issuer.yaml]   (the quickstart's dev config)
     gatehouse-issuer serve --config issuer.yaml [--dev] [--host 0.0.0.0] [--port 8000]
     gatehouse-issuer check --config issuer.yaml
     gatehouse-issuer check-resource MCP_SERVER_URL --config issuer.yaml
@@ -14,6 +15,7 @@
     gatehouse-issuer policy import|replace FILE|history --config issuer.yaml   (policy: store)
     gatehouse-issuer client-key NAME --out NAME.pem
     gatehouse-issuer dev id-token UPSTREAM_SUB [--claim k=v ...] --config issuer.yaml --dev
+    gatehouse-issuer dev token UPSTREAM_SUB [--client ID] [--resource URL] --config issuer.yaml --dev
 """
 
 from __future__ import annotations
@@ -40,6 +42,54 @@ def _config(args: argparse.Namespace):
     if not Path(args.config).exists():
         raise ConfigError(f"no config at {args.config}: pass --config PATH, or set GATEHOUSE_ISSUER_CONFIG")
     return load_config(args.config, dev=getattr(args, "dev", False))
+
+
+QUICKSTART_CONFIG = """\
+issuer: http://localhost:8000
+upstream:
+  dev: true                    # the fake IdP; only runs with --dev
+audiences:
+  - http://localhost:9000/mcp  # your MCP server
+clients:
+  web:
+    type: public
+    audiences: [http://localhost:9000/mcp]
+groups:
+  buyers: [buyer]
+permission_sets:
+  buyer: ["order.own.read", "-order.own.read.cost", "order.own.cancel"]
+members:
+  - id: alice
+    sub_from_upstream: alice@dev
+    groups: [buyers]
+"""
+"""The README quickstart's config, which ``init`` writes: a test keeps the two the same."""
+
+
+def _default_config() -> str:
+    return os.environ.get("GATEHOUSE_ISSUER_CONFIG", "issuer.yaml")
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    """Write the quickstart's config, never over a file (decision B79)."""
+    if not 0 < args.port < 65536:
+        return _fail(f"--port {args.port} isn't a port (1 to 65535)", 2)
+    issuer = f"http://localhost:{args.port}"
+    text = QUICKSTART_CONFIG.replace("issuer: http://localhost:8000", f"issuer: {issuer}", 1)
+    try:
+        with open(args.config, "x", encoding="utf-8") as fh:
+            fh.write(text)
+    except FileExistsError:
+        return _fail(f"{args.config} exists; not overwriting it")
+    serve = "gatehouse-issuer serve"
+    if args.config != _default_config():
+        serve += f" --config {args.config}"
+    if args.port != 8000:
+        serve += f" --port {args.port}"
+    print(f"wrote {args.config}: an issuer at {issuer} with the fake IdP, one client (web) and one member "
+          "(alice@dev)")
+    print(f"next, to run it: {serve} --dev")
+    return 0
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -216,7 +266,7 @@ def cmd_policy(args: argparse.Namespace) -> int:
     from .audit import JsonlSink, event
     from .config import read_yaml
     from .policy import describe_changes, newest_loadable, parse_policy, summarise
-    from .schema_import import SchemaReadError, merged, propose, read_tables
+    from .schema_import import SchemaReadError, merged, propose, read_tables, unimported
     from .store import PolicyConflict
 
     config = _config(args)
@@ -230,14 +280,24 @@ def cmd_policy(args: argparse.Namespace) -> int:
         if in_store:
             current = newest_loadable(store_for(config).policy_store).policy
         try:
-            proposals = propose(read_tables(source), current.catalog)
+            tables = read_tables(source)
         except SchemaReadError as exc:
             return _fail(str(exc))
+        proposals = propose(tables, current.catalog)
+        left_out = unimported(tables, current.catalog)
         used = current.named(c for _, c in config.directory.ceilings())
         resources = {p.name: merged(p, name=p.name, actions=p.actions, owner_field=p.owner_field,
                                     org_field=p.org_field, used=used.get(p.name)).to_document() for p in proposals}
         print(f"# {len(resources)} resource(s) from {source.describe()}; check the names, then add them with")
         print("# gatehouse-issuer policy import FILE (policy: store) or paste them into resources: (policy: yaml)")
+        if left_out or any(p.skipped for p in proposals):
+            # Comments, so the output still pastes as it is (B77).
+            print("# Left out, to add by hand if you need them:")
+            for table_name, why in left_out:
+                print(f"#   table {table_name}: {why}")
+            for p in proposals:
+                if p.skipped:
+                    print(f"#   from {p.table}, the column(s) {', '.join(p.skipped)}: not a usable field name")
         print(_yaml({"resources": resources}), end="")
         return 0
     if args.action == "export":
@@ -322,6 +382,8 @@ def cmd_dev(args: argparse.Namespace) -> int:
     upstream = upstream_for(config)
     if not isinstance(upstream, DevUpstream):
         return _fail("the config's upstream isn't the dev upstream (upstream: {dev: true})", 2)
+    if args.dev_command == "token":
+        return _dev_token(args, config, upstream.mint(args.subject))
     claims = {}
     for item in args.claim or []:
         name, _, value = item.partition("=")
@@ -330,6 +392,47 @@ def cmd_dev(args: argparse.Namespace) -> int:
         except ValueError:
             claims[name] = value
     print(upstream.mint(args.subject, claims))
+    return 0
+
+
+def _only(kind: str, option: str, choices) -> str:
+    choices = sorted(choices)
+    if len(choices) != 1:
+        raise ValueError(f"the config has {len(choices)} {kind}s ({', '.join(choices) or 'none'}); pick one with "
+                         f"{option}")
+    return choices[0]
+
+
+def _dev_token(args: argparse.Namespace, config, id_token: str) -> int:
+    """Sign in at the running issuer's /token, as a front end would (RFC 8693,
+    an ID token for a token pair), and print the access token alone, so the
+    session, refresh token and audit line are real (decision B80)."""
+    import http.client
+    import urllib.error
+
+    from ..client import IssuerError, TokenClient
+    from .membership import PublicClient
+
+    clients = config.directory.clients
+    client_id = args.client or _only("public client", "--client", (
+        c.id for c in clients.values() if isinstance(c, PublicClient)))
+    resource = args.resource
+    if resource is None:
+        client = clients.get(client_id)
+        resource = _only("audience", "--resource", client.audiences if client else config.directory.audiences)
+    url = config.issuer
+    try:
+        pair = TokenClient(url, client_id=client_id).sign_in(id_token, resource=resource)
+    except IssuerError as exc:
+        if exc.error == "error" and not exc.description:  # not an OAuth error body: not the issuer
+            return _fail(f"{url} answered HTTP {exc.status} without an OAuth error; something else seems to be "
+                         "on that port")
+        return _fail(f"the issuer refused: {exc.error}" + (f": {exc.description}" if exc.description else ""))
+    except (http.client.HTTPException, ValueError, KeyError, TypeError):
+        return _fail(f"{url} didn't answer like the issuer; something else seems to be on that port")
+    except (urllib.error.URLError, OSError):
+        return _fail(f"nothing answered at {url}; is `gatehouse-issuer serve --dev` running?")
+    print(pair.access_token)
     return 0
 
 
@@ -346,14 +449,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
+    def config_option(p: argparse.ArgumentParser, what: str = "the config file") -> None:
+        p.add_argument("--config", "-c", metavar="PATH", default=_default_config(),
+                       help=f"{what} (default: $GATEHOUSE_ISSUER_CONFIG, else issuer.yaml)")
+
     def command(name: str, summary: str, *, config: bool = True, **kwargs) -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=summary, description=summary[0].upper() + summary[1:] + ".", **kwargs)
         if config:
-            p.add_argument("--config", "-c", metavar="PATH", default=os.environ.get("GATEHOUSE_ISSUER_CONFIG", "issuer.yaml"),
-                           help="the config file (default: $GATEHOUSE_ISSUER_CONFIG, else issuer.yaml)")
+            config_option(p)
             p.add_argument("--dev", action="store_true",
                            help="dev mode: generated keys, the fake identity provider, every token marked dev")
         return p
+
+    init = command("init", "write the quickstart's dev-mode config, to try the issuer", config=False, epilog=(
+        "It's the README quickstart's issuer.yaml: the fake identity provider, one public client (web), one MCP "
+        "server (http://localhost:9000/mcp) and one member, alice (alice@dev). It never overwrites a file."))
+    config_option(init, "where to write it")
+    init.add_argument("--port", type=int, default=8000, help="the issuer's port, in issuer: (default: 8000); "
+                      "serve takes the same --port")
+    init.set_defaults(fn=cmd_init)
 
     serve = command("serve", "run the issuer")
     serve.add_argument("--host", default="127.0.0.1", help="the address to listen on (default: 127.0.0.1)")
@@ -410,13 +524,23 @@ def main(argv: list[str] | None = None) -> int:
     dev_sub = dev.add_subparsers(dest="dev_command", required=True, metavar="COMMAND")
     id_token = dev_sub.add_parser("id-token", help="print an ID token from the fake identity provider",
                                   description="Print an ID token from the fake identity provider, to exchange at /token.")
-    id_token.add_argument("--config", "-c", metavar="PATH", default=os.environ.get("GATEHOUSE_ISSUER_CONFIG", "issuer.yaml"),
-                          help="the config file (default: $GATEHOUSE_ISSUER_CONFIG, else issuer.yaml)")
+    config_option(id_token)
     id_token.add_argument("--dev", action="store_true", help="required: this uses the fake identity provider")
     id_token.add_argument("subject", help="the upstream subject: a member's sub_from_upstream, e.g. alice@dev")
     id_token.add_argument("--claim", action="append", metavar="NAME=VALUE",
                           help="an extra claim (JSON values allowed); repeat for more")
     id_token.set_defaults(fn=cmd_dev)
+    token = dev_sub.add_parser("token", help="sign in at the running issuer and print the access token",
+                               description="Sign a user in at the running issuer, with an ID token from the fake "
+                               "identity provider exchanged at its /token, and print the access token alone: "
+                               "export ACCESS_TOKEN=$(gatehouse-issuer dev token alice@dev --dev).")
+    config_option(token)
+    token.add_argument("--dev", action="store_true", help="required: this uses the fake identity provider")
+    token.add_argument("subject", help="the upstream subject: a member's sub_from_upstream, e.g. alice@dev")
+    token.add_argument("--client", metavar="ID", help="the public client to sign in as (default: the config's "
+                       "only one)")
+    token.add_argument("--resource", metavar="URL", help="the audience to ask for (default: the client's only one)")
+    token.set_defaults(fn=cmd_dev)
 
     args = parser.parse_args(argv)
     from .config import ConfigError

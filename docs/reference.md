@@ -46,7 +46,7 @@ Everything has a secure default; this is the full list.
 | `access_requests` | `false` | keep sign-ins refused for having no member entry, for an admin to approve; needs `admin_ui` |
 | `data_dir` | `.gatehouse-issuer` beside the config, or `$GATEHOUSE_ISSUER_DATA_DIR` | with `--dev`, its `dev/` folder |
 | `audit.jsonl` | `-` (stdout) | |
-| `rate_limits.per_ip`, `.per_client` | 60 and 120 a minute | token buckets, per process |
+| `rate_limits.per_ip`, `.per_client` | 60 a minute with a burst of 30; 120 with 60 | token buckets, per process; an entry needs both `per_minute` (a positive number) and `burst` (a whole number, at least 1) |
 | `trusted_proxies` | `[]` | whose `X-Forwarded-For` counts |
 
 ## Endpoints

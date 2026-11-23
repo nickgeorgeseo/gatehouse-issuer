@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased: decisions before 0.1.0
+
+- **A member ID can't be a service client's ID** (B74). A service client's
+  token carries its client ID as `sub`, so the two would be one subject to
+  every API. The config won't load, or reload, with such a member in the
+  YAML or a service client named for a member in the store, and the admin
+  API, the portal (approving an access request too) and `members import`
+  refuse to make one.
+- **Schema import lists the tables it leaves out** (B77), with why: a name
+  with no a-z or 0-9 in it, or every name it would use already taken.
+- **The Python and JavaScript validators agree** (B75). A key source,
+  permission-set source or fetcher of your own that fails with an
+  unexpected error now refuses the token in Python too (`unknown kid`,
+  `permission sets unavailable`), with the error kept as the cause, instead
+  of escaping. An empty `jwks_url`/`jwksUrl`, revocation `url` or
+  `base_url`/`baseUrl` is a configuration error on both sides, where Python
+  quietly used the default. In Python, `dev` must be `True` or `False`
+  (`dev="yes"` used to switch dev mode on) and `leeway` an int, not a bool.
+- **The JavaScript validator is tested on Deno, Bun and workerd** (B76), as
+  well as Node, and that found a bug: on Deno, a JWKS key whose point isn't
+  on the P-256 curve was imported, so a token signed for it failed as "bad
+  signature" rather than "unknown kid". `parseJwks` now checks the curve
+  itself.
+- **`gatehouse-issuer init`** (B79) writes the quickstart's `issuer.yaml`,
+  and **`gatehouse-issuer dev token alice@dev --dev`** (B80) signs alice in
+  at the running issuer and prints the access token, so the quickstart is
+  four short steps with no curl.
+- **Quickstart step 5 runs as written:** `server.py`, a small MCP server
+  behind mcp-gatehouse with its own two orders, and `call.py`, which calls
+  it as alice. She reads her order without `cost` and is refused dana's,
+  and the audit log says why. Both files are in `examples/quickstart/`,
+  and a test runs them as the README shows them.
+- **Without the `server` extra**, `gatehouse-issuer` says to
+  `pip install 'gatehouse-issuer[server]'` instead of printing a traceback.
+- **`rate_limits` is read strictly** (B78): each entry needs `per_minute`, a
+  positive number, and `burst`, a whole number of at least 1. A string,
+  `true` or a fractional burst no longer loads, and each error names the
+  field. A config that relied on `"5"` being read as 5 now fails at
+  startup and says which field to fix.
+
 ## Unreleased: the README, here and on PyPI
 
 - **The README is an onboarding path:** the pitch, the quickstart, agents,

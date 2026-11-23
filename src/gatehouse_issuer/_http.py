@@ -101,7 +101,7 @@ def is_secure_url(url: str, *, dev: bool = False) -> bool:
 
 def check_fetch_url(url: str) -> str:
     """HTTPS, or HTTP to a loopback host for development. Anything else raises."""
-    if not is_secure_url(url):
+    if not isinstance(url, str) or not is_secure_url(url):
         raise ValueError(f"key URLs must be https (or http to localhost), not {url!r}")
     return url
 

@@ -116,6 +116,23 @@ def test_a_verifier_without_an_audience_refuses_to_start(audience):
         IssuerTokenVerifier(ISS, audience)
 
 
+@pytest.mark.parametrize("dev", ["yes", 1, None])
+def test_a_verifiers_dev_is_exactly_true_or_false(minter, dev):
+    """Even beside a validator of its own, which it would otherwise ignore dev for (B75)."""
+    with pytest.raises(ConfigurationError, match="dev must be True or False"):
+        IssuerTokenVerifier(ISS, AUD, keys=minter.keys, dev=dev)
+    with pytest.raises(ConfigurationError, match="dev must be True or False"):
+        IssuerTokenVerifier(ISS, AUD, validator=minter.validator(), dev=dev)
+    assert IssuerTokenVerifier(ISS, AUD, keys=minter.keys, dev=True).validator.dev is True
+
+
+def test_a_verifiers_leeway_and_jwks_url_are_held_to_the_validators_rules(minter):
+    with pytest.raises(ConfigurationError, match="leeway"):
+        IssuerTokenVerifier(ISS, AUD, keys=minter.keys, leeway=True)
+    with pytest.raises(ConfigurationError, match="^jwks_url is empty$"):
+        IssuerTokenVerifier(ISS, AUD, jwks_url="")
+
+
 def test_auth_settings_switch_on_the_sdks_audience_check(minter):
     settings = IssuerTokenVerifier(ISS, AUD, keys=minter.keys).auth_settings()
     assert str(settings.issuer_url).rstrip("/") == ISS

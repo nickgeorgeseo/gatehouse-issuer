@@ -163,6 +163,66 @@ def test_the_list_is_fetched_over_https_only(minter):
         RevocationList("http://auth.example.com", keys=minter.keys)
 
 
+def test_an_empty_url_is_refused_not_taken_for_the_default(minter):
+    with pytest.raises(ValueError, match="^url is empty$"):
+        RevocationList(ISS, keys=minter.keys, url="")
+    assert RevocationList(ISS, keys=minter.keys, url=None).url == ISS + "/revocations"
+
+
+class _Broken(Exception):
+    """An error of a fetcher's or key source's own: none of the ones this package defines."""
+
+
+def test_a_fetcher_failing_with_an_error_of_its_own_is_a_list_never_received(minter):
+    """As in JavaScript (B75): refused, and chained to what the fetcher raised."""
+    def broken(url, timeout, max_bytes):
+        raise _Broken("fell over")
+
+    rl = RevocationList(ISS, keys=minter.keys, fetch=broken, clock=Clock())
+    with pytest.raises(Refused) as info:
+        rl.current()
+    assert info.value.reason == "revocation list unavailable"
+    assert isinstance(info.value.__cause__, _Broken)
+    with pytest.raises(InvalidToken) as refusal:
+        minter.validator(revocations=RevocationList(ISS, keys=minter.keys, fetch=broken)).verify(minter.token())
+    assert refusal.value.reason == "revocation list unavailable"
+    assert isinstance(refusal.value.__cause__, _Broken), "the validator keeps the cause too"
+
+
+def test_a_key_source_failing_with_an_error_of_its_own_is_a_list_that_doesnt_check_out(minter):
+    class Broken:
+        def get(self, kid):
+            raise _Broken("fell over")
+
+        async def aget(self, kid):
+            raise _Broken("fell over")
+
+    with pytest.raises(ValueError, match="unknown kid") as info:
+        parse_revocation_list(signed_list(minter), issuer=ISS, keys=Broken(), now=int(time.time()))
+    assert isinstance(info.value.__cause__, _Broken)
+    clock = Clock()
+    rl = RevocationList(ISS, keys=Broken(), fetch=Served(minter, clock), clock=clock)
+    with pytest.raises(Refused, match="revocation list unavailable"):
+        rl.current()
+
+
+def test_an_interrupt_in_the_fetcher_gets_through_and_doesnt_stop_the_list(minter):
+    clock = Clock()
+    served = Served(minter, clock)
+    interrupt = [True]
+
+    def fetch(url, timeout, max_bytes):
+        if interrupt.pop() if interrupt else False:
+            raise KeyboardInterrupt
+        return served(url, timeout, max_bytes)
+
+    rl = RevocationList(ISS, keys=minter.keys, fetch=fetch, clock=clock)
+    with pytest.raises(KeyboardInterrupt):
+        rl.current()
+    clock.now += 1
+    assert rl.current().issued_at == int(clock.now), "the next check fetches again"
+
+
 def test_while_one_thread_fetches_the_others_use_the_list_in_hand(minter):
     clock = Clock()
     gate, entered = threading.Event(), threading.Event()

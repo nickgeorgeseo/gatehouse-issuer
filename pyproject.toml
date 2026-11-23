@@ -41,7 +41,7 @@ dev = [
 ]
 
 [project.scripts]
-gatehouse-issuer = "gatehouse_issuer.server.cli:main"
+gatehouse-issuer = "gatehouse_issuer._cli:main"
 
 [project.urls]
 Repository = "https://github.com/nickgeorgeseo/gatehouse-issuer"

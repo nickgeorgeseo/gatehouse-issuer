@@ -70,7 +70,50 @@ revocation list. Both are signed or hash-pinned JSON, specified in
 
 Dev mode, with a fake identity provider, so nothing to sign up for.
 
-**1. A config.** Save as `issuer.yaml`:
+**1. A config.**
+
+```bash
+gatehouse-issuer init
+```
+
+It writes `issuer.yaml`: an issuer at `http://localhost:8000`, the fake
+IdP, one client (`web`), one MCP server (`http://localhost:9000/mcp`) and
+one member, alice. It never overwrites a file.
+
+**2. Run the issuer.**
+
+```bash
+gatehouse-issuer serve --dev
+```
+
+It generates a signing key, opens a SQLite store under `.gatehouse-issuer/dev/`
+(dev mode's own, so nothing from it is used without `--dev`), and writes one
+audit line per token to stdout. It runs in the foreground, so
+run the next steps in a second terminal, in the same directory.
+
+If port 8000 is taken, pick another and use it wherever 8000 appears:
+`gatehouse-issuer init --port 8765` puts it in the config's `issuer:`,
+`serve` takes the same `--port`, and the URLs below change too. They must
+match, because validators fetch the keys from the `issuer:` URL. (`init`
+won't write over the first `issuer.yaml`, so delete it first.) Without
+`--config`, every command reads `$GATEHOUSE_ISSUER_CONFIG`, else
+`issuer.yaml`.
+
+**3. Sign alice in.**
+
+```bash
+export ACCESS_TOKEN=$(gatehouse-issuer dev token alice@dev --dev)
+```
+
+The fake IdP signs an ID token for alice, and the running issuer exchanges
+it at `/token` for an access token, as it would for your front end. The
+command prints the access token and nothing else. If nothing answers on
+the issuer's port, or something else has it, it says so instead.
+
+<details>
+<summary>What these did</summary>
+
+`init` wrote this `issuer.yaml`:
 
 ```yaml
 issuer: http://localhost:8000
@@ -92,48 +135,31 @@ members:
     groups: [buyers]
 ```
 
-**2. Run the issuer.**
+`dev token` got an ID token from the fake IdP, the one `dev id-token`
+prints, and exchanged it at `/token` (RFC 8693), as this curl does:
 
 ```bash
-gatehouse-issuer serve --config issuer.yaml --dev
-```
-
-It generates a signing key, opens a SQLite store under `.gatehouse-issuer/dev/`
-(dev mode's own, so nothing from it is used without `--dev`), and writes one
-audit line per token to stdout. It runs in the foreground, so
-run the next steps in a second terminal, in the same directory.
-
-If port 8000 is taken, pick another and use it wherever 8000 appears: the
-config's `issuer:`, `--port` here, and the URLs below. They must match,
-because validators fetch the keys from the `issuer:` URL. Without
-`--config`, it reads `$GATEHOUSE_ISSUER_CONFIG`, else `issuer.yaml`.
-
-**3. Sign alice in.** The fake IdP prints an ID token; the issuer exchanges it:
-
-```bash
-ID_TOKEN=$(gatehouse-issuer dev id-token alice@dev --config issuer.yaml --dev)
-```
-
-```bash
-export ACCESS_TOKEN=$(curl -s localhost:8000/token \
+ID_TOKEN=$(gatehouse-issuer dev id-token alice@dev --dev)
+curl -s localhost:8000/token \
   -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
   -d subject_token_type=urn:ietf:params:oauth:token-type:id_token \
   -d client_id=web -d resource=http://localhost:9000/mcp \
-  --data-urlencode "subject_token=$ID_TOKEN" |
-  python -c 'import json, sys; body = sys.stdin.read()
-try: print(json.loads(body)["access_token"])
-except (ValueError, KeyError, TypeError): sys.exit("No access token. The issuer answered: " + (body or "nothing (is it running on port 8000?)"))')
+  --data-urlencode "subject_token=$ID_TOKEN"
 ```
 
-The `python` lines keep the access token from the response. If there isn't
-one, they print what came back instead: the issuer's error, or another
-app's page if something else has port 8000. Without them, curl prints the
-whole response:
+The issuer answers with a token pair, and `dev token` keeps the access
+token:
 
 ```json
 {"access_token": "eyJ0eXAiOiJhdCtqd3Qi…", "token_type": "Bearer", "expires_in": 300,
  "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "refresh_token": "gir_…"}
 ```
+
+The session and the refresh token are real, and the issuer writes the
+audit line. With more than one public client or audience in the config,
+`--client` and `--resource` say which.
+
+</details>
 
 **4. Validate it**, anywhere, with the issuer's URL and nothing secret. Save
 this as `validate.py` and run `python validate.py` in the same terminal:
@@ -154,35 +180,113 @@ minutes; after that `verify` raises `InvalidToken("expired")`, and step 3
 gets a new one.
 
 **5. Put it in front of an MCP server** with mcp-gatehouse, after
-`pip install "gatehouse-issuer[gatehouse]"`. `Order` and `load_order` are
-your app's own record type and loader;
-[`examples/order_desk_http/server.py`](examples/order_desk_http/server.py)
-is a complete file:
+`pip install "gatehouse-issuer[gatehouse]"`. Save this as `server.py`. The
+orders are a stand-in for your app's own records:
 
 ```python
+from dataclasses import dataclass
 from typing import Annotated
+
 from mcp.server.mcpserver import MCPServer
 from mcp_gatehouse import AccessTier, AuditLog, ConditionalWrite, Gatehouse, Load, Policy, terminal_approver
+
 from gatehouse_issuer.gatehouse import IssuerTokenVerifier, permits, redact
+
+
+@dataclass
+class Order:      # your app's own record
+    id: str
+    owner: str    # the member who owns it: the "own" in order.own.read
+    status: str
+    total: int
+    cost: int     # what it cost you: buyers have -order.own.read.cost
+
+
+ORDERS = {"4417": Order("4417", "alice", "open", 812, 530), "4420": Order("4420", "dana", "open", 99, 61)}
+
+
+def load_order(order_id: str) -> Order | None:
+    return ORDERS.get(order_id)
+
 
 verifier = IssuerTokenVerifier("http://localhost:8000", "http://localhost:9000/mcp", dev=True)
 mcp = MCPServer("orders", token_verifier=verifier, auth=verifier.auth_settings())
 gatehouse = Gatehouse(mcp, policy=Policy(approver=terminal_approver),
                       audit=AuditLog(path="audit.jsonl"), consistency=ConditionalWrite())
 
+
 @gatehouse.tool(tier=AccessTier.READ, authorize=permits("order", "read", owner="owner"))
 def lookup_order(order_id: str, order: Annotated[Order, Load(load_order)]) -> dict:
-    return redact(order, None, "order", "read", owner="owner")   # drops `cost`
+    """Look up one of your orders."""
+    return redact(order, None, "order", "read", owner="owner")   # drops cost
+
 
 @gatehouse.tool(tier=AccessTier.DESTRUCTIVE, authorize=permits("order", "cancel", owner="owner"))
-def cancel_order(order_id: str, order: Annotated[Order, Load(load_order)]) -> str: ...
+def cancel_order(order_id: str, order: Annotated[Order, Load(load_order)]) -> str:
+    """Cancel one of your orders, once a person at this server's terminal says yes."""
+    order.status = "cancelled"
+    return f"{order.id} cancelled"
+
 
 mcp.run(transport="streamable-http", port=9000)
 ```
 
-Every mcp-gatehouse audit line now names the user and the client from the
-token, and every refusal says why: `policy: has order.own.cancel; order
-4420 belongs to someone else`.
+Run it in a third terminal, with `python server.py`. Then, in the
+terminal with `ACCESS_TOKEN`, save this as `call.py`. It calls the server
+as alice, with her token from step 3:
+
+```python
+import asyncio
+import os
+
+import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+
+CALLS = [("lookup_order", "4417"), ("lookup_order", "4420"), ("cancel_order", "4420")]
+
+
+async def main() -> None:
+    headers = {"Authorization": f"Bearer {os.environ['ACCESS_TOKEN']}"}   # alice's token, from step 3
+    async with httpx2.AsyncClient(headers=headers) as http:
+        async with Client(streamable_http_client("http://localhost:9000/mcp", http_client=http)) as client:
+            for tool, order_id in CALLS:
+                result = await client.call_tool(tool, {"order_id": order_id})
+                print(f"{tool} {order_id}:", result.content[0].text)
+
+
+asyncio.run(main())
+```
+
+`python call.py` prints:
+
+```
+lookup_order 4417: {
+  "id": "4417",
+  "owner": "alice",
+  "status": "open",
+  "total": 812
+}
+lookup_order 4420: Error executing tool lookup_order: 'lookup_order' is not permitted for this caller.
+cancel_order 4420: Error executing tool cancel_order: 'cancel_order' is not permitted for this caller.
+```
+
+Alice reads her own order without `cost`, and dana's 4420 is refused both
+ways. The caller hears only that it isn't permitted; the server's
+`audit.jsonl` names the user and the client from the token, and says why:
+
+```json
+{"tool": "cancel_order", "outcome": "denied", "reason": "policy: has order.own.cancel; order 4420 belongs to someone else",
+ "caller": {"client_id": "web", "subject": "alice", "issuer": "http://localhost:8000", "scopes": []}, …}
+```
+
+Change `CALLS` to `[("cancel_order", "4417")]` and run `call.py` again:
+alice may cancel her own order, so the server's terminal asks you to
+approve it first. Say yes and `call.py` prints `cancel_order 4417: 4417
+cancelled`; with no one at that terminal, mcp-gatehouse refuses it. The token lasts 5 minutes; if a call says the token is
+expired, step 3 gets a new one.
+[`examples/order_desk_http`](examples/order_desk_http) is the same server
+with an agent calling it on alice's behalf.
 
 ## The whole thing, end to end
 

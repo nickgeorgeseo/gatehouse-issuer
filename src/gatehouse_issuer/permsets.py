@@ -24,12 +24,10 @@ The document is public, like the JWKS (B37), at
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
 import re
 import threading
 import time
-import urllib.error
 from collections import OrderedDict
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -201,7 +199,10 @@ class PermissionSetCache:
         for name, value, zero in (("timeout", timeout, False), ("max_bytes", max_bytes, False),
                                   ("max_entries", max_entries, False), ("retry_seconds", retry_seconds, True)):
             check_positive(name, value, zero=zero)
-        self.base_url = check_fetch_url(base_url or issuer_url(issuer, PERMISSION_SETS_PATH))
+        if base_url == "":
+            # Left out (None) means the issuer's own /permission-sets/; an empty string is a mistake, not that.
+            raise ValueError("base_url is empty")
+        self.base_url = check_fetch_url(issuer_url(issuer, PERMISSION_SETS_PATH) if base_url is None else base_url)
         if not self.base_url.endswith("/"):
             self.base_url += "/"
         self._timeout = timeout
@@ -228,13 +229,13 @@ class PermissionSetCache:
         # Fetched outside the lock, so a slow issuer doesn't hold up versions already kept.
         try:
             sets = parse_document(self._fetch(self.base_url + version, self._timeout, self._max_bytes), version)
-        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException, SetsUnavailable):
+        except Exception as exc:  # any failure, a fetcher of the deployer's own included (as in JavaScript)
             with self._lock:
                 # Timed from when it failed, so a fetch that hung for its whole timeout still waits out the retry.
                 self._failed[version] = self._clock()
                 while len(self._failed) > self._max_entries:
                     self._failed.pop(next(iter(self._failed)))
-            raise SetsUnavailable("the document couldn't be fetched") from None
+            raise SetsUnavailable("the document couldn't be fetched") from exc
         with self._lock:
             self._failed.pop(version, None)
             self._sets[version] = sets

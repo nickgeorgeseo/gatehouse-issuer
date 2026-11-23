@@ -40,9 +40,16 @@ test("the issuer must be https, with http only to localhost or in dev mode", () 
 });
 
 test("leeway is whole seconds, at most 300", () => {
-  for (const leeway of [-1, 301, 1.5]) {
-    assert.throws(() => new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys, leeway }), ConfigurationError);
+  for (const leeway of [-1, 301, 1.5, true, "30"] as unknown as number[]) {
+    assert.throws(() => new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys, leeway }), ConfigurationError, String(leeway));
   }
+});
+
+test("dev mode is on only for dev: true", () => {
+  for (const dev of [undefined, false, "yes", 1] as unknown as boolean[]) {
+    assert.equal(new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys, dev }).dev, false, String(dev));
+  }
+  assert.equal(new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys, dev: true }).dev, true);
 });
 
 test("the default key source is the issuer's JWKS", () => {
@@ -148,6 +155,17 @@ test("jwksUrl moves the key fetch, and is held to https too", () => {
   assert.throws(() => new TokenValidator({ issuer: ISSUER, audience: MCP, jwksUrl: "http://keys.example.com/jwks" }), TypeError);
 });
 
+test("an empty jwksUrl is refused, not taken for the default; left out, it is the issuer's", () => {
+  for (const keys of [undefined, noKeys]) {
+    assert.throws(
+      () => new TokenValidator({ issuer: ISSUER, audience: MCP, jwksUrl: "", ...(keys ? { keys } : {}) }),
+      (e: unknown) => e instanceof ConfigurationError && e.message === "jwksUrl is empty",
+    );
+  }
+  const v = new TokenValidator({ issuer: ISSUER, audience: MCP, jwksUrl: undefined });
+  assert.equal((v.keys as JwksCache).url, `${ISSUER}/.well-known/jwks.json`);
+});
+
 test("a key source's failures become unknown kid, or issuer keys unavailable", async () => {
   const key = await signer();
   const clock = new FakeClock();
@@ -156,6 +174,17 @@ test("a key source's failures become unknown kid, or issuer keys unavailable", a
   const reason = async (v: TokenValidator) => v.verify(token).then(() => "accepted", (e: unknown) => (e as InvalidToken).reason);
   assert.equal(await reason(failing(new KeyUnavailable())), "issuer keys unavailable");
   assert.equal(await reason(failing(new UnknownKey())), "unknown kid");
+  assert.equal(await reason(failing(new RangeError("a source of the deployer's own, falling over"))), "unknown kid");
+});
+
+test("a permission-set source's failure, whatever it is, is permission sets unavailable", async () => {
+  const key = await signer();
+  const clock = new FakeClock();
+  const [v] = await documentFor({ buyer: ["order.own.read"] });
+  const token = await accessToken(key, clock.now, { perms: ["*"], perms_ref: { sets: ["buyer"], v } });
+  const broken = { get: async (): Promise<never> => { throw new RangeError("fell over"); } };
+  const validator = new TokenValidator({ issuer: ISSUER, audience: MCP, keys: keysFor(key), clock: clock.read, permissionSets: broken });
+  await assert.rejects(validator.verify(token), (e: unknown) => e instanceof InvalidToken && e.reason === "permission sets unavailable");
 });
 
 test("the token's kid is what's asked of the key source", async () => {

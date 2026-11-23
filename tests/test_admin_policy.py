@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 import sqlite3
 import time
@@ -833,6 +834,29 @@ def test_the_portal_shows_what_the_policy_doesnt_back(tmp_path):
 
 
 # --- importing: the rest -----------------------------------------------------------------------------
+
+
+def test_an_import_lists_the_tables_it_leaves_out(tmp_path):
+    path = tmp_path / "odd.db"
+    db = sqlite3.connect(path)
+    db.executescript('CREATE TABLE "注文" (id INTEGER); CREATE TABLE orders (id INTEGER);')
+    db.close()
+    h = with_policy(Harness(tmp_path, overrides=store_overrides(schema_sources={"odd": {"sqlite": str(path)}})))
+    page = html.unescape(Console(h).get("/import?source=odd").text)
+    assert "Tables left out" in page and "<code>注文</code>" in page
+    assert "no a-z or 0-9 in its name to make a resource name from" in page
+    assert "name='name.0' value='order'" in page, "the rest import as before"
+
+
+def test_an_import_of_only_tables_it_cant_name(tmp_path):
+    path = tmp_path / "odd.db"
+    db = sqlite3.connect(path)
+    db.executescript('CREATE TABLE "注文" (id INTEGER);')
+    db.close()
+    h = with_policy(Harness(tmp_path, overrides=store_overrides(schema_sources={"odd": {"sqlite": str(path)}})))
+    page = html.unescape(Console(h).get("/import?source=odd").text)
+    assert "Tables left out" in page and "No tables or views this role can see." not in page
+    assert "Add to the catalog" not in page
 
 
 def test_an_import_from_an_empty_database(tmp_path):

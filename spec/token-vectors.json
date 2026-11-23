@@ -2434,6 +2434,48 @@
       "expect": "refuse",
       "reason": "permission sets unavailable",
       "note": "Permission sets are resolved before the list is consulted."
+    },
+    {
+      "id": "source-error-keys",
+      "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IjhHLTdjZ0ozWllxRXV6S3Y2bzBQTlF0UmI3MUtRSVFDNFJqUXZha2VFM2MifQ.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJzdWIiOiJhbGljZSIsImF1ZCI6Imh0dHBzOi8vbWNwLmV4YW1wbGUuY29tL21jcCIsImV4cCI6MTc2NzIyNTg5MCwiaWF0IjoxNzY3MjI1NTkwLCJuYmYiOjE3NjcyMjU1OTAsImp0aSI6ImotMSIsImNsaWVudF9pZCI6IndlYiIsInNpZCI6InMtMSIsInBlcm1zIjpbIm9yZGVyLm93bi5yZWFkIiwiLW9yZGVyLm93bi5yZWFkLmNvc3QiXSwicGVybXNfdiI6MX0.p56VkboBvM92XcsgCnwbHSWkKeOK79l1ACxOLUULudb7-Y4atvrmkk0j2q-YMQCcRZnu0SgiHUbzzSVVXDaTcQ",
+      "validator": {
+        "source_error": "keys"
+      },
+      "expect": "refuse",
+      "reason": "unknown kid",
+      "note": "The key source fails with an error of its own, not no such key or keys unavailable: there's no key."
+    },
+    {
+      "id": "source-error-permission-sets",
+      "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IjhHLTdjZ0ozWllxRXV6S3Y2bzBQTlF0UmI3MUtRSVFDNFJqUXZha2VFM2MifQ.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJzdWIiOiJhbGljZSIsImF1ZCI6Imh0dHBzOi8vbWNwLmV4YW1wbGUuY29tL21jcCIsImV4cCI6MTc2NzIyNTg5MCwiaWF0IjoxNzY3MjI1NTkwLCJuYmYiOjE3NjcyMjU1OTAsImp0aSI6ImotMSIsImNsaWVudF9pZCI6IndlYiIsInNpZCI6InMtMSIsInBlcm1zIjpbIioiXSwicGVybXNfdiI6MSwicGVybXNfcmVmIjp7InNldHMiOlsiYnV5ZXIiXSwidiI6Ijc5SlJ5NkFST004LTlHUkY3RWU0UDZiOGF3cElRR0JHZDVoTkV0SC15ZGsifX0.eDbv718ft9eLk0AuoNNVtlprXPLvZxTPwX_FadCrtmB7aPOO5u3HzRJQvKBmDDWSViufcIki2J9ivqME6umb7g",
+      "validator": {
+        "source_error": "permission_sets"
+      },
+      "expect": "refuse",
+      "reason": "permission sets unavailable",
+      "note": "The permission-set source fails with an error of its own: there's no document."
+    },
+    {
+      "id": "source-error-revocation-fetch",
+      "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IjhHLTdjZ0ozWllxRXV6S3Y2bzBQTlF0UmI3MUtRSVFDNFJqUXZha2VFM2MifQ.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJzdWIiOiJhbGljZSIsImF1ZCI6Imh0dHBzOi8vbWNwLmV4YW1wbGUuY29tL21jcCIsImV4cCI6MTc2NzIyNTg5MCwiaWF0IjoxNzY3MjI1NTkwLCJuYmYiOjE3NjcyMjU1OTAsImp0aSI6ImotMSIsImNsaWVudF9pZCI6IndlYiIsInNpZCI6InMtMSIsInBlcm1zIjpbIm9yZGVyLm93bi5yZWFkIiwiLW9yZGVyLm93bi5yZWFkLmNvc3QiXSwicGVybXNfdiI6MX0.p56VkboBvM92XcsgCnwbHSWkKeOK79l1ACxOLUULudb7-Y4atvrmkk0j2q-YMQCcRZnu0SgiHUbzzSVVXDaTcQ",
+      "validator": {
+        "revocation_list": "eyJhbGciOiJFUzI1NiIsInR5cCI6InJldm9jYXRpb25zK2p3dCIsImtpZCI6IjhHLTdjZ0ozWllxRXV6S3Y2bzBQTlF0UmI3MUtRSVFDNFJqUXZha2VFM2MifQ.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJpYXQiOjE3NjcyMjU2MDAsInNpbmNlIjoxNzY3MjI1MjcwLCJzaWRzIjpbInMtb3RoZXIiXSwiY2xpZW50cyI6eyJvdGhlciI6MTc2NzIyNTYwMH19.2DcnpM3mTSekAf3zhcVxgtZF1jk5HTLy3mxROlD5UErUktOAN1dN8dnNzpsyI6cWJStyePz_HY9brdH9himpbg",
+        "source_error": "revocation_fetch"
+      },
+      "expect": "refuse",
+      "reason": "revocation list unavailable",
+      "note": "Fetching a good list fails with an error of its own: it's a list never received."
+    },
+    {
+      "id": "source-error-revocation-keys",
+      "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IjhHLTdjZ0ozWllxRXV6S3Y2bzBQTlF0UmI3MUtRSVFDNFJqUXZha2VFM2MifQ.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJzdWIiOiJhbGljZSIsImF1ZCI6Imh0dHBzOi8vbWNwLmV4YW1wbGUuY29tL21jcCIsImV4cCI6MTc2NzIyNTg5MCwiaWF0IjoxNzY3MjI1NTkwLCJuYmYiOjE3NjcyMjU1OTAsImp0aSI6ImotMSIsImNsaWVudF9pZCI6IndlYiIsInNpZCI6InMtMSIsInBlcm1zIjpbIm9yZGVyLm93bi5yZWFkIiwiLW9yZGVyLm93bi5yZWFkLmNvc3QiXSwicGVybXNfdiI6MX0.p56VkboBvM92XcsgCnwbHSWkKeOK79l1ACxOLUULudb7-Y4atvrmkk0j2q-YMQCcRZnu0SgiHUbzzSVVXDaTcQ",
+      "validator": {
+        "revocation_list": "eyJhbGciOiJFUzI1NiIsInR5cCI6InJldm9jYXRpb25zK2p3dCIsImtpZCI6IjhHLTdjZ0ozWllxRXV6S3Y2bzBQTlF0UmI3MUtRSVFDNFJqUXZha2VFM2MifQ.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJpYXQiOjE3NjcyMjU2MDAsInNpbmNlIjoxNzY3MjI1MjcwLCJzaWRzIjpbInMtb3RoZXIiXSwiY2xpZW50cyI6eyJvdGhlciI6MTc2NzIyNTYwMH19.2DcnpM3mTSekAf3zhcVxgtZF1jk5HTLy3mxROlD5UErUktOAN1dN8dnNzpsyI6cWJStyePz_HY9brdH9himpbg",
+        "source_error": "revocation_keys"
+      },
+      "expect": "refuse",
+      "reason": "revocation list unavailable",
+      "note": "The key source the list is checked with fails with an error of its own: it's a list never received."
     }
   ]
 }

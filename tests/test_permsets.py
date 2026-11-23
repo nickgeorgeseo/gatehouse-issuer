@@ -143,6 +143,35 @@ def test_a_fetch_that_fails_is_unavailable():
         PermissionSetCache("https://auth.example.com", fetch=down).get(doc({"a": ["*"]})[0])
 
 
+class _Broken(Exception):
+    """An error of a source's own: none of the ones this package defines."""
+
+
+def test_a_fetcher_failing_with_an_error_of_its_own_is_unavailable_and_retried_later():
+    """As in JavaScript (B75): any failure is recorded, and chained."""
+    calls = []
+
+    def broken(url, timeout, max_bytes):
+        calls.append(url)
+        raise _Broken("fell over")
+
+    cache = PermissionSetCache("https://auth.example.com", fetch=broken)
+    for _ in range(2):
+        with pytest.raises(SetsUnavailable):
+            cache.get(doc({"a": ["*"]})[0])
+    assert len(calls) == 1, "not refetched inside retry_seconds"
+    with pytest.raises(SetsUnavailable) as info:
+        PermissionSetCache("https://auth.example.com", fetch=broken).get(doc({"a": ["*"]})[0])
+    assert isinstance(info.value.__cause__, _Broken)
+
+
+def test_an_empty_base_url_is_refused_not_taken_for_the_default():
+    with pytest.raises(ValueError, match="^base_url is empty$"):
+        PermissionSetCache("https://auth.example.com", base_url="")
+    assert PermissionSetCache("https://auth.example.com", base_url=None).base_url == \
+        "https://auth.example.com/permission-sets/"
+
+
 def test_the_cache_keeps_only_so_many_versions():
     bodies = {}
     for i in range(5):
@@ -264,6 +293,24 @@ def test_a_set_the_document_doesnt_have_refuses_the_token(minter):
     with pytest.raises(InvalidToken) as info:
         minter.validator(permission_sets=sets).verify(token)
     assert info.value.reason == "unknown permission set"
+
+
+class _BrokenSets:
+    def get(self, version):
+        raise _Broken("fell over")
+
+    async def aget(self, version):
+        raise _Broken("fell over")
+
+
+def test_a_permission_set_source_failing_with_an_error_of_its_own_refuses_the_token_chained(minter):
+    token, _ = ref_token(minter, {"buyer": ["*"]})
+    v = minter.validator(permission_sets=_BrokenSets())
+    for verify in (v.verify, lambda t: anyio.run(v.averify, t)):
+        with pytest.raises(InvalidToken) as info:
+            verify(token)
+        assert info.value.reason == "permission sets unavailable"
+        assert isinstance(info.value.__cause__, _Broken)
 
 
 def test_a_version_nobody_serves_refuses_the_token(minter):

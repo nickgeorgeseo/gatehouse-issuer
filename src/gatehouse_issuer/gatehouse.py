@@ -49,7 +49,7 @@ except ImportError as exc:  # pragma: no cover - depends on what's installed
 from .claims import AuthorizationDetail, parse_authorization_details
 from .jwks import KeySource
 from .permissions import PERMS_VERSION, SCOPES, MalformedPermission, MalformedRequest, PermissionSet, Scope, is_name
-from .validator import ConfigurationError, InvalidToken, TokenValidator, VerifiedToken
+from .validator import ConfigurationError, InvalidToken, TokenValidator, VerifiedToken, check_dev
 
 __all__ = [
     "IssuerTokenVerifier",
@@ -101,6 +101,7 @@ class IssuerTokenVerifier:
     ) -> None:
         if not isinstance(audience, str) or not audience.strip():
             raise ConfigurationError("IssuerTokenVerifier needs audience: this MCP server's own resource URL")
+        check_dev(dev)  # checked even when a validator is given, which then decides dev mode itself
         self.validator = validator or TokenValidator(
             issuer, audience, keys=keys, jwks_url=jwks_url, leeway=leeway, dev=dev, introspect=introspect,
             permission_sets=permission_sets, revocations=revocations,

@@ -9,8 +9,11 @@ same reasons. Both pass the shared vectors in
 [`spec/vectors.json`](../spec/vectors.json).
 
 There are no runtime dependencies. It needs only WebCrypto and `fetch`, so it
-runs on Node 22.12+ (tested on 22, 24 and 26), Cloudflare Workers, Deno and
-Bun. It's ESM only; Node 22.12+ can `require()` it.
+runs on Node 22.12+, Cloudflare Workers, Deno and Bun. CI runs the whole test
+suite on Node 22.12, 24 and 26, and runs the built package through both vector
+files and an end-to-end validation on Deno 2, Bun 1 and workerd (the Workers
+runtime, through Miniflare): `npm run smoke` does Node and workerd locally.
+It's ESM only; Node 22.12+ can `require()` it.
 
 > Not on npm yet: it's published with gatehouse-issuer 0.1.0.
 
@@ -117,7 +120,8 @@ app.use("/mcp", requireBearerAuth({ verifier, expectedResource: new URL("https:/
 
 A refused token gets a 401 with a `WWW-Authenticate` challenge, and the
 validator's reason as its description. On `fetch(request)` hosts (Workers,
-Deno) use `requireBearerAuth` from `@modelcontextprotocol/server`.
+Deno) use `requireBearerAuth` from `@modelcontextprotocol/server`; CI tests
+this adapter on Node only.
 
 ## What's checked
 
