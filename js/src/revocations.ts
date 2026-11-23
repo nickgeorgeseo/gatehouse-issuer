@@ -127,6 +127,8 @@ export class RevocationList {
       throw new RangeError(`maxStale must be more than 0 and at most ${MAX_STALE} seconds: a list older than that defeats strict mode`);
     }
     if (!(poll > 0 && poll < maxStale)) throw new RangeError("pollSeconds must be more than 0 and less than maxStale");
+    // Left out means the issuer's own /revocations; an empty string is a mistake, not that.
+    if (options.url === "") throw new TypeError("url is empty");
     this.issuer = issuer;
     this.url = checkFetchUrl(options.url ?? issuerUrl(issuer, REVOCATIONS_PATH));
     this.ownKeys = options.keys ?? null;

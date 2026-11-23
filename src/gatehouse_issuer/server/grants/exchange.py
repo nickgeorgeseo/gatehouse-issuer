@@ -2,9 +2,9 @@
 
 **Sign-in.** A public client sends the user's upstream ID token
 (``subject_token_type`` ``...:id_token``) and the ``resource`` it wants a
-token for. The issuer checks the ID token, maps it to a member, runs the
-admission hooks, starts a session, and returns an access token and a
-refresh token.
+token for. The issuer checks the ID token, maps it to a member (or, with
+``new_members:``, makes one, decision B69), runs the admission hooks,
+starts a session, and returns an access token and a refresh token.
 
 **An agent acting for the user.** An agent backend sends the user's access
 token (``...:access_token``), which must have been issued for the agent's
@@ -15,7 +15,9 @@ token that:
 - has that resource as its audience,
 - names the agent in ``act`` and as ``client_id``,
 - holds the user's permissions intersected with the agent's ceiling, and
-  with any ``authorization_details`` the agent sent (decision B12),
+  with any ``authorization_details`` (decision B12): the user's, when the
+  user's token is pinned (B65), and the agent may only narrow those; else
+  the agent's own, which never lift its ``needs_user_pin`` (B66),
 - shares the user's session, and expires with the user's token or after
   ``tokens.agent_seconds``, whichever is sooner. There's no refresh token.
 """
@@ -25,16 +27,17 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from ...claims import agent_subject, parse_authorization_details
+from ...claims import agent_subject
 from ...permissions import PermissionSet
 from ...validator import InvalidToken
-from ..access_requests import note_refusal, profile
-from ..admission import Reject, run_hooks
-from ..errors import OAuthError, access_denied, invalid_client, invalid_grant, invalid_request, unauthorized_client
+from ..access_requests import profile
+from ..errors import OAuthError, invalid_client, invalid_grant, invalid_request, unauthorized_client
+from ..joining import sign_in_member
 from ..membership import RESERVED_CLIENT_IDS, PublicClient
 from ..upstream import UpstreamRejected
 from ..permsets import PermsBasis
 from . import ACCESS_TOKEN_TYPE, ID_TOKEN_TYPE, JWT_TOKEN_TYPE, TOKEN_EXCHANGE, TokenRequest
+from .pins import cut_needing_user_pin, parse_details, pinned_perms, within_user_pins
 
 if TYPE_CHECKING:
     from ..issuer import Issuer
@@ -67,7 +70,7 @@ class TokenExchangeGrant:
         if request.get("client_assertion"):
             raise invalid_request("sign-in is for public clients: send client_id and no client_assertion")
         if request.get("authorization_details"):
-            raise invalid_request("authorization_details is for an agent's exchange, not sign-in")
+            raise invalid_request("authorization_details is for a refresh or an agent's exchange, not sign-in")
         directory = issuer.directory
         client_id = request.require("client_id")
         client = directory.client(client_id)
@@ -86,23 +89,17 @@ class TokenExchangeGrant:
         except UpstreamRejected as exc:
             raise invalid_grant(f"the ID token was refused: {exc.reason}").with_audit(**audit) from None
 
-        member = directory.member_by_upstream(identity.subject)
-        if member is None:
-            # Refused as B3 says, and kept for an admin to approve (B58 to B64).
-            await note_refusal(issuer, upstream_issuer=identity.issuer, upstream_subject=identity.subject,
-                               details=profile(identity.claims), client_id=client_id)
-            raise access_denied("this user isn't a member", audit_reason="no membership").with_audit(**audit)
-        audit["sub"] = member.id
-
         stored = {"iss": identity.issuer, "sub": identity.subject}
         for name in issuer.config.upstream.session_claims:
             if name in identity.claims:
                 stored[name] = identity.claims[name]
-        outcome = await run_hooks(issuer.hooks, stored, member, "login")
-        if isinstance(outcome, Reject):
-            issuer.record("admission_rejected", outcome="refused", reason=outcome.reason, grant="id_token",
-                          sub=member.id, client_id=client_id)
-            raise access_denied(outcome.reason).with_audit(recorded=True)
+        try:
+            member = await sign_in_member(issuer, identity.subject, claims=identity.claims, hook_claims=stored,
+                                          grant="id_token", client_id=client_id,
+                                          upstream_issuer=identity.issuer, profile=profile(identity.claims))
+        except OAuthError as exc:
+            raise (exc if exc.recorded else exc.with_audit(**audit)) from None
+        audit["sub"] = member.id
 
         perms = directory.permissions_for(member.groups)
         now = issuer.now()
@@ -159,18 +156,21 @@ class TokenExchangeGrant:
             raise invalid_grant("the user is no longer a member").with_audit(**audit)
 
         target = issuer.target(request, agent.resources, audit)
-        details = None
-        raw_details = request.get("authorization_details")
-        if raw_details is not None:
-            try:
-                details = parse_authorization_details(json.loads(raw_details))
-            except (ValueError, TypeError) as exc:
-                raise OAuthError("invalid_authorization_details", str(exc)).with_audit(**audit) from None
+        requested = parse_details(request.get("authorization_details"), audit)
+        ceiling, cut = agent.ceiling, None
+        if subject.authorization_details:
+            # The user pinned this token at refresh (B65): the agent may only narrow it.
+            details, pinned_by = within_user_pins(requested, subject.authorization_details, audit), "user"
+        else:
+            details, pinned_by = requested, "agent" if requested else None
+            if len(agent.needs_user_pin):
+                # B66: without the user's pin these are out, whatever the agent pins itself.
+                ceiling, cut = cut_needing_user_pin(ceiling, agent.needs_user_pin), agent.needs_user_pin.to_claim()
 
-        perms = subject.perms.intersect(agent.ceiling)
-        narrowing = agent.ceiling
+        perms = subject.perms.intersect(ceiling)
+        narrowing = ceiling
         if details:
-            pinned = PermissionSet.from_claim([p for d in details for p in d.patterns()])
+            pinned = pinned_perms(details)
             perms = perms.intersect(pinned)
             narrowing = narrowing.intersect(pinned)
         basis = None
@@ -194,5 +194,6 @@ class TokenExchangeGrant:
             sub=subject.subject, client_id=agent_id, act=act, aud=target, scope=scope,
             subject_client_id=subject.client_id, subject_jti=subject.token_id,
             authorization_details=[d.to_claim() for d in details] if details else None,
+            pinned_by=pinned_by, needs_user_pin=cut,
         )
         return issuer.token_response(token, claims, exchange=True)

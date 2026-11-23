@@ -107,7 +107,7 @@ function title(kicker, lines, y = 178) {
 // ---- scene 1: the problem
 function sHook(t) {
   let s = text(M, 150, "MCP + AI AGENTS", { fam: "JB", size: 36 });
-  ["Your AI agent is holding", "your user’s token."].forEach((l, i) => { s += text(M, 290 + i * 122, l, { size: 108, fit: W - 2 * M }); });
+  ["Your AI agent calls tools", "with your user’s token."].forEach((l, i) => { s += text(M, 290 + i * 122, l, { size: 108, fit: W - 2 * M }); });
   const { a, dy } = appear(t, 1.0, .35);
   if (a > 0) {
     const q = "All of it.", w = width(q, "SG", 700, 88);
@@ -120,39 +120,44 @@ function sHook(t) {
 }
 
 // ---- scene 2: the architecture
+// Nodes are 300 wide (the issuer 340) so the gaps fit the 23px token labels:
+// at README width they're the smallest text on screen.
 const NODES = {
-  idp:   { x: 96,   y: 260, w: 320, h: 120, title: "Identity provider", sub: "Firebase · Auth0 · any OIDC", at: .3 },
-  app:   { x: 96,   y: 540, w: 320, h: 120, title: "Your app", sub: "where alice signs in", at: .4 },
-  iss:   { x: 640,  y: 236, w: 320, h: 168, dark: true, at: .5 },
-  agent: { x: 640,  y: 540, w: 320, h: 120, title: "Agent backend", sub: "support-bot, for alice", at: .6 },
-  api:   { x: 1184, y: 260, w: 320, h: 120, title: "Your APIs", sub: "check tokens offline", at: .7, nokey: true },
-  mcp:   { x: 1184, y: 540, w: 320, h: 120, title: "MCP server", sub: "mcp-gatehouse", at: .8, nokey: true },
+  idp:   { x: 96,   y: 260, w: 300, h: 120, title: "Identity provider", sub: "Firebase · Auth0 · any OIDC", at: .3 },
+  app:   { x: 96,   y: 540, w: 300, h: 120, title: "Your app", sub: "where alice signs in", at: .4 },
+  iss:   { x: 630,  y: 236, w: 340, h: 168, dark: true, at: .5 },
+  agent: { x: 650,  y: 540, w: 300, h: 120, title: "Agent backend", sub: "support-bot, for alice", at: .6 },
+  api:   { x: 1204, y: 260, w: 300, h: 120, title: "Your APIs", sub: "check her token offline", at: .7, nokey: true },
+  mcp:   { x: 1204, y: 540, w: 300, h: 120, title: "MCP server", sub: "mcp-gatehouse", at: .8, nokey: true },
 };
 
 // p: endpoints; n: step badge; lab: label centre and alignment; both: arrowheads at both ends
 const EDGES = [
-  { id: "e1", p: [[256, 540], [256, 380]], both: true, n: 1, label: "sign in", lx: 276, ly: 460, align: "start", step: 1, at: 1.4,
+  { id: "e1", p: [[246, 540], [246, 380]], both: true, n: 1, label: "sign in", lx: 266, ly: 460, align: "start", step: 1, at: 1.4,
     dots: [[1.8, 2.25, 0], [2.3, 2.75, 1]] },
-  { id: "e2", p: [[380, 540], [680, 404]], both: true, n: 2, label: "ID token", lx: 530, ly: 472, step: 2, at: 3.2,
-    dots: [[3.6, 4.05, 0], [4.1, 4.55, 1]] },
-  { id: "e3", p: [[416, 600], [640, 600]], label: "alice’s token", lx: 528, ly: 572, step: 3, at: 5.0,
-    dots: [[5.4, 5.8, 0]] },
-  { id: "e4", p: [[800, 540], [800, 404]], both: true, n: 3, label: "exchange", lx: 820, ly: 472, align: "start", step: 3, at: 5.6,
-    dots: [[6.0, 6.35, 0], [6.4, 6.75, 1]] },
-  { id: "e5", p: [[960, 600], [1184, 600]], n: 4, label: "agent’s token", lx: 1072, ly: 572, step: 4, at: 7.0,
-    dots: [[7.4, 7.85, 0]] },
-  { id: "e6", p: [[960, 320], [1184, 320]], dash: true, n: 5, label: "JWKS", lx: 1072, ly: 292, step: 5, at: 8.6, dots: [] },
-  { id: "e7", p: [[920, 404], [1220, 540]], dash: true, n: 5, label: "JWKS", lx: 1070, ly: 472, step: 5, at: 8.6, dots: [] },
+  { id: "e2", p: [[370, 540], [680, 404]], both: true, n: 2, label: "ID token", lx: 548, ly: 472, step: 2, at: 3.5,
+    dots: [[3.9, 4.35, 0], [4.4, 4.85, 1]] },
+  { id: "e3", p: [[396, 600], [650, 600]], label: "alice’s token", lx: 523, ly: 572, step: 3, at: 5.6,
+    dots: [[6.0, 6.4, 0]] },
+  { id: "e4", p: [[800, 540], [800, 404]], both: true, n: 3, label: "exchange", lx: 820, ly: 472, align: "start", step: 3, at: 6.2,
+    dots: [[6.6, 6.95, 0], [7.0, 7.35, 1]] },
+  { id: "e5", p: [[950, 600], [1204, 600]], n: 4, label: "agent’s token", lx: 1077, ly: 572, step: 4, at: 7.8,
+    dots: [[8.2, 8.65, 0]] },
+  { id: "e6", p: [[970, 320], [1204, 320]], dash: true, n: 5, label: "JWKS", lx: 1087, ly: 292, step: 5, at: 9.9, dots: [] },
+  { id: "e7", p: [[920, 404], [1240, 540]], dash: true, n: 5, label: "JWKS", lx: 1080, ly: 472, step: 5, at: 9.9, dots: [] },
 ];
 
+// The last caption repeats step 5's badge: it's the same step, and its point.
 const STEPS = [
   { n: 1, at: 1.4, cap: "alice signs in with the identity provider you already use." },
-  { n: 2, at: 3.2, cap: "The issuer swaps her ID token for a 5-minute access token." },
-  { n: 3, at: 5.0, cap: "Her agent trades that for its own token (an RFC 8693 exchange)." },
-  { n: 4, at: 7.0, cap: "The MCP server gets the agent’s token. Never hers." },
-  { n: 5, at: 8.6, cap: "Everyone checks tokens offline, with public keys. Only the issuer can mint." },
+  { n: 2, at: 3.5, cap: "The issuer swaps her ID token for a 5-minute access token." },
+  { n: 3, at: 5.6, cap: "Her agent trades that for its own token (an RFC 8693 exchange)." },
+  { n: 4, at: 7.8, cap: "The MCP server gets the agent’s token. Never hers." },
+  { n: 5, at: 9.9, cap: "Your services check tokens offline, with public keys (JWKS)." },
+  { n: 5, at: 12.0, cap: "They hold no key, so a hijacked MCP server can’t mint a token." },
 ];
-const NOKEY_AT = 9.2;
+const NOKEY_AT = 12.0;
+const LABEL = 23;
 
 function badge(cx, cy, n, a = 1) {
   return `<g opacity="${a}"><circle cx="${cx}" cy="${cy}" r="14" fill="${C.gold7}"/>` +
@@ -161,12 +166,12 @@ function badge(cx, cy, n, a = 1) {
 
 function edgeLabel(e, a) {
   if (a <= 0) return "";
-  const tw = width(e.label, "JB", 700, 20), bw = e.n ? 36 : 0, pad = 10;
+  const tw = width(e.label, "JB", 700, LABEL), bw = e.n ? 36 : 0, pad = 10;
   const total = bw + tw + pad * 2;
   const x0 = e.align === "start" ? e.lx : e.lx - total / 2;
-  let s = `<g opacity="${a}">` + rect(x0, e.ly - 19, x0 + total, e.ly + 19, 10, { fill: C.paper });
+  let s = `<g opacity="${a}">` + rect(x0, e.ly - 20, x0 + total, e.ly + 20, 10, { fill: C.paper });
   if (e.n) s += badge(x0 + pad + 14, e.ly, e.n);
-  s += text(x0 + pad + bw, e.ly + 1, e.label, { fam: "JB", size: 20, fill: C.ink, base: "central" });
+  s += text(x0 + pad + bw, e.ly + 1, e.label, { fam: "JB", size: LABEL, fill: C.ink, base: "central" });
   return s + "</g>";
 }
 
@@ -211,14 +216,14 @@ function node(n, t, stat) {
   if (n.dark) {
     s += rect(x, y, x + n.w, y + n.h, 22, { fill: C.ink });
     s += text(cx, y + 48, "gatehouse-issuer", { fam: "JB", size: 28, fill: C.gold3, anchor: "middle" });
-    s += text(cx, y + 96, "Mints every token", { size: 32, fill: C.paper, anchor: "middle" });
-    const cap = "the only signing key", cw = width(cap, "SG", 500, 22), x0 = cx - (cw + 52) / 2;
+    s += text(cx, y + 96, "Mints access tokens", { size: 32, fill: C.paper, anchor: "middle", fit: n.w - 24 });
+    const cap = "the only minting key", cw = width(cap, "SG", 500, 22), x0 = cx - (cw + 52) / 2;
     s += keyIcon(x0 + 8, y + 132, 22, C.gold3);
     s += text(x0 + 52, y + 132, cap, { wt: 500, size: 22, fill: C.soft, base: "central" });
   } else {
     s += rect(x, y, x + n.w, y + n.h, 20, { fill: C.raised, stroke: C.rule, sw: 2 });
-    s += text(cx, y + 54, n.title, { size: 32, anchor: "middle" });
-    s += text(cx, y + 90, n.sub, { wt: 500, size: 22, fill: C.muted, anchor: "middle" });
+    s += text(cx, y + 54, n.title, { size: 32, anchor: "middle", fit: n.w - 28 });
+    s += text(cx, y + 90, n.sub, { wt: 500, size: 22, fill: C.muted, anchor: "middle", fit: n.w - 24 });
   }
   s += "</g>";
   if (n.nokey) {
@@ -257,44 +262,50 @@ const CLAIMS = [
   ["aud", "The MCP server, nowhere else"],
   ["act", "agent:support-bot, for alice"],
   ["perms", "Hers, cut to the agent’s ceiling"],
-  ["authorization_details", "Order 4418: cancel, nothing else"],
+  ["authorization_details", "Order 4418: cancel, nothing else", "optional"],
   ["exp", "5 minutes"],
 ];
 
 function sToken(t) {
   let s = title("THE AGENT’S TOKEN", ["As narrow", "as the task."]);
-  const k = appear(t, 2.9);
+  const k = appear(t, 3.1);
   s += text(M, 470 + k.dy, "alice’s own token never", { wt: 500, size: 44, fill: C.muted, a: k.a });
   s += text(M, 526 + k.dy, "reaches the MCP server.", { wt: 500, size: 44, fill: C.muted, a: k.a });
   s += rect(COL - 40, 110, W - M, 740, 32, { fill: C.ink });
-  CLAIMS.forEach(([key, val], i) => {
-    const { a, dy } = appear(t, .4 + i * .45, .4);
+  CLAIMS.forEach(([key, val, tag], i) => {
+    const { a, dy } = appear(t, .4 + i * .5, .4);
     const y = 182 + i * 112 + dy;
     s += text(COL + 8, y, key, { fam: "JB", size: 26, fill: C.gold3, a });
+    if (tag) {
+      const tx = COL + 8 + width(key, "JB", 700, 26) + 16, tw = width(tag, "JB", 700, 17);
+      s += rect(tx, y - 22, tx + tw + 22, y + 4, 13, { stroke: C.gold3, sw: 1.5, a });
+      s += text(tx + 11, y - 8, tag, { fam: "JB", size: 17, fill: C.gold3, a, base: "central" });
+    }
     s += text(COL + 8, y + 50, val, { size: 40, fill: C.paper, a, fit: W - M - COL - 48 });
   });
   return s;
 }
 
-// ---- scene 4: what the MCP server refuses
+// ---- scene 4: what gets refused. Every row is one the agent's token adds:
+// none of them would be refused if the agent called tools with her token.
 const CALLS = [
-  [false, "alice’s own token", "401: it was minted for the agent"],
-  [false, "Order 4420", "belongs to someone else"],
-  [false, "Order 4417", "token is pinned to order 4418"],
-  [true, "Cancel order 4418", "alice via support-bot, approved"],
+  [false, "Her token, at the MCP server", "401: it’s for the agent backend"],
+  [false, "Agent’s token, at your API", "refused: it’s only for the MCP server"],
+  [false, "Cancel order 4417", "token is pinned to order 4418"],
+  [true, "Cancel order 4418", "alice via support-bot, after a human’s OK"],
 ];
 
 function sRefused(t) {
-  let s = title("AT THE MCP SERVER", ["Off-task calls", "are refused."]);
-  const k = appear(t, 3.3);
+  let s = title("WHAT GETS THROUGH", ["Off-task calls", "are refused."]);
+  const k = appear(t, 3.8);
   s += text(M, 470 + k.dy, "Every audit line says who,", { wt: 500, size: 44, fill: C.muted, a: k.a });
   s += text(M, 526 + k.dy, "via what, and why.", { wt: 500, size: 44, fill: C.muted, a: k.a });
   CALLS.forEach(([ok, head, why], i) => {
-    const at = .45 + i * .65, { a, dy } = appear(t, at, .35);
+    const at = .5 + i * .8, { a, dy } = appear(t, at, .35);
     const y = 130 + i * 150 + dy;
     if (a <= 0) return;
     s += (ok ? check : cross)(COL + 34, y + 40, 34, clamp((t - at) / .45));
-    s += text(COL + 96, y + 36, head, { size: 42, a });
+    s += text(COL + 96, y + 36, head, { size: 40, a, fit: W - M - COL - 96 });
     s += text(COL + 96, y + 80, why, { wt: 500, size: 30, fill: C.muted, a, fit: W - M - COL - 96 });
     if (i < CALLS.length - 1) s += `<line x1="${COL}" y1="${y + 122}" x2="${W - M}" y2="${y + 122}" stroke="${C.rule}" stroke-width="2" opacity="${a}"/>`;
   });
@@ -320,10 +331,10 @@ function sEnd(t) {
 }
 
 const SCENES = [
-  { fn: sHook, dur: 3.6, bg: C.goldHi, footer: false },
-  { fn: sDiagram, dur: 11.6, bg: C.paper, footer: true },
-  { fn: sToken, dur: 5.4, bg: C.paper, footer: true },
-  { fn: sRefused, dur: 5.4, bg: C.paper, footer: true },
+  { fn: sHook, dur: 4.6, bg: C.goldHi, footer: false },
+  { fn: sDiagram, dur: 14.8, bg: C.paper, footer: true },
+  { fn: sToken, dur: 7.2, bg: C.paper, footer: true },
+  { fn: sRefused, dur: 7.6, bg: C.paper, footer: true },
   { fn: sEnd, dur: 4.2, bg: C.paper, footer: false },
 ];
 const TOTAL = SCENES.reduce((n, s) => n + s.dur, 0);

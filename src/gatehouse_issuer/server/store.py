@@ -768,6 +768,24 @@ class SqlStore:
                         json.dumps(dict(member.metadata)), now))
             return True
 
+    def join_member(self, member: Member, *, now: int) -> Member:
+        """Create ``member`` unless a member already has its upstream
+        subject, and return whichever has it: two first sign-ins at once
+        make one member (B69). ``ValueError`` if its ID is taken."""
+        with self._write() as db:
+            self._lock_members(db)
+            row = db.execute("SELECT * FROM members WHERE upstream_subject = ?",
+                             (member.upstream_subject,)).fetchone()
+            if row is not None:
+                return _member(row)  # type: ignore[return-value]
+            if db.execute("SELECT 1 AS ok FROM members WHERE id = ?", (member.id,)).fetchone() is not None:
+                raise ValueError("that member ID is taken")
+            db.execute("INSERT INTO members (id, upstream_subject, groups, org, metadata, updated_at)"
+                       " VALUES (?, ?, ?, ?, ?, ?)",
+                       (member.id, member.upstream_subject, json.dumps(list(member.groups)), member.org,
+                        json.dumps(dict(member.metadata)), now))
+            return member
+
     def delete_member(self, member_id: str) -> bool:
         with self._write() as db:
             return db.execute("DELETE FROM members WHERE id = ?", (member_id,)).rowcount == 1

@@ -7,8 +7,9 @@ and for your own front ends (decisions B14 to B16, B23, B24).
    S256, one ``resource`` the client may reach, the scopes), records the
    request for ten minutes, binds it to this browser with a ``__Host-``
    cookie, and sends the user to sign in (:mod:`.login`).
-2. Back from the upstream, the issuer maps the user to a member and runs
-   the ``login`` admission hooks.
+2. Back from the upstream, the issuer maps the user to a member (or, with
+   ``new_members:``, makes one, decision B69) and runs the ``login``
+   admission hooks.
 3. A client that isn't first-party gets a consent page, unless the member
    consented to the same client, resource and scopes in the last
    ``authorize.consent_days``.
@@ -32,10 +33,10 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from ...csrf import CsrfRefused, check_csrf
-from ..access_requests import note_refusal, profile
-from ..admission import Reject, run_hooks
+from ..access_requests import profile
 from ..clients.redirects import is_loopback_redirect, redirect_matches
 from ..errors import OAuthError
+from ..joining import sign_in_member
 from ..store import PendingAuthorization, hash_secret
 from ..upstream import UpstreamIdentity
 from . import pages
@@ -159,16 +160,16 @@ class AuthorizeEndpoint:
         return pages.redirect(uri + ("&" if "?" in uri else "?") + urllib.parse.urlencode(query), status=303)
 
     def _refuse(self, request: Mapping[str, Any], error: str, description: str, *, record: bool = True,
-                **audit: Any) -> Response:
+                audit_reason: str | None = None, **audit: Any) -> Response:
         if record:
-            self.issuer.record("authorize_refused", outcome="refused", reason=f"{error}: {description}",
+            self.issuer.record("authorize_refused", outcome="refused", reason=f"{error}: {audit_reason or description}",
                                client_id=request.get("client_id"), aud=request.get("resource"), **audit)
         return self._back(request, error=error, error_description=description)
 
     async def fail(self, pending: PendingAuthorization, error: str, description: str, *, record: bool = True,
-                   **audit: Any) -> Response:
+                   audit_reason: str | None = None, **audit: Any) -> Response:
         await self.issuer.db(self.store.finish_pending, pending.handle, now=self.issuer.now())
-        return self._refuse(pending.request, error, description, record=record, **audit)
+        return self._refuse(pending.request, error, description, record=record, audit_reason=audit_reason, **audit)
 
     # --- the endpoints -------------------------------------------------------------------------
 
@@ -250,6 +251,11 @@ class AuthorizeEndpoint:
         record: dict[str, Any] = {"upstream": json.loads(json.dumps(stored, default=str))}
         if self.issuer.access_requests is not None:
             record["profile"] = profile(identity.claims)
+        settings = self.issuer.directory.new_members
+        if settings is not None:
+            # What deciding a join reads (B69, B72), kept until the sign-in ends.
+            join = {name: identity.claims[name] for name in settings.claims if name in identity.claims}
+            record["join"] = json.loads(json.dumps(join, default=str))
         return record
 
     async def signed_in(self, pending: PendingAuthorization, identity: UpstreamIdentity, request: Request) -> Response:
@@ -263,24 +269,17 @@ class AuthorizeEndpoint:
     async def after_sign_in(self, pending: PendingAuthorization, request: Request) -> Response:
         assert pending.identity is not None
         upstream = pending.identity["upstream"]
-        directory = self.issuer.directory
-        member = directory.member_by_upstream(upstream["sub"])
-        if member is None:
-            # Refused as B3 says, and kept for an admin to approve (B58 to B64).
-            await note_refusal(self.issuer, upstream_issuer=upstream.get("iss", ""), upstream_subject=upstream["sub"],
-                               details=pending.identity.get("profile"), client_id=pending.request.get("client_id"))
-            return await self.fail(pending, "access_denied", "this user isn't a member")
-        outcome = await run_hooks(self.issuer.hooks, upstream, member, "login")
-        if isinstance(outcome, Reject):
-            self.issuer.record("admission_rejected", outcome="refused", reason=outcome.reason, grant="authorization_code",
-                               sub=member.id, client_id=pending.request["client_id"])
-            return await self.fail(pending, "access_denied", outcome.reason, sub=member.id)
         try:
-            client = await self.issuer.resolve_client(pending.request["client_id"])
+            member = await sign_in_member(self.issuer, upstream["sub"], claims=pending.identity.get("join", {}),
+                                          hook_claims=upstream, grant="authorization_code",
+                                          client_id=pending.request["client_id"], upstream_issuer=upstream.get("iss", ""),
+                                          profile=pending.identity.get("profile"))
         except OAuthError as exc:
-            return await self.fail(pending, "access_denied", exc.description, sub=member.id)
-        if client is None or not redirect_matches(client.redirect_uris, pending.request["redirect_uri"]):
-            return await self.fail(pending, "access_denied", "this app is no longer registered", sub=member.id)
+            return await self.fail(pending, "access_denied", exc.description, audit_reason=exc.audit_reason,
+                                   **exc.audit_fields)
+        client = await self.still_registered(pending, member.id)
+        if isinstance(client, Response):
+            return client
         req = pending.request
         if client.first_party or await self.issuer.db(
             self.store.consented, member_id=member.id, client_id=client.id, resource=req["resource"],
@@ -295,6 +294,27 @@ class AuthorizeEndpoint:
             resource=req["resource"], scopes=req["scope"].split(), perms=perms.to_claim(),
         )
 
+    async def still_registered(self, pending: PendingAuthorization, member_id: str | None) -> Any:
+        """The client, if it and the request's ``redirect_uri`` are still
+        registered; else the request ends with a page on the issuer. A
+        redirect URI that's no longer registered isn't known good, so nothing
+        is sent to it, not even an error (RFC 6749 §4.1.2.1)."""
+        req = pending.request
+        try:
+            client = await self.issuer.resolve_client(req["client_id"])
+        except OAuthError as exc:
+            client, reason = None, exc.audit_reason
+        else:
+            reason = "unknown client"
+        if client is not None and redirect_matches(client.redirect_uris, req["redirect_uri"]):
+            return client
+        if client is not None:
+            reason = "redirect_uri not registered"
+        await self.issuer.db(self.store.finish_pending, pending.handle, now=self.issuer.now())
+        self.issuer.record("authorize_refused", outcome="refused", reason=f"access_denied: {reason}",
+                           client_id=req["client_id"], aud=req.get("resource"), sub=member_id)
+        return pages.error("This app is no longer registered to sign in here.")
+
     async def consent(self, request: Request) -> Response:
         form, problem = await self.form(request)
         if problem is not None:
@@ -304,6 +324,9 @@ class AuthorizeEndpoint:
             return pending
         assert pending.identity is not None
         member = self.issuer.directory.member_by_upstream(pending.identity["upstream"]["sub"])
+        client = await self.still_registered(pending, member.id if member is not None else None)
+        if isinstance(client, Response):
+            return client
         if member is None:
             return await self.fail(pending, "access_denied", "this user isn't a member")
         req = pending.request

@@ -1,19 +1,25 @@
 // What the token vectors can't show: configuration, defaults, and the shape of a verified token.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
+  ACCESS_TOKEN_TYP,
   ConfigurationError,
   InvalidToken,
   JwksCache,
+  KeyUnavailable,
   PermissionSetCache,
   RevocationList,
   SCOPES,
   StaticKeys,
   StaticPermissionSets,
   TokenValidator,
+  UnknownKey,
   fieldsAllowed,
+  parseAuthorizationDetails,
   redact,
 } from "../src/index.js";
 import { FakeClock, ISSUER, MCP, accessToken, documentFor, keysFor, signer } from "./support.js";
@@ -34,9 +40,16 @@ test("the issuer must be https, with http only to localhost or in dev mode", () 
 });
 
 test("leeway is whole seconds, at most 300", () => {
-  for (const leeway of [-1, 301, 1.5]) {
-    assert.throws(() => new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys, leeway }), ConfigurationError);
+  for (const leeway of [-1, 301, 1.5, true, "30"] as unknown as number[]) {
+    assert.throws(() => new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys, leeway }), ConfigurationError, String(leeway));
   }
+});
+
+test("dev mode is on only for dev: true", () => {
+  for (const dev of [undefined, false, "yes", 1] as unknown as boolean[]) {
+    assert.equal(new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys, dev }).dev, false, String(dev));
+  }
+  assert.equal(new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys, dev: true }).dev, true);
 });
 
 test("the default key source is the issuer's JWKS", () => {
@@ -107,5 +120,132 @@ test("numeric settings that would switch a check off are refused", () => {
   assert.throws(() => new RevocationList(ISSUER, { leeway: NaN }), RangeError);
   for (const maxTokenBytes of [NaN, 0, Infinity]) {
     assert.throws(() => new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys, maxTokenBytes }));
+  }
+});
+
+test("an issuer is required", () => {
+  for (const issuer of [undefined, "", null, 42]) {
+    assert.throws(() => new TokenValidator({ issuer: issuer as string, audience: MCP, keys: noKeys }), (e: unknown) => e instanceof ConfigurationError && e.message === "an issuer URL is required");
+  }
+  for (const issuer of ["https://", "ftp://auth.example.com", "http://[::2]:8000"]) {
+    assert.throws(() => new TokenValidator({ issuer, audience: MCP, keys: noKeys }), ConfigurationError, issuer);
+  }
+  new TokenValidator({ issuer: "http://127.0.0.1:8000", audience: MCP, keys: noKeys });
+  new TokenValidator({ issuer: "http://[::1]:8000", audience: MCP, keys: noKeys });
+});
+
+test("the settings a validator was given are what it reports", () => {
+  const v = new TokenValidator({ issuer: ISSUER, audience: [MCP, "https://other.example.com"], keys: noKeys, leeway: 0, maxTokenBytes: 100 });
+  assert.equal(v.issuer, ISSUER);
+  assert.deepEqual([...v.audiences], [MCP, "https://other.example.com"]);
+  assert.ok(Object.isFrozen(v.audiences));
+  assert.equal(v.leeway, 0);
+  assert.equal(v.maxTokenBytes, 100);
+  assert.equal(v.dev, false);
+  assert.equal(v.keys, noKeys);
+  assert.equal(v.revocations, null);
+  const defaults = new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys });
+  assert.equal(defaults.leeway, 30);
+  assert.equal(defaults.maxTokenBytes, 16 * 1024);
+});
+
+test("jwksUrl moves the key fetch, and is held to https too", () => {
+  const v = new TokenValidator({ issuer: ISSUER, audience: MCP, jwksUrl: "https://keys.example.com/jwks" });
+  assert.equal((v.keys as JwksCache).url, "https://keys.example.com/jwks");
+  assert.throws(() => new TokenValidator({ issuer: ISSUER, audience: MCP, jwksUrl: "http://keys.example.com/jwks" }), TypeError);
+});
+
+test("an empty jwksUrl is refused, not taken for the default; left out, it is the issuer's", () => {
+  for (const keys of [undefined, noKeys]) {
+    assert.throws(
+      () => new TokenValidator({ issuer: ISSUER, audience: MCP, jwksUrl: "", ...(keys ? { keys } : {}) }),
+      (e: unknown) => e instanceof ConfigurationError && e.message === "jwksUrl is empty",
+    );
+  }
+  const v = new TokenValidator({ issuer: ISSUER, audience: MCP, jwksUrl: undefined });
+  assert.equal((v.keys as JwksCache).url, `${ISSUER}/.well-known/jwks.json`);
+});
+
+test("a key source's failures become unknown kid, or issuer keys unavailable", async () => {
+  const key = await signer();
+  const clock = new FakeClock();
+  const token = await accessToken(key, clock.now);
+  const failing = (error: Error) => new TokenValidator({ issuer: ISSUER, audience: MCP, clock: clock.read, keys: { get: async () => { throw error; } } });
+  const reason = async (v: TokenValidator) => v.verify(token).then(() => "accepted", (e: unknown) => (e as InvalidToken).reason);
+  assert.equal(await reason(failing(new KeyUnavailable())), "issuer keys unavailable");
+  assert.equal(await reason(failing(new UnknownKey())), "unknown kid");
+  assert.equal(await reason(failing(new RangeError("a source of the deployer's own, falling over"))), "unknown kid");
+});
+
+test("a permission-set source's failure, whatever it is, is permission sets unavailable", async () => {
+  const key = await signer();
+  const clock = new FakeClock();
+  const [v] = await documentFor({ buyer: ["order.own.read"] });
+  const token = await accessToken(key, clock.now, { perms: ["*"], perms_ref: { sets: ["buyer"], v } });
+  const broken = { get: async (): Promise<never> => { throw new RangeError("fell over"); } };
+  const validator = new TokenValidator({ issuer: ISSUER, audience: MCP, keys: keysFor(key), clock: clock.read, permissionSets: broken });
+  await assert.rejects(validator.verify(token), (e: unknown) => e instanceof InvalidToken && e.reason === "permission sets unavailable");
+});
+
+test("the token's kid is what's asked of the key source", async () => {
+  const key = await signer("the-kid");
+  const clock = new FakeClock();
+  const asked: string[] = [];
+  const keys = keysFor(key);
+  const v = new TokenValidator({ issuer: ISSUER, audience: MCP, clock: clock.read, keys: { get: (kid) => (asked.push(kid), keys.get(kid)) } });
+  await v.verify(await accessToken(key, clock.now));
+  assert.deepEqual(asked, ["the-kid"]);
+});
+
+test("a verified token's fields", async () => {
+  const key = await signer();
+  const clock = new FakeClock();
+  const v = new TokenValidator({ issuer: ISSUER, audience: ["https://first.example.com", MCP], keys: keysFor(key), clock: clock.read });
+  const details = [{ type: "order", identifier: "4417", actions: ["read"] }];
+  const t = await v.verify(await accessToken(key, clock.now, { aud: [MCP, "https://first.example.com"], scope: "a b", org: "acme", authorization_details: details }));
+  assert.equal(t.issuer, ISSUER);
+  assert.equal(t.subject, "alice");
+  assert.equal(t.clientId, "web");
+  assert.equal(t.audience, "https://first.example.com", "the first configured audience the token names");
+  assert.equal(t.sessionId, "s-1");
+  assert.equal(t.tokenId, "j-1");
+  assert.equal(t.expiresAt, clock.now + 290);
+  assert.deepEqual([...t.scopes], ["a", "b"]);
+  assert.equal(t.org, "acme");
+  assert.equal(t.act, null);
+  assert.equal(t.agent, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(t.authorizationDetails)), details);
+  assert.ok(Object.isFrozen(t.authorizationDetails![0]));
+  assert.equal(t.permsRef, null);
+  assert.equal(t.dev, false);
+  assert.equal(t.perms.allows("order.own.read"), true);
+  const bare = await v.verify(await accessToken(key, clock.now));
+  assert.deepEqual([...bare.scopes], [], "no scope, no scopes");
+  assert.equal(bare.org, null);
+  assert.equal(bare.authorizationDetails, null);
+});
+
+test("anything but a string is not a token", async () => {
+  const v = new TokenValidator({ issuer: ISSUER, audience: MCP, keys: noKeys });
+  for (const token of [undefined, null, 42, {}, ["a.b.c"], ""]) {
+    await assert.rejects(v.verify(token), (e: unknown) => e instanceof InvalidToken && e.reason === "not a token", String(token));
+  }
+});
+
+test("parseAuthorizationDetails takes the shape the issuer accepts", () => {
+  assert.deepEqual(parseAuthorizationDetails([{ type: "order", identifier: null, actions: null }]), [{ type: "order" }], "null counts as absent");
+  assert.deepEqual(parseAuthorizationDetails([{ type: "order", actions: ["read", "cancel"] }]), [{ type: "order", actions: ["read", "cancel"] }]);
+  for (const bad of [[], {}, [{}], [{ type: "Order" }], [{ type: "order", locations: [] }], [{ type: "order", actions: [] }], [{ type: "order", identifier: "" }]]) {
+    assert.throws(() => parseAuthorizationDetails(bad), TypeError, JSON.stringify(bad));
+  }
+  assert.equal(ACCESS_TOKEN_TYP, "at+jwt");
+});
+
+test("the package can be loaded with require(), as the README says", () => {
+  // In a CommonJS process of its own (warnings off: Node 22 calls require(esm) experimental).
+  const script = (file: string, name: string) =>
+    `const m = require(${JSON.stringify(fileURLToPath(new URL(file, import.meta.url)))}); if (typeof m.${name} !== "function") process.exit(1);`;
+  for (const [file, name] of [["../src/index.js", "TokenValidator"], ["../src/mcp.js", "IssuerTokenVerifier"]] as const) {
+    execFileSync(process.execPath, ["--no-warnings", "-e", script(file, name)], { stdio: "pipe" });
   }
 });

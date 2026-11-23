@@ -107,13 +107,15 @@ A validator is configured with:
 |---|---|---|
 | `issuer` | required | an https URL; http only to a loopback host, or in dev mode |
 | `audience` | required | one string, or a list of them, none empty or blank. **A validator configured with no audience MUST refuse to start**: a token valid everywhere is what the audience is there to prevent. |
-| `leeway` | 30 | whole seconds, from 0 to 300 |
+| `leeway` | 30 | whole seconds, from 0 to 300 (a number: `true` isn't 1) |
 | `dev` | false | accept tokens marked `"dev": true` |
 | `max_token_bytes` | 16384 | |
 | revocation list | off | strict mode without a key (section 4.6), with `max_stale` (30 s, more than 0 and at most 60) and `poll_seconds` (5 s, less than `max_stale`) |
 
 A setting that breaks its rule is a configuration error: the validator
-doesn't start.
+doesn't start. Where the JWKS, the revocation list or the permission-set
+documents are fetched from defaults to the issuer's own URL when it's left
+out; set to an empty string, it's a configuration error, never the default.
 
 ### 4.2 The checks, in order
 
@@ -274,6 +276,20 @@ default leeway has refused such a token as expired already; one with more
 leeway, or a clock running behind the issuer's, refuses it here instead
 of trusting a list that no longer reaches it.
 
+### 4.7 A source that fails
+
+A validator may be given a key source, a permission-set source, or a
+fetcher of the deployer's own. When one fails with an error that isn't one
+the implementation defines (no such key, keys unavailable, a document
+unavailable), the token is refused all the same, never let through and
+never left to crash the caller: a key source's failure is `unknown kid`,
+a permission-set source's is `permission sets unavailable`, and a failed
+revocation-list fetch, or a key source failing while the list is checked,
+is a list never received (`revocation list unavailable` once there's no
+usable list). An implementation should keep the original error with the
+refusal, for whoever debugs the source, and should let an interrupt or a
+cancellation through rather than turn it into a refusal.
+
 ## 5. Test vectors
 
 [`token-vectors.json`](token-vectors.json) is an object with:
@@ -289,6 +305,10 @@ A case's `validator` may also set `revocation_list`: the text the issuer's
 `/revocations` returns for the case, or `null` for a fetch that fails. The
 validator is then in strict mode (section 4.6), with `max_stale` 30 unless
 the case sets `revocation_max_stale`, and its first poll happens at `now`.
+A case's `validator` may also set `source_error` (section 4.7) to make one
+source fail with an error the implementation doesn't define: `keys` (the
+validator's key source), `permission_sets`, `revocation_fetch` (fetching
+the list), or `revocation_keys` (the key source the list is checked with).
 | `cases` | the cases |
 
 Each case has:

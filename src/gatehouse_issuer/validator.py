@@ -52,6 +52,8 @@ from .revocations import Refused, RevocationList
 __all__ = ["ConfigurationError", "InvalidToken", "TokenValidator", "VerifiedToken"]
 
 _TYPS = (ACCESS_TOKEN_TYP, "application/" + ACCESS_TOKEN_TYP)
+_KEY_ERRORS = ((UnknownKey, "unknown kid"), (KeyUnavailable, "issuer keys unavailable"))
+_SETS_ERROR = (SetsUnavailable, "permission sets unavailable")
 _SCOPE_TOKEN = r"[\x21\x23-\x5b\x5d-\x7e]+"  # RFC 6749 §3.3
 _SCOPE = re.compile(f"{_SCOPE_TOKEN}(?: {_SCOPE_TOKEN})*")
 
@@ -117,12 +119,40 @@ def _check_audiences(audience: Any) -> tuple[str, ...]:
 
 
 @contextmanager
-def _refused(error: type[Exception], reason: str | None = None) -> Iterator[None]:
-    """Turn ``error`` into :class:`InvalidToken`, with ``reason`` or the error's own."""
+def _refused(error: type[Exception], reason: str | None = None, *, keep_cause: bool = False) -> Iterator[None]:
+    """Turn ``error`` into :class:`InvalidToken`, with ``reason`` or the error's own. With
+    ``keep_cause``, chained to what the error was (a revocation list's failed fetch, say)."""
     try:
         yield
     except error as exc:
-        raise InvalidToken(reason if reason is not None else exc.reason) from None  # type: ignore[attr-defined]
+        cause = exc.__cause__ if keep_cause else None
+        raise InvalidToken(reason if reason is not None else exc.reason) from cause  # type: ignore[attr-defined]
+
+
+@contextmanager
+def _source(reason: str, *known: tuple[type[Exception], str]) -> Iterator[None]:
+    """A call to a key or permission-set source. Its ``known`` errors are
+    refused with their reasons; anything else it raises (a source of the
+    deployer's own, failing in a way nobody foresaw) is refused with
+    ``reason``, as the JavaScript validator does, and chained so it can be
+    debugged. ``Exception`` only: a ``KeyboardInterrupt`` or a cancellation
+    still gets through."""
+    try:
+        yield
+    except Exception as exc:
+        for error, known_reason in known:
+            if isinstance(exc, error):
+                raise InvalidToken(known_reason) from None
+        raise InvalidToken(reason) from exc
+
+
+def check_dev(dev: Any) -> bool:
+    """``dev`` is exactly ``True`` or ``False``: a validator in dev mode
+    accepts tokens a ``--dev`` issuer minted, so a truthy string or number
+    mustn't switch it on by accident."""
+    if dev is not True and dev is not False:
+        raise ConfigurationError(f"dev must be True or False, not {type(dev).__name__}")
+    return dev
 
 
 class TokenValidator:
@@ -158,21 +188,26 @@ class TokenValidator:
         Off by default. It may be combined with ``introspect``, and is
         checked first. A list given no keys of its own checks its signature
         with this validator's."""
+        dev = check_dev(dev)
         self.issuer = _check_issuer(issuer, dev=dev)
         self.introspect = introspect
         if revocations is not None and getattr(revocations, "issuer", self.issuer).rstrip("/") != self.issuer.rstrip("/"):
             raise ConfigurationError("the revocation list is another issuer's")
         self.audiences = _check_audiences(audience)
-        if not isinstance(leeway, int) or not 0 <= leeway <= MAX_LEEWAY:
+        if type(leeway) is not int or not 0 <= leeway <= MAX_LEEWAY:  # a bool is no number of seconds
             raise ConfigurationError(f"leeway must be whole seconds between 0 and {MAX_LEEWAY}")
         self.leeway = leeway
-        self.dev = bool(dev)
+        self.dev = dev
         if type(max_token_bytes) is not int or max_token_bytes <= 0:
             raise ConfigurationError("max_token_bytes must be a positive whole number")
         self.max_token_bytes = max_token_bytes
         self._clock = clock
+        if jwks_url == "":
+            # Left out (None) means the issuer's own JWKS; an empty string is a mistake, not that.
+            raise ConfigurationError("jwks_url is empty")
         if keys is None:
-            keys = JWKSCache(jwks_url or issuer_url(self.issuer, JWKS_PATH), allowed_algs=(ES256,), strict=True)
+            keys = JWKSCache(issuer_url(self.issuer, JWKS_PATH) if jwks_url is None else jwks_url,
+                             allowed_algs=(ES256,), strict=True)
         self.keys = keys
         if revocations is not None:
             revocations.lend_keys(keys)
@@ -183,15 +218,16 @@ class TokenValidator:
 
     def verify(self, token: str) -> VerifiedToken:
         header = self._check_shape_and_header(token)
-        with _refused(UnknownKey, "unknown kid"), _refused(KeyUnavailable, "issuer keys unavailable"):
+        with _source("unknown kid", *_KEY_ERRORS):
             key = self.keys.get(header["kid"])
         verified = self._check_claims(token, key)
         if verified.perms_ref is not None:
-            with _refused(SetsUnavailable, "permission sets unavailable"):
-                sets = self.permission_sets.get(verified.perms_ref.v)
+            source = self.permission_sets
+            with _source("permission sets unavailable", _SETS_ERROR):
+                sets = source.get(verified.perms_ref.v)
             verified = self._resolved(verified, sets)
         if self.revocations is not None:
-            with _refused(Refused):
+            with _refused(Refused, keep_cause=True):
                 self.revocations.check(verified)
         if self.introspect is not None:
             with _refused(NotActive):
@@ -201,15 +237,16 @@ class TokenValidator:
     async def averify(self, token: str) -> VerifiedToken:
         """:meth:`verify`, with every fetch off the event loop."""
         header = self._check_shape_and_header(token)
-        with _refused(UnknownKey, "unknown kid"), _refused(KeyUnavailable, "issuer keys unavailable"):
+        with _source("unknown kid", *_KEY_ERRORS):
             key = await self.keys.aget(header["kid"])
         verified = self._check_claims(token, key)
         if verified.perms_ref is not None:
-            with _refused(SetsUnavailable, "permission sets unavailable"):
-                sets = await self.permission_sets.aget(verified.perms_ref.v)
+            source = self.permission_sets
+            with _source("permission sets unavailable", _SETS_ERROR):
+                sets = await source.aget(verified.perms_ref.v)
             verified = self._resolved(verified, sets)
         if self.revocations is not None:
-            with _refused(Refused):
+            with _refused(Refused, keep_cause=True):
                 await self.revocations.acheck(verified)
         if self.introspect is not None:
             with _refused(NotActive):

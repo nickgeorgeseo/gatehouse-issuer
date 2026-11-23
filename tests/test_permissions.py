@@ -83,6 +83,21 @@ def test_request_errors_are_not_denials():
         perms.fields_allowed("order", "own", "read", ["createdAt"])
 
 
+@pytest.mark.parametrize("request_", [None, 7, ["order.own.read"]])
+def test_a_request_that_isnt_a_string_is_malformed_not_a_denial(request_):
+    with pytest.raises(MalformedRequest, match="must be a string"):
+        PermissionSet.from_claim(["*"]).allows(request_)
+
+
+def test_sets_compare_by_their_patterns_and_hash_alike():
+    a = PermissionSet.from_claim(["order.own.read", "-order.own.read.cost"])
+    b = PermissionSet.from_claim(["-order.own.read.cost", "order.own.read.*"])
+    assert a == b and hash(a) == hash(b) and len({a, b}) == 1
+    assert a != PermissionSet.from_claim(["order.own.read"])
+    assert a != ["order.own.read", "-order.own.read.cost"], "a set is never equal to a list"
+    assert repr(a) == "PermissionSet(['-order.own.read.cost', 'order.own.read'])"
+
+
 def test_constructor_refuses_strings():
     with pytest.raises(TypeError):
         PermissionSet(["order.own.read"])  # type: ignore[list-item]

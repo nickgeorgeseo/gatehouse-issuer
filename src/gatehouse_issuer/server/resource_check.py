@@ -49,7 +49,9 @@ def _fetch(url: str) -> tuple[int, bytes]:
 def _json(fetch: Fetch, url: str) -> tuple[dict[str, Any] | None, str | None]:
     try:
         status, body = fetch(url)
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
+        return None, f"couldn't fetch {url}: {exc}"
+    except OSError as exc:
         return None, f"couldn't fetch {url} ({type(exc).__name__})"
     if status != 200:
         return None, f"{url} answered HTTP {status}"
@@ -76,7 +78,11 @@ def check_resource(resource: str, config: IssuerConfig, *, fetch: Fetch = _fetch
     where = metadata_url(resource)
     prm, error = _json(fetch, where)
     if prm is None:
-        problem(f"no protected resource metadata: {error}. Pass auth=verifier.auth_settings() to the MCP server.")
+        # The server answered without metadata: it probably isn't serving any. A
+        # fetch that failed (unreachable, or not https) says what to fix itself.
+        reached = error is not None and not error.startswith("couldn't fetch")
+        advice = " Pass auth=verifier.auth_settings() to the MCP server." if reached else ""
+        problem(f"no protected resource metadata: {error}.{advice}")
     else:
         ok(f"protected resource metadata at {where}")
         if prm.get("resource") != resource:

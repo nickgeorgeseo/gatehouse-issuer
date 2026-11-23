@@ -1,12 +1,12 @@
 [build-system]
-requires = ["hatchling>=1.32,<2"]
+requires = ["hatchling>=1.32,<2", "hatch-fancy-pypi-readme>=25.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "gatehouse-issuer"
 version = "0.1.0"
 description = "A token issuer for mcp-gatehouse and any JWT validator: short-lived, narrowly scoped ES256 access tokens, validated offline through a public JWKS."
-readme = "README.md"
+dynamic = ["readme"]  # README.md, with its links made absolute for PyPI (below)
 license = "MIT"
 requires-python = ">=3.10"
 authors = [{ name = "Nick George", email = "nick@nickgeorgeai.com" }]
@@ -41,11 +41,32 @@ dev = [
 ]
 
 [project.scripts]
-gatehouse-issuer = "gatehouse_issuer.server.cli:main"
+gatehouse-issuer = "gatehouse_issuer._cli:main"
 
 [project.urls]
 Repository = "https://github.com/nickgeorgeseo/gatehouse-issuer"
 Issues = "https://github.com/nickgeorgeseo/gatehouse-issuer/issues"
+
+# PyPI can't follow README.md's relative links or show its images, so the
+# description it gets has them as GitHub URLs on main (decision B73).
+# README.md itself keeps them relative, for GitHub, branches and clones.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
+path = "README.md"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # <img src="docs/social/explainer.gif">
+pattern = 'src="(?![a-z]+:)([^"]+)"'
+replacement = 'src="https://raw.githubusercontent.com/nickgeorgeseo/gatehouse-issuer/main/\1"'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # ![alt](docs/picture.png)
+pattern = '!\[([^\]]*)\]\((?![a-z]+:)([^)\s]+)\)'
+replacement = '![\1](https://raw.githubusercontent.com/nickgeorgeseo/gatehouse-issuer/main/\2)'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # [SECURITY.md](SECURITY.md), not #anchors
+pattern = '\]\((?![a-z]+:|#)([^)\s]+)\)'
+replacement = '](https://github.com/nickgeorgeseo/gatehouse-issuer/blob/main/\1)'
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gatehouse_issuer"]

@@ -103,6 +103,16 @@ class AuthorizationDetail:
             return [f"{self.type}.*"]
         return [f"{self.type}.*.{action}" for action in self.actions]
 
+    def within(self, other: AuthorizationDetail) -> bool:
+        """Whether this entry asks for no more than ``other`` allows: the
+        same ``type``, ``actions`` among ``other``'s (or ``other`` names
+        none), and the same ``identifier`` (or ``other`` names none)."""
+        if self.type != other.type:
+            return False
+        if other.actions is not None and (self.actions is None or not set(self.actions) <= set(other.actions)):
+            return False
+        return other.identifier is None or self.identifier == other.identifier
+
 
 def parse_authorization_details(value: Any) -> tuple[AuthorizationDetail, ...]:
     """Validate ``authorization_details``. Anything outside the accepted

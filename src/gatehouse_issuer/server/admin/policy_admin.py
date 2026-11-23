@@ -67,6 +67,8 @@ class PolicyAdmin:
         warnings = directory.catalog.problems(directory.ceilings())
         warnings += [f"service client {c} names group {g!r}, which the policy doesn't have: it grants nothing"
                      for c, g in directory.missing_groups()]
+        warnings += [f"{problem}: nobody can join at sign-in until it's fixed"
+                     for problem in directory.new_member_problems()]
         revision = issuer.policy.current()[0] if issuer.policy is not None else 0
         return PolicyView(revision, directory.policy, issuer.policy is not None, tuple(warnings))
 

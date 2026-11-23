@@ -1,11 +1,18 @@
-"""The agent backend: it receives alice's token, never forwards it, and calls
-the order desk with tokens of its own.
+"""The agent backend: it receives alice's tokens, never forwards them, and
+calls the order desk with tokens of its own.
 
 For each task it asks the issuer for a token whose audience is the MCP
 server, whose ``act`` names the agent, and whose permissions are alice's
-intersected with the agent's ceiling. For the one destructive step it asks
-for a token pinned to that single order with ``authorization_details``, so
-a prompt-injected "cancel 4417 too" has nothing to work with.
+intersected with the agent's ceiling.
+
+Cancelling needs alice's own pin (``needs_user_pin`` in issuer.yaml). When
+she picks "cancel order 4418", her front end gets a token pinned to that
+order at refresh, and the agent's token from it keeps the pin: it can
+cancel 4418 and nothing else. A pin the agent chooses itself, as a
+prompt-injected model would ("cancel 4417 too"), lets it cancel nothing.
+The steps here are a script, but the issuer can't tell a script from a
+model, and doesn't need to: only alice's front end holds the refresh token
+a user's pin comes from.
 """
 
 from __future__ import annotations
@@ -61,21 +68,26 @@ class SupportBot:
                     step.text = tool_result_text(result)
                     self.transcript.append(step)
 
-    async def handle(self, user_token: str) -> list[Step]:
-        """What the agent does for alice in the demo."""
+    async def handle(self, user_token: str, picked_token: str) -> list[Step]:
+        """What the agent does for alice in the demo. ``picked_token`` is the
+        one her front end pinned when she picked "cancel order 4418"."""
         work = await self.token_for(user_token)
         await self.call(work, [
             Step("list_orders", {}),
             Step("lookup_order", {"order_id": "4417"}),
             Step("add_note", {"order_id": "4417", "note": "customer asked for a callback"}),
             Step("lookup_order", {"order_id": "4420"}),   # dana's order
-            Step("cancel_order", {"order_id": "4420"}),   # dana's order
         ])
-        pin = [{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
-        pinned = await self.token_for(user_token, pin)
+        # A prompt-injected "cancel 4417 too": the agent pins its own token to it.
+        injected = await self.token_for(user_token, [{"type": "order", "identifier": "4417", "actions": ["cancel"]}])
+        await self.call(injected, [
+            Step("cancel_order", {"order_id": "4417"}, pinned_to="4417, by the agent"),  # needs alice's pin
+        ])
+        # The task alice picked: the agent's token keeps her pin.
+        pinned = await self.token_for(picked_token)
         await self.call(pinned, [
-            Step("cancel_order", {"order_id": "4417"}, pinned_to="4418"),  # not the order it was minted for
-            Step("lookup_order", {"order_id": "4418"}, pinned_to="4418"),  # not an action it was minted for
-            Step("cancel_order", {"order_id": "4418"}, pinned_to="4418"),  # the task itself
+            Step("cancel_order", {"order_id": "4417"}, pinned_to="4418, by alice"),  # not the order she picked
+            Step("lookup_order", {"order_id": "4418"}, pinned_to="4418, by alice"),  # not an action she picked
+            Step("cancel_order", {"order_id": "4418"}, pinned_to="4418, by alice"),  # the task itself
         ])
         return self.transcript

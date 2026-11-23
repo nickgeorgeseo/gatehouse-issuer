@@ -161,6 +161,8 @@ export class PermissionSetCache implements PermissionSetSource {
   private readonly inflight = new Map<string, Promise<PermissionSets>>();
 
   constructor(issuer: string, options: PermissionSetCacheOptions = {}) {
+    // Left out means the issuer's own /permission-sets/; an empty string is a mistake, not that.
+    if (options.baseUrl === "") throw new TypeError("baseUrl is empty");
     let base = checkFetchUrl(options.baseUrl ?? issuerUrl(issuer, PERMISSION_SETS_PATH));
     if (!base.endsWith("/")) base += "/";
     this.baseUrl = base;

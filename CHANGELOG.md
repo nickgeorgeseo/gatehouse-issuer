@@ -1,5 +1,149 @@
 # Changelog
 
+## Unreleased: decisions before 0.1.0
+
+- **A member ID can't be a service client's ID** (B74). A service client's
+  token carries its client ID as `sub`, so the two would be one subject to
+  every API. The config won't load, or reload, with such a member in the
+  YAML or a service client named for a member in the store, and the admin
+  API, the portal (approving an access request too) and `members import`
+  refuse to make one.
+- **Schema import lists the tables it leaves out** (B77), with why: a name
+  with no a-z or 0-9 in it, or every name it would use already taken.
+- **The Python and JavaScript validators agree** (B75). A key source,
+  permission-set source or fetcher of your own that fails with an
+  unexpected error now refuses the token in Python too (`unknown kid`,
+  `permission sets unavailable`), with the error kept as the cause, instead
+  of escaping. An empty `jwks_url`/`jwksUrl`, revocation `url` or
+  `base_url`/`baseUrl` is a configuration error on both sides, where Python
+  quietly used the default. In Python, `dev` must be `True` or `False`
+  (`dev="yes"` used to switch dev mode on) and `leeway` an int, not a bool.
+- **The JavaScript validator is tested on Deno, Bun and workerd** (B76), as
+  well as Node, and that found a bug: on Deno, a JWKS key whose point isn't
+  on the P-256 curve was imported, so a token signed for it failed as "bad
+  signature" rather than "unknown kid". `parseJwks` now checks the curve
+  itself.
+- **`gatehouse-issuer init`** (B79) writes the quickstart's `issuer.yaml`,
+  and **`gatehouse-issuer dev token alice@dev --dev`** (B80) signs alice in
+  at the running issuer and prints the access token, so the quickstart is
+  four short steps with no curl.
+- **Quickstart step 5 runs as written:** `server.py`, a small MCP server
+  behind mcp-gatehouse with its own two orders, and `call.py`, which calls
+  it as alice. She reads her order without `cost` and is refused dana's,
+  and the audit log says why. Both files are in `examples/quickstart/`,
+  and a test runs them as the README shows them.
+- **Without the `server` extra**, `gatehouse-issuer` says to
+  `pip install 'gatehouse-issuer[server]'` instead of printing a traceback.
+- **`rate_limits` is read strictly** (B78): each entry needs `per_minute`, a
+  positive number, and `burst`, a whole number of at least 1. A string,
+  `true` or a fractional burst no longer loads, and each error names the
+  field. A config that relied on `"5"` being read as 5 now fails at
+  startup and says which field to fix.
+
+## Unreleased: the README, here and on PyPI
+
+- **The README is an onboarding path:** the pitch, the quickstart, agents,
+  MCP clients and permissions, then a glossary and the eight files to read
+  first when reviewing for security. Going to production, administering it,
+  embedding it, and the configuration and endpoint tables move to
+  `docs/production.md`, `docs/admin.md`, `docs/embedding.md` and
+  `docs/reference.md`. Quickstart step 3 prints what the issuer answered
+  when no token comes back.
+- **The README on PyPI** (B73): its links and its explainer are GitHub URLs
+  in the package description, so they work there; README.md keeps them
+  relative. Building now needs `hatch-fancy-pypi-readme`, which pip fetches
+  as it does `hatchling`.
+
+## Unreleased: a test for every behaviour
+
+A pass before 0.1.0 that gave every behaviour a test (Python branch coverage
+92% to 99%, the JavaScript package to 99.9% of lines), and fixed what the
+new tests found.
+
+- **Fixed, `/authorize`:** a client or `redirect_uri` that stopped being
+  registered while a user was signing in still had the browser sent to it:
+  with an error after the upstream sign-in, and with a code that could be
+  redeemed from the consent page. Now the request ends on a page on the
+  issuer and nothing goes to that URI (RFC 6749 §4.1.2.1, as SECURITY.md
+  says), and the consent POST checks again. At `/token`, a code is refused
+  once its `redirect_uri` is no longer registered for the client.
+- **Fixed, `TokenClient`:** `authorization_details=[]` was dropped, so a
+  front end whose user had picked nothing got a token with every permission
+  instead of the issuer's `invalid_authorization_details`. An empty list is
+  now sent. Pins given as any mapping, not only `dict`, are sent, and an
+  error body that's JSON but not an object is an `IssuerError`, not an
+  `AttributeError`.
+- **Fixed, rate limits behind a proxy:** only the first `X-Forwarded-For`
+  line was read, so behind a proxy that adds its own line (HAProxy's
+  `option forwardfor`) a client chose its own per-IP bucket. The lines are
+  now one list, as RFC 9110 §5.3 says. An IPv4 proxy seen as
+  `::ffff:a.b.c.d` on a dual-stack listener now matches `trusted_proxies`.
+- **Fixed, Client ID Metadata Documents:** a request refused because the
+  issuer was busy fetching others left a lock behind for its URL, so naming
+  new `client_id` URLs while fetches were slow grew memory without bound.
+  The in-flight limit is now checked and taken in one step, too.
+- **The CLI's errors:** an unknown kid says so in a sentence; a path it
+  can't write is one line, not a traceback; `issuer: https://localhost`
+  means port 443 to the port check; `check-resource` says why a fetch
+  failed (https required, say) and suggests `auth_settings()` only when the
+  server answered without metadata.
+
+## Unreleased: sign-up
+
+Every user had to be a member before their first sign-in, so an app with
+self-signup called the admin API on every sign-up. Decisions B69 to B72.
+Nothing changes for a config without `new_members:`.
+
+- **`new_members:`** (with `membership: store`): a user the upstream signs
+  in who isn't a member joins at their first sign-in, at the sign-in
+  exchange, `/cookie/sign-in` and `/authorize`, once the admission hooks
+  admit them (B69). A hook that rejects stores nothing. `email_domains`
+  narrows it to verified emails in those domains.
+- A member who joins gets a random ID, `m-` and 12 base32 characters, as
+  their `sub` (B70), and their verified email in `metadata`.
+- `new_members.groups` may name only groups marked `assignable` (B71).
+  With `policy: store`, a group that's gone or no longer assignable refuses
+  every join until it's fixed, and the portal flags it.
+- `org_from_claim` reads a new member's `org` from an upstream claim the
+  identity provider controls (B72).
+- Joins are audited as `member_joined`. A refused join tells the client
+  "this user isn't a member", as before, and the audit line says why.
+- The member store protocol gains `join_member`: two first sign-ins at once
+  make one member. The admin UI's sign-in never makes one. The portal's
+  setup page shows the setting.
+- With access requests on too, joining comes first: a sign-in that
+  can't join is kept as an access request, one a hook rejects isn't, and
+  joining clears any request kept for that person.
+
+## Unreleased: pins the user sets
+
+An agent's `authorization_details` used to come from the agent alone, so in
+an agent a model drives, a pin was whatever the model decided. Decisions
+B65 to B68. Nothing changes for a config that doesn't use them.
+
+- **A user pins at refresh** (B65): the `refresh_token` grant takes
+  `authorization_details`, and the access token it returns is pinned to
+  them (the user's permissions ∩ `type.*.action`). The session and later
+  refreshes aren't narrowed. A malformed entry is
+  `invalid_authorization_details`, and doesn't spend the refresh token.
+  `TokenClient.refresh(..., authorization_details=...)`.
+- **An agent keeps the user's pins**: exchanging a pinned user token gives
+  a token with the same entries, or narrower ones the agent sends; wider
+  ones are `invalid_authorization_details`.
+- **`needs_user_pin`** (B66): per agent, patterns cut from its ceiling
+  unless the user pinned the token it exchanges. Pins the agent sends
+  itself don't lift it. The resource catalog checks them like ceilings, and
+  the admin portal's setup page shows them.
+- Token responses that carry `authorization_details` return them as
+  granted (RFC 9396 §7), and so does `TokenResponse`. The issuer's audit
+  lines gain `pinned_by` (`user` or `agent`) and `needs_user_pin` (what was
+  cut).
+- Cookie mode refuses `authorization_details` at `/cookie/refresh` for now
+  (B67).
+- The order-desk example (B68): alice's front end pins "cancel 4418", the
+  agent's own pin on 4417 cancels nothing, and her pinned cancel goes
+  through.
+
 ## Unreleased: access requests
 
 Approving people who signed in but aren't members, to decisions B58 to

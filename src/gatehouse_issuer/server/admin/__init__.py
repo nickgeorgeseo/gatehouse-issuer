@@ -219,6 +219,11 @@ class AdminService:
             for group in set(existing.groups) - set(groups):
                 if group not in directory.assignable:
                     raise Refused(403, "insufficient_scope", self._not_assignable(group))
+        if member_id in directory.service_client_ids():
+            # Its tokens would carry the client's sub (B74), whether saved or
+            # approved. The same words as a taken member ID, so the refusal
+            # doesn't name a client.
+            raise Refused(409, "conflict", "that member ID is taken")
         return new
 
     async def delete_member(self, caller: Caller, member_id: str) -> int:

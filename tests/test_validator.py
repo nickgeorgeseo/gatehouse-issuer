@@ -1,5 +1,6 @@
 """The token format and the validator. Every check fails closed."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -33,6 +34,12 @@ def test_a_validator_with_no_audience_refuses_to_start(audience):
         TokenValidator(ISS, audience, keys=StaticKeys({"keys": []}))
 
 
+@pytest.mark.parametrize("issuer", [None, "", 5])
+def test_a_validator_with_no_issuer_refuses_to_start(issuer):
+    with pytest.raises(ConfigurationError, match="issuer URL is required"):
+        TokenValidator(issuer, AUD, keys=StaticKeys({"keys": []}))
+
+
 def test_the_issuer_must_be_https():
     with pytest.raises(ConfigurationError):
         TokenValidator("http://auth.example.com", AUD, keys=StaticKeys({"keys": []}))
@@ -59,9 +66,33 @@ def test_leeway_is_bounded():
         TokenValidator(ISS, AUD, keys=StaticKeys({"keys": []}), leeway=3600)
 
 
+@pytest.mark.parametrize("leeway", [True, False, 1.5, "30"])
+def test_leeway_is_a_whole_number_of_seconds_not_a_bool(leeway):
+    """As in JavaScript: True isn't 1 second (B75)."""
+    with pytest.raises(ConfigurationError, match="leeway must be whole seconds between 0 and 300"):
+        TokenValidator(ISS, AUD, keys=StaticKeys({"keys": []}), leeway=leeway)
+
+
+@pytest.mark.parametrize("dev", ["yes", "", 1, 0, None, "false"])
+def test_dev_is_exactly_true_or_false(dev):
+    """A truthy string mustn't switch dev mode on, nor a falsy one look like it's off (B75)."""
+    with pytest.raises(ConfigurationError, match="dev must be True or False"):
+        TokenValidator(ISS, AUD, keys=StaticKeys({"keys": []}), dev=dev)
+    assert TokenValidator(ISS, AUD, keys=StaticKeys({"keys": []}), dev=True).dev is True
+    assert TokenValidator(ISS, AUD, keys=StaticKeys({"keys": []})).dev is False
+
+
 def test_the_default_key_source_is_the_issuers_jwks():
     v = TokenValidator(ISS, AUD)
     assert v.keys.url == ISS + "/.well-known/jwks.json"
+    assert TokenValidator(ISS, AUD, jwks_url=None).keys.url == ISS + "/.well-known/jwks.json"
+    assert TokenValidator(ISS, AUD, jwks_url="https://keys.example.com/jwks").keys.url == "https://keys.example.com/jwks"
+
+
+@pytest.mark.parametrize("keys", [None, StaticKeys({"keys": []})])
+def test_an_empty_jwks_url_is_refused_not_taken_for_the_default(keys):
+    with pytest.raises(ConfigurationError, match="^jwks_url is empty$"):
+        TokenValidator(ISS, AUD, keys=keys, jwks_url="")
 
 
 # --- a good token -------------------------------------------------------------------------
@@ -339,6 +370,88 @@ def test_keys_unavailable_is_its_own_reason(minter):
     assert info.value.reason == "issuer keys unavailable"
 
 
+class _Broken(Exception):
+    """An error of a key source's own: none of the ones this package defines."""
+
+
+class _FailingKeys:
+    def __init__(self, error):
+        self.error = error
+
+    def get(self, kid):
+        raise self.error
+
+    async def aget(self, kid):
+        raise self.error
+
+
+def test_a_key_source_failing_with_an_error_of_its_own_is_unknown_kid_chained(minter):
+    """As in JavaScript (B75); the cause is kept, for whoever debugs the source."""
+    token = minter.token()
+    v = TokenValidator(ISS, AUD, keys=_FailingKeys(_Broken("fell over")))
+    for verify in (v.verify, lambda t: anyio.run(v.averify, t)):
+        with pytest.raises(InvalidToken) as info:
+            verify(token)
+        assert info.value.reason == "unknown kid"
+        assert isinstance(info.value.__cause__, _Broken)
+
+
+def test_a_key_sources_own_errors_keep_their_reasons_unchained(minter):
+    from gatehouse_issuer.jwks import KeyUnavailable, UnknownKey
+
+    for error, reason in ((UnknownKey("x"), "unknown kid"), (KeyUnavailable("x"), "issuer keys unavailable")):
+        with pytest.raises(InvalidToken) as info:
+            TokenValidator(ISS, AUD, keys=_FailingKeys(error)).verify(minter.token())
+        assert info.value.reason == reason and info.value.__cause__ is None
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), asyncio.CancelledError()])
+def test_an_interrupt_or_cancellation_in_a_key_source_is_never_turned_into_a_refusal(minter, error):
+    with pytest.raises(type(error)):
+        TokenValidator(ISS, AUD, keys=_FailingKeys(error)).verify(minter.token())
+
+
+def test_a_jwks_fetcher_failing_with_an_error_of_its_own_is_keys_unavailable(minter):
+    """The cache treats any failed fetch as an outage, as the JavaScript one does."""
+    from gatehouse_issuer.jwks import JWKSCache
+
+    def broken(url, timeout, max_bytes):
+        raise _Broken("fell over")
+
+    with pytest.raises(InvalidToken) as info:
+        TokenValidator(ISS, AUD, keys=JWKSCache(ISS + "/jwks", fetch=broken)).verify(minter.token())
+    assert info.value.reason == "issuer keys unavailable"
+
+
 def test_the_thumbprint_is_the_kid(minter):
     record = minter.ring.signer(int(time.time()))
     assert record.kid == jwk_thumbprint(public_jwk(minter.ring.backend._private[record.kid]))
+
+
+class _OneKey:
+    """A key source of the deployer's own, handing out whatever key it holds."""
+
+    def __init__(self, key):
+        self.key = key
+
+    def get(self, kid):
+        return self.key
+
+    async def aget(self, kid):
+        return self.key
+
+
+def test_a_key_source_handing_out_another_curve_or_type_is_a_bad_signature(minter):
+    """The JWKS parser never lets these through; a key source of the
+    deployer's own might, and ES256 is P-256 only (RFC 7518 §3.4)."""
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+    token = minter.token()
+    for key in (ec.generate_private_key(ec.SECP384R1()).public_key(),
+                rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key(),
+                b"secret"):
+        with pytest.raises(InvalidToken) as info:
+            TokenValidator(ISS, AUD, keys=_OneKey(key)).verify(token)
+        assert info.value.reason == "bad signature"
+    right = minter.ring.backend._private[minter.ring.signer(int(time.time())).kid].public_key()
+    assert TokenValidator(ISS, AUD, keys=_OneKey(right)).verify(token).subject == "alice"

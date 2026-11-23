@@ -149,11 +149,16 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: ${{ matrix.node-version }}
-      # No install scripts run: the lockfile's packages need none.
+      # No install scripts run. workerd (miniflare's, for js-runtimes) has one,
+      # but it's only a fallback: it fetches the binary when the optional
+      # platform package that carries it wasn't installed, and npm ci installs it.
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --version && npx tsc --version
       - run: npm run lint
       - run: npm test
+      # js/smoke/smoke.mjs: dist/, as published, through both vector files and one token end to end.
+      - name: The built package on Node
+        run: npm run build && node smoke/cli.mjs
       - name: What npm would ship
         run: |
           npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
@@ -165,6 +170,45 @@ jobs:
             const needed = ["dist/index.js", "dist/index.d.ts", "dist/mcp.js", "README.md", "LICENSE"].filter((f) => !files.includes(f));
             if (stray.length || needed.length) { console.error("stray:", stray, "missing:", needed); process.exit(1); }
           ' "$RUNNER_TEMP/pack.json"
+
+  js-runtimes:
+    # The other runtimes js/README.md names (docs/design.md, B76): the built
+    # package through js/smoke/smoke.mjs, which runs both vector files and
+    # signs and validates one token, its JWKS fetched by the validator's own
+    # fetcher from a stubbed fetch. Node only builds it and, for workerd, drives Miniflare.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [deno, bun, workerd]
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "24"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - if: matrix.runtime == 'deno'
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed  # v2.0.5
+        with:
+          deno-version: v2.x
+      - if: matrix.runtime == 'deno'
+        run: deno --version && deno run smoke/cli.mjs
+      - if: matrix.runtime == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: 1.x
+      - if: matrix.runtime == 'bun'
+        run: bun --version && bun smoke/cli.mjs
+      # Cloudflare Workers' runtime, at the version miniflare pins in package-lock.json.
+      - if: matrix.runtime == 'workerd'
+        run: npm ls workerd && node smoke/workerd.mjs
 
   lint:
     runs-on: ubuntu-latest
@@ -204,6 +248,19 @@ jobs:
                      if f"gatehouse_issuer/spec/{n}" not in names]
           print(wheel, "is missing" if missing else "has the spec", *missing)
           sys.exit(1 if missing else 0)
+      # B73: PyPI can't follow a relative link, so pyproject.toml makes
+      # README.md's absolute in the description. One it doesn't catch fails here.
+      - name: The PyPI description has no relative links
+        shell: python
+        run: |
+          import email, glob, re, sys, zipfile
+          (wheel,) = glob.glob("dist/*.whl")
+          z = zipfile.ZipFile(wheel)
+          (metadata,) = [n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
+          description = email.message_from_bytes(z.read(metadata)).get_payload(decode=True).decode()
+          relative = re.findall(r'\]\((?![a-z]+:|#)[^)\s]+\)|src="(?![a-z]+:)[^"]+"', description)
+          print(wheel, "has relative links:" if relative else "has no relative links", *relative)
+          sys.exit(1 if relative else 0)
       - run: ls -l dist
 
   docker:

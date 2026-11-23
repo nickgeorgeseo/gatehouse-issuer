@@ -16,11 +16,9 @@ development), redirects are refused, and the response size is capped
 
 from __future__ import annotations
 
-import http.client
 import json
 import threading
 import time
-import urllib.error
 from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
 
 from jwt import PyJWK
@@ -198,7 +196,7 @@ class JWKSCache:
         try:
             document = self._loads(self._fetch(self.url, self._timeout, self._max_bytes))
             keys = parse_jwks(document, self._allowed)
-        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
+        except Exception:  # any failure, a fetcher of the deployer's own included (as in JavaScript)
             return
         self._keys, self._fetched_at = keys, now
 

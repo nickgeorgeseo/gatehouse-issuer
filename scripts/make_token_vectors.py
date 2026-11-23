@@ -677,6 +677,20 @@ def build() -> None:
     refuse("order-permission-sets-before-revocations", ref(v=V_UNPUBLISHED), "permission sets unavailable",
            "Permission sets are resolved before the list is consulted.", validator=strict(None))
 
+    # --- a source that fails in a way it doesn't define (section 4.7) ---------------------------------------------
+    refuse("source-error-keys", token(), "unknown kid",
+           "The key source fails with an error of its own, not no such key or keys unavailable: there's no key.",
+           validator={"source_error": "keys"})
+    refuse("source-error-permission-sets", ref(), "permission sets unavailable",
+           "The permission-set source fails with an error of its own: there's no document.",
+           validator={"source_error": "permission_sets"})
+    refuse("source-error-revocation-fetch", token(), "revocation list unavailable",
+           "Fetching a good list fails with an error of its own: it's a list never received.",
+           validator=strict(revocations(), source_error="revocation_fetch"))
+    refuse("source-error-revocation-keys", token(), "revocation list unavailable",
+           "The key source the list is checked with fails with an error of its own: it's a list never received.",
+           validator=strict(revocations(), source_error="revocation_keys"))
+
 
 def main() -> None:
     build()

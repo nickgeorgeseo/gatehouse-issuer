@@ -256,19 +256,34 @@ class Proposal:
 def propose(tables: list[Table], catalog: Catalog) -> list[Proposal]:
     """A resource for each table, named so no two clash and none takes a
     built-in name. One whose name is already in the catalog is marked
-    ``existing``, and importing it only adds what it lacks."""
+    ``existing``, and importing it only adds what it lacks. Tables it can't
+    name are left out: ``unimported`` says which, and why."""
+    return _plan(tables, catalog)[0]
+
+
+def unimported(tables: list[Table], catalog: Catalog) -> list[tuple[str, str]]:
+    """The tables ``propose`` leaves out, each with the reason, so an admin
+    knows the import isn't the whole database (B77)."""
+    return _plan(tables, catalog)[1]
+
+
+def _plan(tables: list[Table], catalog: Catalog) -> tuple[list[Proposal], list[tuple[str, str]]]:
     taken: set[str] = set()
     out = []
+    left_out: list[tuple[str, str]] = []
     for table in tables:
         base = snake(table.name)
         if base is None:
+            left_out.append((table.name, "no a-z or 0-9 in its name to make a resource name from"))
             continue
         name = singular(base)
-        for candidate in (name, base, f"{base}_record"):
+        candidates = list(dict.fromkeys((name, base, f"{base}_record")))
+        for candidate in candidates:
             if candidate not in BUILTIN_RESOURCES and candidate not in taken:
                 name = candidate
                 break
         else:
+            left_out.append((table.name, f"{', '.join(candidates)} are all taken"))
             continue
         taken.add(name)
         fields: list[str] = []
@@ -289,7 +304,7 @@ def propose(tables: list[Table], catalog: Catalog) -> list[Proposal]:
             org_field=org, scopes=scopes, actions=VIEW_ACTIONS if table.view else TABLE_ACTIONS,
             existing=catalog.resources.get(name), skipped=tuple(skipped),
         ))
-    return out
+    return out, left_out
 
 
 def merged(proposal: Proposal, *, name: str, actions: tuple[str, ...], owner_field: str | None,

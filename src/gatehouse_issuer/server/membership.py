@@ -6,7 +6,9 @@ when the file does. With ``membership: store``, members live in the store
 instead (:class:`WritableMembershipStore`, for the admin API, decision B19).
 With ``policy: store`` as well, so do the resource catalog, the groups and
 the permission sets (:mod:`.policy`, decision B54), while clients, agents,
-audiences and OAuth scopes stay in the YAML.
+audiences and OAuth scopes stay in the YAML. ``new_members:`` lets a user
+the upstream signs in become a member at their first sign-in (decisions
+B69 to B72, :mod:`.joining`).
 
 For ``/authorize``: redirect URIs, ``first_party`` and an optional
 ``ceiling`` on public clients, OAuth scopes mapped to permission ceilings
@@ -44,6 +46,7 @@ __all__ = [
     "Member",
     "MembershipStore",
     "MetadataPolicy",
+    "NewMembers",
     "PublicClient",
     "StoreDirectory",
     "WritableMembershipStore",
@@ -137,6 +140,9 @@ class Agent:
     ceiling: PermissionSet
     scopes: frozenset[str]
     keys: KeySource = field(repr=False, compare=False)
+    needs_user_pin: PermissionSet = field(default_factory=PermissionSet)
+    """Patterns of the ceiling the agent holds only when the user pinned the
+    token it exchanges (B66); cut from its ceiling otherwise."""
 
 
 Client = Union[PublicClient, ServiceClient]
@@ -180,6 +186,25 @@ class MetadataPolicy:
 
 
 @dataclass(frozen=True)
+class NewMembers:
+    """``new_members:``: who becomes a member at their first sign-in, and
+    with what (decisions B69 to B72). Needs ``membership: store``."""
+
+    groups: tuple[str, ...]
+    """What a member who joins gets: only groups marked ``assignable`` (B71)."""
+    email_domains: frozenset[str] = frozenset()
+    """When set, only users with a verified email in one of these domains may join."""
+    org_from_claim: str | None = None
+    """The upstream claim a new member's ``org`` is read from (B72): one the
+    identity provider controls, never one the user can set."""
+
+    @property
+    def claims(self) -> tuple[str, ...]:
+        """The upstream claims deciding a join reads."""
+        return ("email", "email_verified") + ((self.org_from_claim,) if self.org_from_claim else ())
+
+
+@dataclass(frozen=True)
 class AuthorizeSettings:
     default_scopes: tuple[str, ...] = ()
     """Used when a client that isn't first-party asks for no scope. With
@@ -209,6 +234,12 @@ class WritableMembershipStore(Protocol):
     def members(self, *, org: str | None = None) -> list[Member]: ...
 
     def put_member(self, member: Member, *, now: int) -> bool: ...
+
+    def join_member(self, member: Member, *, now: int) -> Member:
+        """Create ``member`` unless a member already has its upstream
+        subject, and return whichever has it: two first sign-ins at once
+        make one member (B69). ``ValueError`` if its ID is taken."""
+        ...
 
     def delete_member(self, member_id: str) -> bool: ...
 
@@ -246,6 +277,8 @@ class Directory:
     reference_audiences: frozenset[str] = frozenset()
     """Audiences marked ``perms_by_reference``, whose validators take a
     token's permission sets by reference when it won't fit (B38)."""
+    new_members: NewMembers | None = None
+    """``new_members:``: users who may join at first sign-in (B69). ``None``: nobody joins."""
 
     def member(self, member_id: str) -> Member | None:
         return self.members.get(member_id)
@@ -255,6 +288,11 @@ class Directory:
 
     def client(self, client_id: str) -> Client | None:
         return self.clients.get(client_id)
+
+    def service_client_ids(self) -> frozenset[str]:
+        """The IDs a ``client_credentials`` token carries as its ``sub``
+        (B9), which no member ID may also be (B74)."""
+        return frozenset(cid for cid, c in self.clients.items() if isinstance(c, ServiceClient))
 
     def agent(self, agent_id: str) -> Agent | None:
         return self.agents.get(agent_id)
@@ -299,10 +337,26 @@ class Directory:
         """Every permission ceiling the YAML sets, with where: the patterns
         outside the permission sets that a catalog checks (B57)."""
         found = [(f"agents.{a}.ceiling", agent.ceiling) for a, agent in sorted(self.agents.items())]
+        found += [(f"agents.{a}.needs_user_pin", agent.needs_user_pin) for a, agent in sorted(self.agents.items())
+                  if len(agent.needs_user_pin)]
         found += [(f"scopes.{s}", c) for s, c in sorted(self.scope_ceilings.items())]
         found += [(f"clients.{cid}.ceiling", c.ceiling) for cid, c in sorted(self.clients.items())
                   if isinstance(c, PublicClient) and c.ceiling is not None]
         return found
+
+    def new_member_problems(self) -> list[str]:
+        """Why nobody can join right now, if a group ``new_members`` names
+        is gone or no longer assignable (B71): every join is refused until
+        it's fixed, and the portal flags it."""
+        if self.new_members is None:
+            return []
+        problems = []
+        for g in self.new_members.groups:
+            if g not in self.groups:
+                problems.append(f"new_members.groups: no group named {g!r}")
+            elif g not in self.assignable:
+                problems.append(f"new_members.groups: {g!r} isn't assignable")
+        return problems
 
     def missing_groups(self) -> list[tuple[str, str]]:
         """``(service client, group)`` for each group a YAML service client
@@ -513,7 +567,7 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         if agent_id in RESERVED_CLIENT_IDS:
             raise ConfigError(f"{where}: {agent_id!r} is reserved for the issuer's own admin UI")
         entry = mapping(entry, where)
-        only(entry, {"audience", "resources", "ceiling", "scopes", "jwk", "jwks", "jwks_url"}, where)
+        only(entry, {"audience", "resources", "ceiling", "needs_user_pin", "scopes", "jwk", "jwks", "jwks_url"}, where)
         audience = entry.get("audience")
         if audience not in audiences:
             raise ConfigError(f"{where}.audience must be one of the issuer's audiences: the agent backend's own URL")
@@ -522,9 +576,13 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         resources = _audience_list(entry.get("resources"), f"{where}.resources", audiences)
         if not resources:
             raise ConfigError(f"{where}.resources: list the MCP servers or services it may exchange tokens for")
+        needs_user_pin = _patterns(entry.get("needs_user_pin"), f"{where}.needs_user_pin")
+        if needs_user_pin.denials:
+            raise ConfigError(f"{where}.needs_user_pin lists what the agent may do only under the user's pin: "
+                              f"grants, not denials ({needs_user_pin.denials[0]})")
         agents[agent_id] = Agent(
             agent_id, audience, resources, _patterns(entry["ceiling"], f"{where}.ceiling"),
-            _scopes(entry.get("scopes"), f"{where}.scopes"), _keys(entry, where),
+            _scopes(entry.get("scopes"), f"{where}.scopes"), _keys(entry, where), needs_user_pin,
         )
 
     client_metadata = _metadata_policy(raw.get("client_metadata"), audiences, scope_ceilings)
@@ -561,6 +619,9 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
             raise ConfigError(f"{where}.org must be a non-empty string")
         if member_id in members:
             raise ConfigError(f"{where}: member ID {member_id!r} is used twice")
+        if isinstance(clients.get(member_id), ServiceClient):
+            raise ConfigError(f"{where}: member ID {member_id!r} is a service client's ID, and both would get "
+                              "it as the sub in their tokens; give one of them another ID")
         if upstream in by_upstream:
             raise ConfigError(f"{where}: upstream subject {upstream!r} is mapped twice")
         member = Member(
@@ -568,6 +629,8 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
             MappingProxyType(dict(mapping(entry.get("metadata"), f"{where}.metadata"))),
         )
         members[member_id] = by_upstream[upstream] = member
+
+    new_members = _new_members(raw.get("new_members"), membership, policy_home == "store", policy)
 
     directory = Directory(
         audiences=audiences,
@@ -585,6 +648,7 @@ def parse_directory(raw: Mapping[str, Any], *, issuer: str) -> Directory:
         client_metadata=client_metadata,
         authorize=AuthorizeSettings(default_scopes, consent_days),
         reference_audiences=reference_audiences,
+        new_members=new_members,
     )
     for where, ceiling in directory.ceilings():
         catalog.check(ceiling, where)
@@ -643,6 +707,41 @@ def _public_client(
         name=_display_name(entry.get("name"), f"{where}.name"), ceiling=ceiling,
         tokens=_client_tokens(entry.get("tokens"), f"{where}.tokens"),
     )
+
+
+def _new_members(value: Any, membership: str, policy_in_store: bool, policy: Policy) -> NewMembers | None:
+    """``new_members:`` (B69 to B72). With ``policy: yaml`` its groups are
+    checked here; with ``policy: store``, at every join."""
+    if value is None:
+        return None
+    where = "new_members"
+    section = mapping(value, where)
+    only(section, {"groups", "email_domains", "org_from_claim"}, where)
+    if membership != "store":
+        raise ConfigError("new_members needs membership: store: a member who joins at sign-in is written to the store")
+    if "groups" not in section:
+        raise ConfigError("new_members.groups is required: the groups a member who joins gets ([] for none)")
+    groups = strings(section["groups"], f"{where}.groups")
+    if len(set(groups)) != len(groups):
+        raise ConfigError(f"{where}.groups: a group is listed twice")
+    for g in groups:
+        identifier(g, f"{where}.groups")
+        if policy_in_store:
+            continue
+        if g not in policy.groups:
+            raise ConfigError(f"{where}.groups: no group named {g!r}")
+        if g not in policy.assignable:
+            raise ConfigError(f"{where}.groups: {g!r} isn't assignable; a member who joins at sign-in may get "
+                              "only groups marked assignable: true")
+    domains = []
+    for domain in strings(section.get("email_domains"), f"{where}.email_domains"):
+        if domain.startswith("*.") or not _HOST.fullmatch(domain):
+            raise ConfigError(f"{where}.email_domains: {domain!r} must be a lower-case domain, such as example.com")
+        domains.append(domain)
+    claim = section.get("org_from_claim")
+    if claim is not None and (not isinstance(claim, str) or not claim or not claim.isprintable()):
+        raise ConfigError(f"{where}.org_from_claim must be the name of an upstream claim, such as org_id")
+    return NewMembers(tuple(groups), frozenset(domains), claim)
 
 
 def _metadata_policy(

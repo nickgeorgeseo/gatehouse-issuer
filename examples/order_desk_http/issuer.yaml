@@ -27,6 +27,8 @@ agents:
     resources: [http://127.0.0.1:8001/mcp] # ...for tokens to the order desk
     # The most an agent token may ever hold, whatever the user can do.
     ceiling: ["order.own.read", "order.own.note", "order.own.cancel"]
+    # ...and what it may do only on a task alice pinned herself, at her front end.
+    needs_user_pin: ["order.*.cancel"]
     jwk: {}                       # run.py puts the agent's public key here
 
 groups:

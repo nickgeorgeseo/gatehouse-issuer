@@ -17,6 +17,7 @@ interface Settings {
   now: number;
   revocation_list?: string | null;
   revocation_max_stale?: number;
+  source_error?: "keys" | "permission_sets" | "revocation_fetch" | "revocation_keys";
 }
 
 interface Case {
@@ -40,16 +41,27 @@ const VECTORS = JSON.parse(readFileSync(new URL("../../../spec/token-vectors.jso
 const keys = new StaticKeys(VECTORS.jwks);
 const sets = new StaticPermissionSets(VECTORS.permission_sets);
 
+/** An error none of this package's own: what a source of the deployer's own might throw (`source_error`). */
+class Broken extends Error {}
+const failing = {
+  get: async (): Promise<never> => {
+    throw new Broken("the source fell over");
+  },
+};
+
 function validator(c: Case): TokenValidator {
   const s: Settings = { ...VECTORS.validator, ...(c.validator ?? {}) };
+  const broken = s.source_error;
+  assert.ok([undefined, "keys", "permission_sets", "revocation_fetch", "revocation_keys"].includes(broken), `${c.id}: source_error`);
   let revocations: RevocationList | undefined;
   if ("revocation_list" in s) {
     const text = s.revocation_list;
     revocations = new RevocationList(s.issuer, {
-      keys,
+      keys: broken === "revocation_keys" ? failing : keys,
       clock: () => s.now,
       maxStale: s.revocation_max_stale ?? 30,
       fetch: async () => {
+        if (broken === "revocation_fetch") throw new Broken("the fetcher fell over");
         if (text === null || text === undefined) throw new Error("the issuer couldn't be reached");
         return new TextEncoder().encode(text);
       },
@@ -58,12 +70,12 @@ function validator(c: Case): TokenValidator {
   return new TokenValidator({
     issuer: s.issuer,
     audience: s.audience,
-    keys,
+    keys: broken === "keys" ? failing : keys,
     leeway: s.leeway,
     dev: s.dev,
     maxTokenBytes: s.max_token_bytes,
     clock: () => s.now,
-    permissionSets: sets,
+    permissionSets: broken === "permission_sets" ? failing : sets,
     ...(revocations ? { revocations } : {}),
   });
 }

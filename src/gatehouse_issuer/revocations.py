@@ -26,10 +26,8 @@ issuer answers again. ``spec/tokens.md`` section 4.6 is the format.
 from __future__ import annotations
 
 import functools
-import http.client
 import threading
 import time
-import urllib.error
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Mapping
 
@@ -95,6 +93,8 @@ def parse_revocation_list(text: str, *, issuer: str, keys: KeySource, now: int, 
         key = keys.get(kid)
     except (UnknownKey, KeyUnavailable):
         raise ValueError("unknown kid") from None
+    except Exception as exc:  # a key source of the deployer's own, failing: no key either (as in JavaScript)
+        raise ValueError("unknown kid") from exc
     if not es256_ok(key, f"{head}.{body}".encode("ascii"), signature):
         raise ValueError("bad signature")
     try:
@@ -151,8 +151,11 @@ class RevocationList:
             raise ValueError(f"leeway must be whole seconds between 0 and {MAX_LEEWAY}")
         check_positive("timeout", timeout)
         check_positive("max_bytes", max_bytes)
+        if url == "":
+            # Left out (None) means the issuer's own /revocations; an empty string is a mistake, not that.
+            raise ValueError("url is empty")
         self.issuer = issuer
-        self.url = check_fetch_url(url or issuer_url(issuer, REVOCATIONS_PATH))
+        self.url = check_fetch_url(issuer_url(issuer, REVOCATIONS_PATH) if url is None else url)
         self._keys: KeySource | None = keys
         self._max_stale = max_stale
         self._poll = poll_seconds
@@ -180,17 +183,22 @@ class RevocationList:
     def _usable(self, now: float) -> bool:
         return self._current is not None and now - self._current.issued_at <= self._max_stale
 
-    def _refresh(self) -> None:
+    def _refresh(self) -> Exception | None:
+        """Fetch and check one list. A list that doesn't check out, or a
+        fetch that fails in any way (a fetcher of the deployer's own
+        included), is one never received: returned, not raised, so the
+        refusal it leads to can name it as its cause."""
         now = self._clock()
         try:
             text = self._fetch(self.url, self._timeout, self._max_bytes).decode("ascii")
             fetched = parse_revocation_list(text.strip(" \t\r\n"), issuer=self.issuer, keys=self.keys, now=int(now),
                                             leeway=self._leeway)
-        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
-            return
+        except Exception as exc:  # not BaseException: an interrupt or a cancellation still gets through
+            return exc
         with self._cond:
             if self._current is None or fetched.issued_at >= self._current.issued_at:
                 self._current = fetched
+        return None
 
     def current(self) -> Revocations:
         """The newest good list, fetching one when it's due: every
@@ -216,7 +224,7 @@ class RevocationList:
                 self._last_attempt = now
                 break
         try:
-            self._refresh()
+            failure = self._refresh()
         finally:
             with self._cond:
                 self._fetching = False
@@ -224,7 +232,7 @@ class RevocationList:
         with self._cond:
             if self._usable(self._clock()):
                 return self._current  # type: ignore[return-value]
-        raise Refused("revocation list unavailable")
+        raise Refused("revocation list unavailable") from failure
 
     def check(self, verified: VerifiedToken) -> None:
         """Refuse ``verified`` if the list names its session, or its client

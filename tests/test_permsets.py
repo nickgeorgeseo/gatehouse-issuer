@@ -143,6 +143,35 @@ def test_a_fetch_that_fails_is_unavailable():
         PermissionSetCache("https://auth.example.com", fetch=down).get(doc({"a": ["*"]})[0])
 
 
+class _Broken(Exception):
+    """An error of a source's own: none of the ones this package defines."""
+
+
+def test_a_fetcher_failing_with_an_error_of_its_own_is_unavailable_and_retried_later():
+    """As in JavaScript (B75): any failure is recorded, and chained."""
+    calls = []
+
+    def broken(url, timeout, max_bytes):
+        calls.append(url)
+        raise _Broken("fell over")
+
+    cache = PermissionSetCache("https://auth.example.com", fetch=broken)
+    for _ in range(2):
+        with pytest.raises(SetsUnavailable):
+            cache.get(doc({"a": ["*"]})[0])
+    assert len(calls) == 1, "not refetched inside retry_seconds"
+    with pytest.raises(SetsUnavailable) as info:
+        PermissionSetCache("https://auth.example.com", fetch=broken).get(doc({"a": ["*"]})[0])
+    assert isinstance(info.value.__cause__, _Broken)
+
+
+def test_an_empty_base_url_is_refused_not_taken_for_the_default():
+    with pytest.raises(ValueError, match="^base_url is empty$"):
+        PermissionSetCache("https://auth.example.com", base_url="")
+    assert PermissionSetCache("https://auth.example.com", base_url=None).base_url == \
+        "https://auth.example.com/permission-sets/"
+
+
 def test_the_cache_keeps_only_so_many_versions():
     bodies = {}
     for i in range(5):
@@ -184,6 +213,54 @@ def test_the_cache_fetches_over_https_only():
     PermissionSetCache("http://localhost:8000")
 
 
+def test_a_base_url_without_a_trailing_slash_gets_one():
+    version, body = doc({"a": ["*"]})
+    calls = []
+
+    def fetch(url, timeout, max_bytes):
+        calls.append(url)
+        return body
+
+    PermissionSetCache("https://auth.example.com", base_url="https://cdn.example.com/sets", fetch=fetch).get(version)
+    assert calls == ["https://cdn.example.com/sets/" + version]
+
+
+@pytest.mark.parametrize("version", ["", "short", "A" * 42 + "=", "../../etc/passwd" + "A" * 27])
+def test_what_isnt_a_version_is_never_fetched(version):
+    calls = []
+    cache = PermissionSetCache("https://auth.example.com", fetch=lambda url, t, m: calls.append(url) or b"")
+    with pytest.raises(SetsUnavailable, match="not a version"):
+        cache.get(version)
+    assert calls == []
+
+
+def test_the_cache_remembers_only_so_many_failures():
+    """Failures are bounded like documents: the oldest is forgotten, and
+    its version may be fetched again at once."""
+    versions = [doc({"a": [f"r{i}.own.read"]})[0] for i in range(3)]
+    calls = []
+
+    def down(url, timeout, max_bytes):
+        calls.append(url.rsplit("/", 1)[1])
+        raise OSError("down")
+
+    cache = PermissionSetCache("https://auth.example.com", fetch=down, clock=Clock(1000.0), max_entries=2)
+    for v in versions:
+        with pytest.raises(SetsUnavailable):
+            cache.get(v)
+    assert len(cache._failed) == 2
+    for v in (versions[2], versions[0]):
+        with pytest.raises(SetsUnavailable):
+            cache.get(v)
+    assert calls == versions + versions[:1], "a remembered failure waits; the forgotten one is retried"
+
+
+def test_the_cache_fetches_off_the_event_loop():
+    version, body = doc({"a": ["order.own.read"]})
+    cache = PermissionSetCache("https://auth.example.com", fetch=lambda url, t, m: body)
+    assert anyio.run(cache.aget, version)["a"].allows("order.own.read")
+
+
 # --- the validator ------------------------------------------------------------------------------
 
 
@@ -216,6 +293,24 @@ def test_a_set_the_document_doesnt_have_refuses_the_token(minter):
     with pytest.raises(InvalidToken) as info:
         minter.validator(permission_sets=sets).verify(token)
     assert info.value.reason == "unknown permission set"
+
+
+class _BrokenSets:
+    def get(self, version):
+        raise _Broken("fell over")
+
+    async def aget(self, version):
+        raise _Broken("fell over")
+
+
+def test_a_permission_set_source_failing_with_an_error_of_its_own_refuses_the_token_chained(minter):
+    token, _ = ref_token(minter, {"buyer": ["*"]})
+    v = minter.validator(permission_sets=_BrokenSets())
+    for verify in (v.verify, lambda t: anyio.run(v.averify, t)):
+        with pytest.raises(InvalidToken) as info:
+            verify(token)
+        assert info.value.reason == "permission sets unavailable"
+        assert isinstance(info.value.__cause__, _Broken)
 
 
 def test_a_version_nobody_serves_refuses_the_token(minter):
@@ -340,6 +435,17 @@ def test_a_refresh_keeps_the_reference(big):
     assert claims_of(r.json()["access_token"])["perms_ref"]["sets"] == ["buyer-basic", "huge"]
 
 
+def test_a_pinned_refresh_of_a_referencing_session_is_inline_and_only_the_pin(big):
+    """B65: the pins narrow her permissions to one action, so the token fits again."""
+    body = big.sign_in(resource=API).json()
+    pin = [{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
+    r = big.refresh(body["refresh_token"], resource=API, authorization_details=json.dumps(pin))
+    assert r.status_code == 200, r.text
+    claims = claims_of(r.json()["access_token"])
+    assert "perms_ref" not in claims and claims["perms"] == ["order.own.cancel"]
+    assert claims["authorization_details"] == pin
+
+
 def test_an_agent_token_from_a_referencing_token_keeps_its_version(tmp_path):
     h = make_big(tmp_path, change=lambda raw: raw["agents"]["support-bot"].__setitem__("ceiling", ["*"]))
     user = h.sign_in().json()["access_token"]
@@ -433,6 +539,58 @@ def test_introspection_reports_what_a_referencing_token_allows(tmp_path):
     assert body["perms_ref"] == claims_of(token)["perms_ref"]
     perms = PermissionSet.from_claim(body["perms"])
     assert perms.allows("r001.own.read.f001") and not perms.allows("anything.any.at"), "not the ceiling"
+
+
+def test_the_issuers_own_source_has_only_the_versions_it_served(big):
+    with pytest.raises(SetsUnavailable, match="no document has that version"):
+        big.issuer.permission_sets.get("A" * 43)
+    current, _ = big.issuer.directory.permission_set_document
+    assert "huge" in anyio.run(big.issuer.permission_sets.aget, current)
+
+
+def test_a_token_naming_a_version_the_store_lost_gets_no_agent_token(tmp_path):
+    """B39 keeps a version for as long as a token naming it can live. If
+    the store lost it anyway, the user's token can't be resolved, and the
+    exchange is refused rather than minted from anything wider."""
+    h = make_big(tmp_path, change=lambda raw: raw["agents"]["support-bot"].__setitem__("ceiling", ["*"]))
+    user = h.sign_in().json()["access_token"]
+    old = claims_of(user)["perms_ref"]["v"]
+    h.edit_config(lambda raw: raw["permission_sets"]["huge"].append("extra.own.read"))
+    new_version, new_body = h.issuer.directory.permission_set_document
+    assert new_version != old
+    now = int(time.time())
+    h.issuer.sessions.put_permission_sets(new_version, new_body, now=now, prune_before=now + 1)
+    assert h.issuer.sessions.permission_sets(old) is None
+    r = h.agent_exchange(user)
+    assert r.status_code == 400
+    assert r.json() == {"error": "invalid_grant",
+                        "error_description": "the subject token was refused: permission sets unavailable"}
+
+
+def test_a_replica_forgets_its_touches_once_they_are_a_minute_old(tmp_path):
+    """Its record of what it wrote to the store stays small: a version it
+    hasn't minted with for a minute is dropped from it."""
+    clock = Clock()
+    h = Harness(tmp_path, overrides={"audiences": [{"url": AGENT_AUD, "perms_by_reference": True}, MCP, API]},
+                clock=clock)
+
+    def grow(extra):
+        def edit(raw):
+            raw["permission_sets"]["huge"] = HUGE + extra
+            raw["groups"]["bulk"] = ["huge"]
+            raw["members"][0]["groups"] = ["buyers", "bulk"]
+        return edit
+
+    h.edit_config(grow([]))
+    first = claims_of(h.sign_in().json()["access_token"])["perms_ref"]["v"]
+    assert set(h.issuer.permission_sets._touched) == {first}
+    h.edit_config(grow(["extra.own.read"]))
+    clock.now += 61
+    r = h.sign_in()
+    assert r.status_code == 200, r.text
+    second = claims_of(r.json()["access_token"])["perms_ref"]["v"]
+    assert second != first
+    assert set(h.issuer.permission_sets._touched) == {second}
 
 
 def test_the_issuer_validates_its_own_referencing_tokens(big):

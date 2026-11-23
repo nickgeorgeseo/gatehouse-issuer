@@ -1,7 +1,7 @@
 # Open-source token issuer for mcp-gatehouse: design review
 
 **Status:** Design, 2026-11-16. Open questions decided the same day (see [Decisions](#decisions)). Phases 1, 2 and 3 are built; see the [CHANGELOG](../CHANGELOG.md).
-**Name:** `gatehouse-issuer` (MIT, Python). Check that the name is free on PyPI and GitHub before the first commit.
+**Name:** `gatehouse-issuer` (MIT, Python), the GitHub repository's name. Check that the name is free on PyPI and npm before 0.1.0 is published.
 **Based on:** `my_auth`, a private system built around Feb/Mar 2026, written down here from memory.
 
 This document has four parts:
@@ -101,19 +101,19 @@ Ordered by how much they matter for an open-source release. Each one ends with a
 
 ### Security
 
-**G1. A shared HS256 secret lets every validator mint tokens.**
+<a id="g1"></a>**G1. A shared HS256 secret lets every validator mint tokens.**
 Every service that verifies holds the signing secret, the MCP server included. So "only the issuer mints" is a convention, not something the cryptography enforces. An MCP server is the service most exposed to prompt injection and untrusted tool output, so it's the worst place to hold a key that can mint a token for any user with any permissions. An open-source project can't ask strangers to trust that convention.
 → **Recommendation:** Sign asymmetrically (ES256 by default, with RS256 available). Only the issuer holds the private key. Validators fetch public keys from `/.well-known/jwks.json`, so they have nothing to configure and nothing secret to hold.
 
-**G2. Key rotation breaks tokens that are in flight.**
+<a id="g2"></a>**G2. Key rotation breaks tokens that are in flight.**
 If rotating replaces the one secret, every token signed with the old secret fails at once, and services that cache the secret disagree until their caches refresh.
 → **Recommendation:** Give every key a `kid`, and publish the current key and the next one in the JWKS. Rotate on a schedule: add the new key, wait one JWKS cache period, start signing with it, then drop the old key once the longest-lived access token signed with it has expired. Document a separate runbook for an emergency rotation after a key compromise.
 
-**G3. There's no audience, so a token is valid at every service.**
+<a id="g3"></a>**G3. There's no audience, so a token is valid at every service.**
 A token sent to one service, logged by it, or stolen from it can be replayed against any other service, the MCP server included. The MCP authorization spec requires MCP servers to accept only tokens issued for them (RFC 8707 resource indicators) and forbids passing a token through to a downstream service. Forwarding "the user's `my_auth` token" to the MCP server is exactly that passthrough.
 → **Recommendation:** Every token carries `aud`, and every validator checks it. The agent never forwards the user's token. It exchanges it for a separate token whose audience is the MCP server ([G9](#g9)).
 
-**G4. Revocation is undefined.**
+<a id="g4"></a>**G4. Revocation is undefined.**
 Access tokens last 5 minutes and are validated offline, so they can't be revoked one at a time without a lookup. That's acceptable if it's a stated decision. What's missing is everything around it: revoking a refresh token, detecting a stolen one, and deciding what "log out everywhere" means.
 → **Recommendation:**
 - Refresh tokens are opaque random strings, stored hashed, and grouped into a **session** (`sid`).
@@ -121,31 +121,31 @@ Access tokens last 5 minutes and are validated offline, so they can't be revoked
 - Revoking a session or a user kills all their refresh tokens. Their access tokens die within 5 minutes.
 - Optional strict mode for high-risk validators: a small revoked-`sid` list that validators poll or receive by push. This is off by default.
 
-**G5. Permission changes don't take effect immediately.**
+<a id="g5"></a>**G5. Permission changes don't take effect immediately.**
 Permissions are baked into the access token, so a change applies at the next refresh, up to 5 minutes later. That's a reasonable default, but it has to be written down.
 → **Recommendation:** Document "permission changes apply within one access-token lifetime." When a change must apply now (offboarding, a security incident), revoke the user's sessions ([G4](#g4)). mcp-gatehouse helps on its own here: it loads the record on every call, so ownership and record state are always current, even when the permission list in the token is up to 5 minutes old.
 
-**G6. Cookies have unstated requirements.**
+<a id="g6"></a>**G6. Cookies have unstated requirements.**
 - **CSRF:** A cookie is sent automatically, so every state-changing endpoint needs `SameSite=Lax` or `Strict` plus a CSRF defence (a double-submit token or an Origin check).
 - **Domains:** Each Cloud Run service has its own `*.run.app` hostname, and browsers won't send a cookie to a different hostname. The original setup presumably sat behind a custom domain or load balancer, but that wasn't recorded.
 - **Size:** Browsers cap a cookie at about 4 KB. A fully resolved, field-level permission list can exceed that ([G11](#g11)).
 - **MCP clients aren't browsers.** Claude Code, Cursor and other MCP clients send `Authorization: Bearer`. They don't send cookies.
 → **Recommendation:** Make the bearer header the primary transport. Cookies become an optional mode for browser front ends, with `__Host-` prefixed cookies, CSRF protection built in, and a refresh cookie scoped to the issuer's refresh path so it isn't sent to every service.
 
-**G7. Admission checks run in the frontend.**
+<a id="g7"></a>**G7. Admission checks run in the frontend.**
 The frontend checks custom claims for signup completion and the buyer agreement. That check is only UX: the issuer has to enforce it too, and the original design says it does. What's unclear is what happens to an existing session when the agreement version changes.
 → **Recommendation:** Run admission checks in the issuer, at login **and at every refresh**. Make them pluggable hooks ([section 3.4](#34-pluggable-pieces)), so "signed agreement v3" is one deployer's rule and not hard-coded.
 
 ### Flow and design
 
-**G8. The refresh flow is ambiguous, and it races.**
+<a id="g8"></a>**G8. The refresh flow is ambiguous, and it races.**
 "The backend calls the refresh service itself" means every protected service needs the refresh token, the issuer's address and logic to set cookies. When a page fires several requests at an expired token, each service refreshes in parallel, and with rotation all but one of them present a retired refresh token. That trips reuse detection ([G4](#g4)) or produces a set of competing new tokens. Step 3, where the issuer is invoked "on the first call to a protected service," is also unclear about who calls it and with what.
 → **Recommendation:** Clients talk to the issuer directly, and services only validate:
 - To log in, the client exchanges its upstream ID token at the issuer's `/token` endpoint (RFC 8693 token exchange).
 - When an access token expires, the service returns 401, and the client SDK refreshes once and retries. A grace window of a few seconds lets concurrent requests share one rotation.
 - If the goal is that frontend code never handles refresh, a small client SDK (or an optional backend-for-frontend) hides it. Services stay pure validators.
 
-**G9. The agent acts with the user's full power.**
+<a id="g9"></a>**G9. The agent acts with the user's full power.**
 The agent carries the user's own token, so a prompt-injected agent can do anything the user can do, for as long as the session lasts. mcp-gatehouse's documentation describes this threat ("allowed isn't the same as wanted") and expects narrow, short-lived tokens issued per task. This issuer is where those tokens come from.
 → **Recommendation:** Add a token-exchange grant for agents. The agent backend presents the user's access token as `subject_token` and its own credential as `actor_token`, and asks for `resource=<MCP server URL>` and, optionally, a subset of permissions. The issuer returns a token that:
 - has the MCP server as its audience,
@@ -154,15 +154,15 @@ The agent carries the user's own token, so a prompt-injected agent can do anythi
 - can optionally carry `authorization_details` (RFC 9396) naming one record, so a token minted for "cancel order 4417" can't cancel order 4418,
 - lives no longer than the user's token, and by default 5 minutes.
 
-**G10. MCP clients can't connect directly.**
+<a id="g10"></a>**G10. MCP clients can't connect directly.**
 The original design supports only its own frontend and agent. To let a user add the MCP server to Claude Code, Cursor or VS Code, the issuer has to act as an OAuth 2.1 authorization server, as the MCP authorization spec requires: authorization code with PKCE, authorization server metadata (RFC 8414), and client registration (Client ID Metadata Documents, or dynamic client registration). The MCP server also has to publish protected resource metadata (RFC 9728) that points to the issuer.
 → **Recommendation:** Do this in phase 2. Design the claims and endpoints now so phase 2 adds grants without changing the token format.
 
-**G11. Embedding fully resolved permissions doesn't scale.**
+<a id="g11"></a>**G11. Embedding fully resolved permissions doesn't scale.**
 If "resolved" means wildcards are expanded into every field, the token grows with your schema. Even without expansion, a user in many groups can carry hundreds of strings.
-→ **Recommendation:** Resolve without expanding. The token carries the merged grant and deny patterns, wildcards intact and duplicates removed, and validators evaluate them with the shared matcher ([3.3](#33-permission-language-spec)). Add a size budget (for example 8 KB per token), and fail at issuance with a clear error rather than issuing a token that some proxy will truncate. If a deployment exceeds the budget, the fallback is to carry permission-set IDs plus a version and have validators resolve them from a cached copy. That fallback is phase 2 at the earliest.
+→ **Recommendation:** Resolve without expanding. The token carries the merged grant and deny patterns, wildcards intact and duplicates removed, and validators evaluate them with the shared matcher ([3.3](#33-token-format-claims-spec)). Add a size budget (for example 8 KB per token), and fail at issuance with a clear error rather than issuing a token that some proxy will truncate. If a deployment exceeds the budget, the fallback is to carry permission-set IDs plus a version and have validators resolve them from a cached copy. That fallback is phase 2 at the earliest.
 
-**G12. The permission language's semantics are underspecified.** Questions that a cross-language implementation must answer identically:
+<a id="g12"></a>**G12. The permission language's semantics are underspecified.** Questions that a cross-language implementation must answer identically:
 - Do scopes nest? Does `order.any.read` imply `org` and `own`? (Decided: yes, `any` ⊇ `org` ⊇ `own`. See [3.3](#33-token-format-claims-spec) for how denials interact with nesting.)
 - Does `*` match only one segment, or the rest of the string? Is `order.*` valid? Is `*.own.read.*`?
 - Does a permission with no field, such as `order.own.read`, mean every field, or the action itself without field access?
@@ -172,24 +172,24 @@ If "resolved" means wildcards are expanded into every field, the token grows wit
 - Is `-` allowed in the middle of a pattern? Are segments case-sensitive? Which characters are allowed?
 → **Recommendation:** Write a short formal spec plus a shared **JSON file of test vectors** (pattern set, request, expected result), so every implementation, in any language, proves it agrees.
 
-**G13. The endpoint `permissions` object is unexplained.**
+<a id="g13"></a>**G13. The endpoint `permissions` object is unexplained.**
 `{ resource, admin, actions }` overlaps with the permission strings, and its semantics weren't recorded.
 → **Recommendation:** Drop it. Each endpoint or tool declares the permission it needs in the same language, for example `require("order", "cancel")`, and the scope is resolved against the record ([3.5](#35-mcp-gatehouse-integration)). Admin is a permission like any other (`member.org.manage`), not a separate axis.
 
-**G14. Session lifetime is unclear.**
+<a id="g14"></a>**G14. Session lifetime is unclear.**
 Firebase refresh tokens are long-lived and refresh silently, so step 5 means a session effectively never ends while the browser has Firebase state. "One hour of inactivity" then only means "go back to Firebase silently."
 → **Recommendation:** Make the policy explicit and configurable: an idle timeout (refresh-token lifetime), an absolute session maximum (for example 30 days), and re-login behaviour that depends on the upstream identity provider.
 
 ### Adoption
 
-**G15. Everything is tied to one vendor:** Firebase for identity, Firestore-style membership storage, GCP Secret Manager and Cloud Run.
+<a id="g15"></a>**G15. Everything is tied to one vendor:** Firebase for identity, Firestore-style membership storage, GCP Secret Manager and Cloud Run.
 → **Recommendation:** Every one of these becomes a pluggable piece with a sensible default ([3.4](#34-pluggable-pieces)).
 
-**G16. A private library is the only way to validate.**
+<a id="g16"></a>**G16. A private library is the only way to validate.**
 Other people's services might be written in Go, TypeScript or Rust.
 → **Recommendation:** Use only standards on the wire (a JWT, a JWKS, OAuth metadata), so any JWT library can validate a token. Ship a Python validator first, with first-class mcp-gatehouse support. Other languages need only a port of the permission matcher, and the test vectors ([G12](#g12)) make that safe.
 
-**G17. Things that were never mentioned:** clock-skew leeway, `jti` for audit correlation, an audit log of issuance and revocation, rate limiting on `/token`, the issuer as a single point of failure (validation keeps working offline from a cached JWKS, but nobody can log in or refresh while the issuer is down), machine-to-machine callers (client credentials grant), and how to administer groups and permission sets.
+<a id="g17"></a>**G17. Things that were never mentioned:** clock-skew leeway, `jti` for audit correlation, an audit log of issuance and revocation, rate limiting on `/token`, the issuer as a single point of failure (validation keeps working offline from a cached JWKS, but nobody can log in or refresh while the issuer is down), machine-to-machine callers (client credentials grant), and how to administer groups and permission sets.
 → **Recommendation:** Each of these is covered in section 3.
 
 ---
@@ -231,7 +231,7 @@ flowchart LR
 | Issuer server | Container image plus a Python package | Stateless apart from the store. Scales horizontally. |
 | Validator library | `pip install gatehouse-issuer` | JWKS caching, claim checks, the permission matcher |
 | mcp-gatehouse adapter | `pip install gatehouse-issuer[gatehouse]` | `TokenVerifier`, `permits()` policy, a `Scope` helper |
-| Admin CLI | `gatehouse-issuer admin ...` | Manage members, groups and sets, and revoke sessions. Config as code in phase 1. |
+| Admin CLI | `gatehouse-issuer sessions`, `members` and `policy` | List and revoke sessions; import and list members, and import, export and replace the policy, when they live in the store. Config as code by default. |
 | Permission spec plus test vectors | `spec/permissions.md` and `spec/vectors.json` | The contract any port has to pass |
 | Client helper (optional) | A small JavaScript snippet or package | Refresh once on 401 and retry. Handles cookie mode. |
 
@@ -558,3 +558,63 @@ Defaults set on 2026-11-18 to build B58 to B64, named so they can be objected to
 - `access_requests: true` needs a store that keeps them (an `AccessRequestStore`, which both built-in stores are). An issuer given a custom store without one refuses to start, as `revocations: enabled` does. Like the store's other settings, turning it on or off needs a restart.
 - The store's schema becomes 5, with one new table, `access_requests`. SQLite upgrades from 1 to 4, and Postgres from 2 to 4, in place.
 - The portal lists requests under People, newest first, for an admin with `member.any.read`, and the overview shows a count. With the feature off, neither appears.
+
+## Agent intent decisions
+
+Decided by Nick on 2026-11-21, after a review found that only the agent could pin its own token, and as binding as the tables above. The numbering continues from B64. They widen B12, under which an agent's `authorization_details` came from the agent alone: in an agent a model drives, that pin is whatever the model decided, a prompt-injected one included.
+
+| # | Question | Decision |
+|---|---|---|
+| B65 | Where the user sets a pin | **On the `refresh_token` grant.** The front end sends `authorization_details` with its refresh token when the user picks a task ("cancel order 4418"), and gets an access token pinned to it, which it hands to the agent. Only the front end holds the refresh token, so the agent can't pass a pin of its own off as the user's. RFC 9396 §6.1 lets a client ask for fewer permissions at refresh. Cost accepted: each pinned request rotates the refresh token. Rejected: an exchange that narrows the user's access token, which the agent backend holds too, so it could pin its own. |
+| B66 | Actions an agent may take only under a user's pin | **Per agent, in the permission language:** `needs_user_pin: ["order.*.cancel"]`. When the user's token carries no `authorization_details`, those patterns are cut from the agent's ceiling, so the agent still reads and writes what else its ceiling allows. Pins the agent sends itself don't lift it. Rejected: refusing the whole exchange (the agent couldn't get a token for reads either); no requirement (every front end would have to remember to pin). |
+| B67 | Pins in cookie mode | **Not yet.** `/cookie/refresh` refuses `authorization_details`: a pinned access cookie would replace the front end's own, and B25 keeps tokens out of cookie-mode responses. It needs its own design. |
+| B68 | The example | The order-desk example shows it: alice's front end pins "cancel 4418" at refresh, the agent has `needs_user_pin`, and the run shows a cancel under a pin only the agent chose refused, and the user-pinned one allowed. |
+
+Defaults set on 2026-11-21 to build B65 to B68, named so they can be objected to:
+
+- A refresh with `authorization_details` narrows only the access token it returns: the session, its refresh token and later refreshes are unchanged (RFC 9396 §6.1). The token's `perms` are the user's ∩ the entries' patterns, as B12 does for agents, and it carries the entries. An unparseable or unsupported entry is `invalid_authorization_details` (RFC 9396 §5).
+- An agent's exchange of a user token that carries `authorization_details` keeps them: the agent's token carries the user's entries, or narrower ones the agent sends. Each entry the agent sends must fit inside one of the user's: the same `type`; its `actions` among that entry's (or that entry names none); its `identifier` the same (or that entry names none). Anything else is `invalid_authorization_details`.
+- A user's entry with no `identifier` ("cancel any of my orders") satisfies `needs_user_pin` for that action on every record: it's the user's choice.
+- `needs_user_pin` patterns are grants, never denials (`-...`), and the resource catalog (B57) checks them as it checks ceilings.
+- The cut is a denial added to the ceiling. Minting simplifies `perms`, which drops the grants a denial covers and then the denial itself, so the agent's token just lacks those patterns, and `permits()` says there's no grant. The issuer's audit line is where the cut is named.
+- A token response that carries `authorization_details`, from a refresh or an agent's exchange, returns them as granted (RFC 9396 §7).
+- The issuer's audit line for a refresh records the entries; the line for an agent's exchange records them, with `pinned_by` `user` or `agent`, and names the patterns `needs_user_pin` cut.
+
+## Sign-up decisions
+
+Decided by Nick on 2026-11-21, after a review found that admitting each user by hand was the biggest step in fitting the issuer to an app with self-signup, and as binding as the tables above. The numbering continues from B68. They widen B3: a user signed in upstream with no member entry is still refused, unless `new_members:` is set.
+
+| # | Question | Decision |
+|---|---|---|
+| B69 | Who may become a member at first sign-in | **Anyone the upstream signs in, once the admission hooks admit them**, with `membership: store` and a `new_members:` section. Nothing is stored when a hook rejects. An optional `email_domains:` list narrows it to users whose upstream says `email_verified: true` for an email in one of those domains. Rejected: requiring a domain list (it rules out consumer sign-up). |
+| B70 | The member ID of someone who joined | **Random, from the issuer:** `m-` and 12 lower-case base32 characters (60 bits). B2 holds: switching identity providers doesn't change their `sub`. Rejected: the upstream `sub` as-is (breaks B2); their email (emails change, and it would put personal data in every token and log line). |
+| B71 | Which groups a member who joined gets | **`new_members.groups`, and only groups marked `assignable`**, the admin API's rule (B19), so a typo can't make every stranger who signs up an admin. With `policy: yaml` it's checked when the config loads. With `policy: store` it's checked at every join: a group that's gone or no longer assignable refuses every join until it's fixed (fail closed), and the portal flags it. Rejected: any group. |
+| B72 | Where their `org` comes from | **A claim the deployer names**, `new_members.org_from_claim: org_id`, which must be one the identity provider controls (an Auth0 Organizations `org_id`, a Firebase custom claim set by your backend, Entra's `tid`). With the claim missing, the member has no org. Rejected: a map of email domains to orgs; no org until an admin sets one. |
+
+Defaults set on 2026-11-21 to build B69 to B72, named so they can be objected to:
+
+- `new_members:` needs `membership: store`, since a member who joins is written to the store. `groups:` is required and may be empty, for a member who gets no permissions until an admin adds groups.
+- Joining happens on every sign-in path: the sign-in exchange, `/cookie/sign-in` and `/authorize`. It never happens at the admin UI's sign-in (`gatehouse-issuer-admin`): admins are added by hand.
+- The hooks run with stage `login` and the member about to be created (its ID, groups and org). The `admission_rejected` line for one they reject has no `sub`, since that ID never existed.
+- A verified email (`email_verified` is the boolean `true`) is copied into the member's `metadata` as `email`, so the portal shows who a random ID belongs to. Nothing else from the upstream is stored with the member.
+- `email_domains` matches the part after the last `@`, lower-cased, exactly: a subdomain needs its own entry.
+- `org_from_claim`: a value that isn't a non-empty string of at most 128 characters refuses the join, rather than joining with no org.
+- Two first sign-ins at once for one upstream subject make one member: the store creates a member only when no member has that subject, and both sign-ins get the one that won. The store protocol gains `join_member` for it.
+- A join is audited as `member_joined`, with the new `sub`, the client and the grant.
+- A refused join looks the same to the client as before ("this user isn't a member"); the audit line says why (a hook, an unverified email, a domain, a group).
+- With `access_requests: true` as well (B58 to B64), joining comes first (decided by Nick on 2026-11-23, when the two were merged). A sign-in that neither matches a member nor joins (no `new_members:`, or a join refused for its email, domain, org claim or groups) is B3's refusal, and is kept as an access request. One the hooks reject isn't kept, so an admin can't approve someone past a hook. A join deletes any request kept for that upstream subject, as saving a member through the API or the portal does.
+
+## Release decisions
+
+Decided by Nick on 2026-11-22, preparing 0.1.0, and as binding as the tables above. The numbering continues from B72.
+
+| # | Question | Decision |
+|---|---|---|
+| B73 | The README's links and images on PyPI, which can't follow a relative one | **Made absolute at build, pointing at `main`.** README.md keeps its relative links, which work on GitHub, on a branch and in a clone. `hatch-fancy-pypi-readme`, a build-only dependency, rewrites them in the description PyPI shows: images to `raw.githubusercontent.com/…/main/`, other files to `github.com/…/blob/main/`, with `#anchors` left alone. CI fails a wheel whose description still has a relative link or image. They resolve once the repository is public. Rejected: a build hook of our own (code to keep for what the plugin does); absolute links in README.md (on GitHub they'd open `main` even from a branch or a fork); links to the release tag (they'd 404 until it's pushed, and every release would have to be tagged `v<version>`). |
+| B74 | A member ID that's also a service client's ID | **Refused, in both directions.** A `client_credentials` token carries its client ID as `sub` (B9), so a member with that ID would be the same subject to every API: "own" rules would let one act for the other, and the admin API would read them as one admin. The config won't load, and a reload is refused, when a YAML member has a service client's ID, or when a service client is given the ID of a member in the store (checked at startup and at every reload). The admin API and portal refuse to create one, by hand or by approving an access request, with "that member ID is taken", the words a taken member ID gets, so an org admin learns nothing about clients; a random ID drawn for a member who joins (B70) is drawn again. Public clients' IDs stay free, since their tokens carry the user's `sub`. Rejected: prefixing a service client's `sub` (`client:ci-bot`), which changes B9 and every API that matches a bot's `sub`; a warning in `SECURITY.md` and nothing else. |
+| B75 | Where the Python and JavaScript validators disagreed | **Each takes the stricter side, and the shared vectors hold them to it.** A key source, permission-set source or fetcher of the deployer's own that fails with an error the library doesn't define refuses the token (`unknown kid`, `permission sets unavailable`, or a revocation list never received), with the original error kept as the cause; Python let it escape. An empty URL option (`jwks_url`/`jwksUrl`, a revocation list's `url`, `base_url`/`baseUrl`) is a configuration error, and only leaving it out means the issuer's own URL; JS threw an unclear `TypeError` and Python used the default. Python's `dev` must be exactly `True` or `False`, and its `leeway` an int, never a bool, as JS's already were. The vectors gain a `source_error` setting for the first. Left as they are, since none changes what is accepted: JS reading `127.1` as loopback, as the WHATWG URL parser does; which error type a field getter's failure becomes; the order and quoting of messages when several parts of a request are wrong; small API-shape differences. Rejected: letting unexpected errors escape (a crash, not a refusal, and the ports disagree); treating `""` as the default (an unset environment variable then fetches keys from a URL nobody chose); making JS refuse a non-boolean `dev` (its type says boolean, and `=== true` can't switch dev mode on by accident). |
+| B76 | The runtimes js/README.md names | **Tested in CI**, not inferred from "only WebCrypto and `fetch`": the built package runs both vector files and validates one ES256 token end to end, its JWKS fetched by the validator's own fetcher from a stubbed `fetch`, on Node 22.12, 24 and 26, Deno 2, Bun 1, and workerd through Miniflare (a dev dependency only). One script, `js/smoke/smoke.mjs`, runs on all of them. The first run proved the point: Deno's `importKey` accepts a P-256 point off the curve, so `parseJwks` now checks the curve equation itself. The `/mcp` adapter is tested on Node only. Rejected: dropping the claim to Node; the full `node:test` suite on each runtime (it reads files with `node:fs`, which Workers lacks); wrangler (far heavier than Miniflare for one request); deploying to real Workers (an account and secrets in CI). |
+| B77 | Tables schema import can't name | **Listed, with why**, on the portal's import page and in `policy schema`'s output: a table whose name has no a-z or 0-9 to make a resource name from (`注文`), and one whose name and both fallbacks (`order`, `orders`, `orders_record`) are taken. The admin adds them by hand. Columns left out were already listed on their table. Rejected: making up a name (`table_1`), which nobody could tell apart; leaving them out silently, which reads as the whole database. |
+| B78 | How strictly `rate_limits` is read | **As strictly as the rest of the config.** An entry under `per_ip` or `per_client` needs both `per_minute`, a positive number (a fraction is allowed, for less than one a minute), and `burst`, a whole number of at least 1. A string (`"5"`), `true`, `2.7` or `2.0` as a burst, NaN or infinity is refused, and each error names the field (`rate_limits.per_ip.burst is required`). A key left out keeps its default. Rejected: reading `"5"` as 5 and cutting `2.7` to 2, as before, which hid typos in the one setting that stops a flood. |
+| B79 | The quickstart's first step, a YAML file to paste | **`gatehouse-issuer init` writes it:** the README's dev-mode `issuer.yaml`, byte for byte (a test keeps the two the same), never over an existing file, with `--port` changing only `issuer:`. It prints the `serve` command to run next. The README still shows the YAML, so there's one example and the reader still sees the config. Rejected: an interactive wizard (more to maintain, and it hides the config); `--force` (a file is one `rm` away); a template per upstream (only dev mode needs no sign-up). |
+| B80 | The quickstart's token step, a curl and a Python one-liner | **`gatehouse-issuer dev token SUB --dev`** mints an ID token from the fake IdP and exchanges it at the running issuer's `/token` (RFC 8693, through `TokenClient.sign_in`), printing the access token alone, so `export ACCESS_TOKEN=$(...)` works. It uses the config's only public client and that client's only audience unless `--client` or `--resource` says otherwise, and refuses to guess among several. Going through the real endpoint keeps the session, refresh token and audit line real. Errors are one line naming the likely cause: nothing listening, the issuer's OAuth error, or something else on the port. The README keeps the curl under "What these did". Rejected: minting the access token locally from the signing key (no session or audit, and it skips the checks it's there to show); printing the whole token response (breaks `$(...)`). |

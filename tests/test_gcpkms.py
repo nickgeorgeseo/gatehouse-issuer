@@ -40,7 +40,8 @@ class FakeKms:
         self.versions: dict[str, dict] = {}
         self.calls: list[tuple[str, str]] = []
         self.faults: list = []          # statuses or exceptions for the next calls
-        self.tamper: str | None = None  # "crc", "name", "wrong-key", "no-verify-flag"
+        self.tamper: str | None = None  # "crc", "name", "wrong-key", "no-verify-flag", "bad-signature",
+        #                                 "pem-crc", "pem-alg", "p384", "other-key", "generation-failed"
         self.pending_polls = pending_polls
 
     def request(self, method, url, json=None, timeout=None):
@@ -51,6 +52,8 @@ class FakeKms:
             fault = self.faults.pop(0)
             if isinstance(fault, Exception):
                 raise fault
+            if isinstance(fault, Reply):
+                return fault
             return Reply(fault, {"error": {"message": "injected"}})
         if method == "GET" and path == KEY:
             return Reply(200, {"name": KEY, "purpose": self.purpose, "versionTemplate": {"algorithm": self.algorithm}})
@@ -58,6 +61,10 @@ class FakeKms:
             name = f"{KEY}/cryptoKeyVersions/{len(self.versions) + 1}"
             self.versions[name] = {"key": ec.generate_private_key(ec.SECP256R1()), "state": "PENDING_GENERATION",
                                    "polls": self.pending_polls}
+            if self.tamper == "other-key":
+                name = name.replace("access-tokens", "other-key")
+            if self.tamper == "generation-failed":
+                return Reply(200, {"name": name, "state": "GENERATION_FAILED"})
             return Reply(200, {"name": name, "state": "PENDING_GENERATION"})
         base, _, verb = path.partition(":")
         version = self.versions.get(base.split("?")[0].removesuffix("/publicKey"))
@@ -65,9 +72,11 @@ class FakeKms:
             return Reply(404, {"error": {"message": "not found"}})
         name = base.split("?")[0].removesuffix("/publicKey")
         if method == "GET" and path.endswith("/publicKey"):
-            pem = version["key"].public_key().public_bytes(serialization.Encoding.PEM,
-                                                           serialization.PublicFormat.SubjectPublicKeyInfo).decode()
-            return Reply(200, {"pem": pem, "algorithm": "EC_SIGN_P256_SHA256", "pemCrc32c": str(crc32c(pem.encode()))})
+            public = (ec.generate_private_key(ec.SECP384R1()) if self.tamper == "p384" else version["key"]).public_key()
+            pem = public.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+            algorithm = "EC_SIGN_P384_SHA384" if self.tamper == "pem-alg" else "EC_SIGN_P256_SHA256"
+            crc = crc32c(pem.encode()) ^ (1 if self.tamper == "pem-crc" else 0)
+            return Reply(200, {"pem": pem, "algorithm": algorithm, "pemCrc32c": str(crc)})
         if method == "GET":
             if version["state"] == "PENDING_GENERATION":
                 version["polls"] -= 1
@@ -81,7 +90,7 @@ class FakeKms:
             key = ec.generate_private_key(ec.SECP256R1()) if self.tamper == "wrong-key" else version["key"]
             der = key.sign(digest, ec.ECDSA(Prehashed(hashes.SHA256())))
             return Reply(200, {
-                "signature": base64.b64encode(der).decode(),
+                "signature": "not base64!" if self.tamper == "bad-signature" else base64.b64encode(der).decode(),
                 "signatureCrc32c": str(crc32c(der) ^ (1 if self.tamper == "crc" else 0)),
                 "verifiedDigestCrc32c": self.tamper != "no-verify-flag" and int(json["digestCrc32c"]) == crc32c(digest),
                 "name": name + ("0" if self.tamper == "name" else ""),
@@ -300,3 +309,91 @@ def test_the_fake_signs_a_prehashed_digest_as_kms_does():
     digest = hashlib.sha256(b"x").digest()
     der = key.sign(digest, ec.ECDSA(Prehashed(hashes.SHA256())))
     key.public_key().verify(der, b"x", ec.ECDSA(hashes.SHA256()))
+
+
+# --- what else KMS can get wrong --------------------------------------------------------------------------------
+
+
+def test_a_signature_that_isnt_base64_is_refused(tmp_path):
+    b, kms, _ = backend(tmp_path)
+    now = int(time.time())
+    record = b.create(now=now, activate_at=now)
+    kms.tamper = "bad-signature"
+    with pytest.raises(KmsError, match="no usable signature"):
+        b.sign(record.kid, b"data")
+    kms.tamper = None
+    kms.faults = [Reply(200, {"name": f"{KEY}/cryptoKeyVersions/1", "verifiedDigestCrc32c": True})]
+    with pytest.raises(KmsError, match="no usable signature"):
+        b.sign(record.kid, b"data")
+
+
+@pytest.mark.parametrize("tamper,why", [
+    ("pem-crc", "public key from Cloud KMS failed its CRC32C check"),
+    ("pem-alg", "isn't EC_SIGN_P256_SHA256"),
+    ("p384", "isn't a P-256 key"),
+])
+def test_a_public_key_that_doesnt_check_out_is_refused(tmp_path, tamper, why):
+    b, kms, store = backend(tmp_path)
+    kms.tamper = tamper
+    now = int(time.time())
+    with pytest.raises(KmsError, match=why):
+        b.create(now=now, activate_at=now)
+    assert store.key_records() == [], "nothing is recorded for a key that didn't check out"
+
+
+def test_a_refusal_whose_body_isnt_json_still_says_what_failed(tmp_path):
+    b, kms, _ = backend(tmp_path)
+    now = int(time.time())
+    record = b.create(now=now, activate_at=now)
+    kms.faults = [Reply(403, ValueError("html"))]
+    with pytest.raises(KmsError, match=r"Cloud KMS answered HTTP 403 for POST 1:asymmetricSign: $"):
+        b.sign(record.kid, b"data")
+
+
+def test_an_answer_that_isnt_json_is_refused(tmp_path):
+    b, kms, _ = backend(tmp_path)
+    now = int(time.time())
+    record = b.create(now=now, activate_at=now)
+    kms.faults = [Reply(200, ValueError("html"))]
+    with pytest.raises(KmsError, match="isn't JSON"):
+        b.sign(record.kid, b"data")
+
+
+def test_a_new_version_under_another_key_is_refused(tmp_path):
+    b, kms, store = backend(tmp_path)
+    kms.tamper = "other-key"
+    with pytest.raises(KmsError, match="under another key"):
+        b.create(now=0, activate_at=0)
+    assert store.key_records() == []
+
+
+def test_a_new_version_that_fails_to_generate_is_refused(tmp_path):
+    b, kms, _ = backend(tmp_path)
+    kms.tamper = "generation-failed"
+    with pytest.raises(KmsError, match="the new key version is GENERATION_FAILED, not ENABLED"):
+        b.create(now=0, activate_at=0)
+
+
+def test_creating_gives_up_after_a_minute_pending(tmp_path):
+    ticks = iter(range(0, 10_000, 30))
+    kms = FakeKms(pending_polls=1000)
+    b = GcpKmsKeyBackend(KEY, records=SqliteStore(tmp_path / "s.db"), session=kms, sleep=lambda s: None,
+                         cache_seconds=0, clock=lambda: next(ticks))
+    with pytest.raises(KmsError, match="PENDING_GENERATION, not ENABLED"):
+        b.create(now=0, activate_at=0)
+    assert sum(1 for method, path in kms.calls if method == "GET" and path.endswith("/1")) <= 3
+
+
+def test_a_key_another_replica_made_is_found_past_the_cache(tmp_path):
+    """Records are cached; a kid that isn't there makes the backend look again before giving up."""
+    kms = FakeKms()
+    store = SqliteStore(tmp_path / "s.db")
+    serving = GcpKmsKeyBackend(KEY, records=store, session=kms, sleep=lambda s: None, cache_seconds=3600)
+    operator = GcpKmsKeyBackend(KEY, records=store, session=kms, sleep=lambda s: None, cache_seconds=0)
+    assert serving.records() == []  # cached: no keys
+    now = int(time.time())
+    record = operator.create(now=now, activate_at=now)
+    assert serving.records() == [], "still the cached answer"
+    assert len(serving.sign(record.kid, b"data")) == 64, "the unknown kid sent it back to the store"
+    with pytest.raises(KeyError):
+        serving.sign("no-such-kid", b"data")

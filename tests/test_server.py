@@ -12,8 +12,9 @@ from gatehouse_issuer.keys import generate_es256
 from gatehouse_issuer.server import Admit, Reject
 
 from .server_support import (
-    ACCESS, AGENT_AUD, API, ASSERTION, EXCHANGE, ID_TOKEN, ISSUER, JWT, MCP, TOKEN, Harness,
+    ACCESS, AGENT_AUD, API, ASSERTION, EXCHANGE, ID_TOKEN, ISSUER, JWT, MCP, TOKEN, Harness, jwk_for,
 )
+from .support import claims_of
 
 
 @pytest.fixture
@@ -70,6 +71,87 @@ def test_healthz_reports_a_missing_signing_key(h):
     assert "revoked" in response.json()["checks"]["signing_key"]
     code, _ = error(h.sign_in(), 503)
     assert code == "temporarily_unavailable"
+
+
+def test_healthz_reports_a_store_that_doesnt_answer(h, monkeypatch):
+    import sqlite3
+
+    def down():
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(h.issuer.sessions, "ping", down)
+    response = h.http.get("/healthz")
+    assert response.status_code == 503
+    assert response.json() == {"status": "unavailable",
+                               "checks": {"signing_key": "ok", "store": "OperationalError", "directory": "ok"}}
+    assert "unable to open" not in response.text, "the name of the failure, never its message"
+
+
+def test_healthz_reports_a_policy_store_that_cant_be_read(tmp_path, monkeypatch):
+    """With ``policy: store`` the directory comes from the store, so a store
+    that can't be read leaves the issuer unable to say who may do what."""
+    import sqlite3
+
+    from .admin_support import admin_overrides
+
+    h = Harness(tmp_path, overrides={**admin_overrides(store=True), "policy": "store", "groups": {},
+                                     "permission_sets": {}})
+    h.issuer.policy.check_interval = 0
+
+    def down():
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(h.issuer.policy.store, "policy_revision", down)
+    response = h.http.get("/healthz")
+    assert response.status_code == 503
+    assert response.json()["checks"] == {"signing_key": "ok", "store": "ok", "directory": "OperationalError"}
+
+
+def test_metadata_without_scope_ceilings_lists_no_scopes(tmp_path):
+    from .authorize_support import authorize_overrides
+
+    raw = authorize_overrides()
+    raw.pop("scopes")
+    raw.pop("client_metadata")
+    raw["clients"] = {"spa": {**raw["clients"]["spa"], "first_party": True}}
+    meta = Harness(tmp_path, overrides=raw).http.get("/.well-known/oauth-authorization-server").json()
+    assert meta["authorization_endpoint"] == ISSUER + "/authorize"
+    assert "scopes_supported" not in meta
+
+
+# --- building an issuer --------------------------------------------------------------------------
+
+
+def issuer_with(tmp_path, sessions, **changes):
+    from gatehouse_issuer.server import parse_config
+    from gatehouse_issuer.server.issuer import Issuer
+
+    from .server_support import base_config
+
+    raw = base_config(generate_es256(), generate_es256())
+    raw.update(changes)
+    config = parse_config(raw, base_dir=tmp_path)
+    return lambda **kwargs: Issuer(config, keys=None, sessions=sessions, upstream=None, audit=None, login=None,
+                                   **kwargs)
+
+
+def test_membership_store_needs_a_store_that_keeps_members(tmp_path):
+    build = issuer_with(tmp_path, object(), membership="store", members=[])
+    with pytest.raises(ValueError, match="membership: store needs a member store for this session store; pass members="):
+        build()
+
+
+def test_policy_store_needs_a_store_that_keeps_policy(tmp_path):
+    build = issuer_with(tmp_path, object(), membership="store", members=[], policy="store", groups={},
+                        permission_sets={})
+    with pytest.raises(ValueError, match="policy: store needs a policy store for this session store; pass policy="):
+        build(members=object())
+
+
+def test_revocations_need_a_store_that_keeps_them(tmp_path):
+    build = issuer_with(tmp_path, object(), revocations={"enabled": True})
+    with pytest.raises(ValueError, match="revocations: enabled needs a store that keeps them"):
+        build()
 
 
 # --- sign-in (ID token exchange) ----------------------------------------------------------
@@ -269,6 +351,29 @@ def test_async_hooks_and_hook_timeouts(tmp_path):
     assert h.sign_in().status_code == 200
 
 
+@pytest.mark.parametrize("reason", ["", "   ", None, 3])
+def test_a_rejection_must_say_why(reason):
+    with pytest.raises(TypeError, match=r"Reject\(reason\) needs a non-empty reason"):
+        Reject(reason)
+
+
+def test_a_sync_hook_may_hand_back_an_awaitable(tmp_path):
+    """A plain callable that returns a coroutine (a bound wrapper around an
+    async check, say) is awaited, and its answer counts."""
+    verdicts = {"fb-alice": Admit(), "fb-dana": Reject("dana's account is on hold")}
+
+    class LaterCheck:
+        def __call__(self, claims, member, stage):
+            async def check():
+                return verdicts[claims["sub"]]
+            return check()
+
+    h = Harness(tmp_path, hooks=[LaterCheck()])
+    assert h.sign_in().status_code == 200
+    code, description = error(h.sign_in(sub="fb-dana"))
+    assert (code, description) == ("access_denied", "dana's account is on hold")
+
+
 # --- refresh --------------------------------------------------------------------------------------
 
 
@@ -442,6 +547,85 @@ def test_bad_authorization_details(h, details):
     assert code == "invalid_authorization_details"
 
 
+# --- pins the user sets (B65, B66) ----------------------------------------------------------------
+
+CANCEL_4418 = [{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
+
+
+def pinned_refresh(h, details=CANCEL_4418):
+    """alice signs in, then her front end pins a token to the task she picked."""
+    response = h.refresh(signed_in(h)["refresh_token"], authorization_details=json.dumps(details))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_a_user_pins_a_token_at_refresh(h):
+    body = pinned_refresh(h)
+    assert body["authorization_details"] == CANCEL_4418, "RFC 9396 §7: returned as granted"
+    token = h.validator(AGENT_AUD).verify(body["access_token"])
+    assert token.client_id == "web" and token.act is None
+    assert token.claims["perms"] == ("order.own.cancel",)
+    assert [d.to_claim() for d in token.authorization_details] == CANCEL_4418
+    assert h.events("token_issued")[-1]["authorization_details"] == CANCEL_4418
+    # Only that token is narrowed: the next refresh is her whole session again (RFC 9396 §6.1).
+    later = h.refresh(body["refresh_token"]).json()
+    assert "authorization_details" not in later
+    assert "order.own.read" in h.validator(AGENT_AUD).verify(later["access_token"]).claims["perms"]
+
+
+@pytest.mark.parametrize("details", ["not json", "[]", '[{"type": "order", "locations": ["https://x"]}]'])
+def test_a_bad_pin_at_refresh_doesnt_spend_the_refresh_token(h, details):
+    refresh = signed_in(h)["refresh_token"]
+    code, _ = error(h.refresh(refresh, authorization_details=details))
+    assert code == "invalid_authorization_details"
+    assert h.refresh(refresh).status_code == 200
+
+
+def test_an_agent_keeps_the_users_pins(h):
+    user = pinned_refresh(h)["access_token"]
+    body = h.agent_exchange(user).json()
+    assert body["authorization_details"] == CANCEL_4418
+    token = h.validator(MCP).verify(body["access_token"])
+    assert token.agent == "agent:support-bot"
+    assert token.claims["perms"] == ("order.own.cancel",)
+    assert [d.to_claim() for d in token.authorization_details] == CANCEL_4418
+    exchanged = h.events("token_exchanged")[-1]
+    assert exchanged["pinned_by"] == "user" and exchanged["authorization_details"] == CANCEL_4418
+
+
+def test_an_agent_may_only_narrow_the_users_pins(h):
+    user = pinned_refresh(h, [{"type": "order", "actions": ["cancel", "note"]}])["access_token"]
+    narrower = [{"type": "order", "identifier": "4418", "actions": ["note"]}]
+    body = h.agent_exchange(user, authorization_details=json.dumps(narrower)).json()
+    token = h.validator(MCP).verify(body["access_token"])
+    assert [d.to_claim() for d in token.authorization_details] == narrower
+    assert token.claims["perms"] == ("order.own.note",)
+    for wider in ([{"type": "order", "actions": ["read"]}], [{"type": "order"}], [{"type": "invoice", "actions": ["note"]}]):
+        code, description = error(h.agent_exchange(user, authorization_details=json.dumps(wider)))
+        assert code == "invalid_authorization_details" and "more than the user's token is pinned to" in description
+    one_order = pinned_refresh(h)["access_token"]
+    another = [{"type": "order", "identifier": "4417", "actions": ["cancel"]}]
+    assert error(h.agent_exchange(one_order, authorization_details=json.dumps(another)))[0] == "invalid_authorization_details"
+
+
+def test_needs_user_pin_cuts_what_the_user_didnt_pin(h):
+    h.edit_config(lambda raw: raw["agents"]["support-bot"].update(needs_user_pin=["order.*.cancel"]))
+    user = signed_in(h)["access_token"]
+    token = h.validator(MCP).verify(h.agent_exchange(user).json()["access_token"])
+    assert set(token.claims["perms"]) == {"order.own.read", "-order.own.read.cost", "order.own.note"}
+    exchanged = h.events("token_exchanged")[-1]
+    assert exchanged["needs_user_pin"] == ["order.*.cancel"] and "pinned_by" not in exchanged
+    # A pin the agent chooses itself doesn't lift it.
+    own = h.validator(MCP).verify(h.agent_exchange(user, authorization_details=json.dumps(CANCEL_4418)).json()["access_token"])
+    assert own.claims["perms"] == ()
+    assert h.events("token_exchanged")[-1]["pinned_by"] == "agent"
+    # The user's pin does, for the record she pinned.
+    user_pinned = pinned_refresh(h)["access_token"]
+    allowed = h.validator(MCP).verify(h.agent_exchange(user_pinned).json()["access_token"])
+    assert allowed.claims["perms"] == ("order.own.cancel",)
+    assert "needs_user_pin" not in h.events("token_exchanged")[-1]
+
+
 def test_an_agent_can_only_exchange_tokens_sent_to_it(h):
     for_api = signed_in(h, resource=API)["access_token"]
     code, description = error(h.agent_exchange(for_api))
@@ -587,6 +771,123 @@ def test_revocation_needs_a_known_client(h):
     code, _ = error(h.post("/revoke", {"token": "x", "client_id": "nobody"}), 401)
     assert code == "invalid_client"
     assert h.events("revoke_refused")
+
+
+def test_a_client_cant_revoke_another_clients_access_token(h):
+    body = signed_in(h)
+    form = {"token": body["access_token"], "client_assertion_type": ASSERTION, "client_assertion": h.assertion("billing")}
+    assert error(h.post("/revoke", form)) == ("unauthorized_client", "this token was issued to another client")
+    (refused,) = h.events("revoke_refused")
+    assert refused["reason"] == "unauthorized_client: this token was issued to another client"
+    assert refused["client_id"] == "billing"
+    assert h.refresh(body["refresh_token"]).status_code == 200, "the session lives on"
+
+
+def test_a_service_revokes_its_own_token_and_nothing_else_happens(h):
+    """A client_credentials token has no stored session, so there's nothing to end."""
+    token = client_credentials(h).json()["access_token"]
+    form = {"token": token, "client_assertion_type": ASSERTION, "client_assertion": h.assertion("billing")}
+    assert h.post("/revoke", form).status_code == 200
+    assert h.events("session_revoked") == [] and h.events("revoke_refused") == []
+
+
+@pytest.mark.parametrize("form,description", [
+    (lambda h: {"client_assertion": h.assertion("billing"), "client_assertion_type": "urn:example:other"},
+     "client_assertion_type must be urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
+    (lambda h: {"client_assertion": "not-a-jwt"}, "malformed client assertion"),
+    (lambda h: {"client_assertion": h.assertion("web", key=h.agent_key)}, "unknown client"),
+    (lambda h: {"client_assertion": h.assertion("ghost-bot", key=h.agent_key)}, "unknown client"),
+])
+def test_revocation_by_assertion_needs_a_confidential_client(h, form, description):
+    """A public client sends client_id; an assertion is only for service
+    clients and agents, and must be one."""
+    sent = {"token": "x", "client_assertion_type": ASSERTION, **form(h)}
+    assert error(h.post("/revoke", sent), 401) == ("invalid_client", description)
+    (refused,) = h.events("revoke_refused")
+    assert refused["reason"] == f"invalid_client: {description}"
+
+
+def test_tokens_that_arent_the_issuers_access_tokens_revoke_silently(h, minter):
+    """An ID token (typ JWT) and an access token signed by someone else's key
+    are tokens the issuer doesn't recognise: 200, and nothing ends."""
+    body = signed_in(h)
+    for token in (h.idp.id_token(), minter.token()):
+        assert h.post("/revoke", {"token": token, "client_id": "web"}).status_code == 200
+    assert h.events("session_revoked") == []
+    assert h.refresh(body["refresh_token"]).status_code == 200
+
+
+# --- introspection: the issuer's side ------------------------------------------------------------
+
+
+def resource_server(h):
+    key = generate_es256()
+    h.edit_config(lambda raw: raw["clients"].__setitem__(
+        "orders-rs", {"type": "service", "introspects": [AGENT_AUD, API, MCP], "jwk": jwk_for(key)}))
+    return key
+
+
+def introspect(h, token, key, client_id="orders-rs"):
+    from gatehouse_issuer.client import make_client_assertion
+
+    return h.post("/introspect", {"token": token, "client_assertion_type": ASSERTION,
+                                  "client_assertion": make_client_assertion(key, client_id, TOKEN)})
+
+
+def test_a_token_whose_client_left_the_config_is_inactive(h):
+    key = resource_server(h)
+    token = signed_in(h)["access_token"]
+    assert introspect(h, token, key).json()["active"] is True
+    h.edit_config(lambda raw: raw["clients"].pop("web"))
+    assert introspect(h, token, key).json() == {"active": False}
+
+
+@pytest.mark.parametrize("client_id", ["web", "support-bot", "nobody"])
+def test_only_a_service_client_may_introspect(h, client_id):
+    token = signed_in(h)["access_token"]
+    response = introspect(h, token, h.agent_key, client_id=client_id)
+    assert error(response, 401) == ("invalid_client", "unknown client, or not a service client")
+    (refused,) = h.events("introspection_refused")
+    assert refused["client_id"] == client_id
+
+
+def test_a_token_whose_permission_sets_are_gone_is_inactive(tmp_path):
+    """A token naming its sets by reference (B36) allows nothing once no
+    replica holds that version's document."""
+    h = Harness(tmp_path, overrides={"audiences": [AGENT_AUD, MCP, {"url": API, "perms_by_reference": True}]})
+    h.edit_config(lambda raw: (raw["permission_sets"].__setitem__("huge", [f"r{i}.own.read.f{i}" for i in range(450)]),
+                               raw["groups"].__setitem__("bulk", ["huge"]),
+                               raw["members"][0].__setitem__("groups", ["buyers", "bulk"])))
+    key = resource_server(h)
+    token = signed_in(h, resource=API)["access_token"]
+    assert "perms_ref" in claims_of(token)
+    assert introspect(h, token, key).json()["active"] is True
+    h.edit_config(lambda raw: raw["permission_sets"].__setitem__("extra", ["order.own.read"]))  # a new version
+    now = int(time.time())
+    h.issuer.sessions.put_permission_sets("unused", b"{}", now=now, prune_before=now + 1)  # the old one ages out
+    assert introspect(h, token, key).json() == {"active": False}
+
+
+# --- the size budget, by reference ---------------------------------------------------------------
+
+
+def test_a_token_too_big_even_by_reference_is_refused(tmp_path):
+    """So many sets that naming them is still over the 8 KB budget."""
+    h = Harness(tmp_path, overrides={"audiences": [{"url": AGENT_AUD, "perms_by_reference": True}, MCP, API]})
+    names = [f"a-permission-set-with-a-long-name-{i:04}" for i in range(300)]
+
+    def many(raw):
+        for i, name in enumerate(names):
+            raw["permission_sets"][name] = [f"resource{i}.own.read.field{i}"]
+        raw["groups"]["bulk"] = names
+        raw["members"][0]["groups"] = ["buyers", "bulk"]
+
+    h.edit_config(many)
+    code, description = error(h.sign_in(), 500)
+    assert code == "server_error"
+    assert description.endswith("over the 8192-byte budget; the member's permission sets need trimming")
+    assert "perms_by_reference" not in description, "the audience already takes them by reference"
+    assert h.events("token_refused")[-1]["sub"] == "alice"
 
 
 # --- the HTTP surface ---------------------------------------------------------------------------------

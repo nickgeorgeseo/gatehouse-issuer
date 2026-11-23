@@ -129,12 +129,13 @@ def test_what_is_kept_of_the_token(h, claims, expected):
 
 
 def test_only_what_b58_lists(h):
-    refused(h, claims={**SAM, "agreement_version": 3, "phone_number": "+1 555 0100", "picture": "https://x"})
+    refused(h, claims={**SAM, "agreement_version": 3, "phone_number": "+1 (555) 0100", "picture": "https://x/me"})
     with h.issuer.sessions._read() as db:
         (row,) = [dict(r) for r in db.execute("SELECT * FROM access_requests").fetchall()]
     assert set(row) == {"id", "upstream_issuer", "upstream_subject", "email", "email_verified", "name", "client_id",
                         "first_seen", "last_seen", "attempts"}
-    assert "555" not in json.dumps(row) and "picture" not in json.dumps(row)
+    # Values a timestamp or a random ID can't contain, so the check can't trip on them.
+    assert "(555)" not in json.dumps(row) and "x/me" not in json.dumps(row)
 
 
 def test_a_token_that_fails_its_checks_records_nothing(h):
@@ -178,7 +179,7 @@ def test_a_refused_sign_in_at_authorize_is_kept(h):
     assert (r.upstream_subject, r.email, r.email_verified, r.name, r.client_id) == \
         ("fb-pat", "pat@example.com", False, "Pat", "gatehouse-issuer-admin")
     (line,) = h.events("authorize_refused")
-    assert line["reason"] == "access_denied: this user isn't a member", "B3's line is unchanged"
+    assert line["reason"] == "access_denied: no membership", "the line a refusal writes without access requests"
 
 
 def test_the_profile_stays_out_of_sessions(h):

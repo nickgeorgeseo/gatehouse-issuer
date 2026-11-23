@@ -71,6 +71,7 @@ def test_a_scope_the_resource_lacks_is_refused(tmp_path):
 
 @pytest.mark.parametrize("ceiling", [
     lambda raw: raw["agents"]["support-bot"].__setitem__("ceiling", ["order.own.reed"]),
+    lambda raw: raw["agents"]["support-bot"].__setitem__("needs_user_pin", ["order.*.cancle"]),
     lambda raw: raw.__setitem__("scopes", {"orders:read": ["ordr.own.read"]}),
 ])
 def test_ceilings_in_the_yaml_are_checked_too(tmp_path, ceiling):
@@ -262,3 +263,92 @@ def test_the_admin_audience_still_works_with_policy_in_the_store(tmp_path):
     assert r.status_code == 200
     headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
     assert h.http.get("/admin/members", headers=headers).status_code == 200
+
+
+# --- the limits on one policy ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw,message", [
+    ({"resources": {"order": {"actions": ["Read"]}}}, "must be lower-case letters"),
+    ({"resources": {"order": {"fields": ["Cost"]}}}, "must be lower-case letters"),
+    ({"resources": {"order": {"actions": [f"a{i}" for i in range(101)]}}}, "at most 100"),
+    ({"resources": {"order": {"fields": [f"f{i}" for i in range(501)]}}}, "at most 500"),
+    ({"resources": {"order": {"scopes": ["own", "own"]}}}, "listed twice"),
+    ({"resources": {"order": {"description": "two\nlines"}}}, "printable text"),
+    ({"resources": {f"r{i}": {} for i in range(501)}}, "resources: at most 500"),
+    ({"permission_sets": {f"s{i}": [] for i in range(1001)}}, "permission_sets: at most 1000"),
+    ({"permission_sets": {"s": [f"order.own.read.f{i}" for i in range(1001)]}}, "at most 1000 patterns"),
+    ({"permission_sets": {"s": []}, "groups": {f"g{i}": [] for i in range(1001)}}, "groups: at most 1000"),
+    ({"permission_sets": {"s": []}, "groups": {"g": ["s", "s"]}}, "a permission set is listed twice"),
+    ({"permission_sets": {"s": []}, "groups": {"g": {"sets": ["s"], "colour": "red"}}}, "unknown key 'colour'"),
+    ({"permission_sets": {"s": []}, "groups": {"g": {"sets": ["s"], "assignable": "yes"}}}, "true or false"),
+    ({"permission_sets": {"s": ["ord*"]}}, "permission_sets.s"),
+])
+def test_a_policy_is_checked(raw, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_policy(raw)
+
+
+def test_the_limits_themselves_are_allowed():
+    policy = parse_policy({"resources": {"order": {"actions": [f"a{i}" for i in range(100)]}},
+                           "permission_sets": {"s": [f"order.own.a{i}" for i in range(100)]}})
+    assert len(policy.catalog.resources["order"].actions) == 100
+
+
+def test_describe_changes_names_a_new_description_and_owner():
+    old = {"resources": {"order": {"description": "Orders", "owner_field": "owner_id", "actions": [],
+                                   "fields": ["owner_id"]}}}
+    new = {"resources": {"order": {"description": "Customer orders", "org_field": "owner_id", "actions": [],
+                                   "fields": ["owner_id"]}}}
+    assert describe_changes(old, new) == ["resource order: owner field now none",
+                                          "resource order: org field now owner_id",
+                                          "resource order: description now Customer orders"]
+    assert describe_changes(new, {}) == ["removed resource order"]
+
+
+# --- revisions that won't load ---------------------------------------------------------------------
+
+
+def test_older_revisions_that_wont_load_are_passed_over_too(tmp_path):
+    from gatehouse_issuer.server.policy import newest_loadable
+
+    store = SqliteStore(tmp_path / "s.db")
+    store.save_policy(parse_policy(SEEDED).to_document(), expected=0, now=1, by="t", summary="good")
+    for i in (1, 2):
+        store.save_policy({"permission_sets": {"bad": ["ord*"]}}, expected=i, now=2, by="t", summary="bad")
+    loaded = newest_loadable(store)
+    assert (loaded.head, loaded.revision) == (3, 1) and "revision 3 doesn't load" in loaded.problem
+
+
+def test_with_no_revision_that_loads_the_policy_is_empty(tmp_path):
+    from gatehouse_issuer.server.policy import newest_loadable
+
+    store = SqliteStore(tmp_path / "s.db")
+    store.save_policy({"groups": {"g": ["nope"]}}, expected=0, now=1, by="t", summary="bad")
+    store.save_policy({"permission_sets": {}, "colour": "red"}, expected=1, now=2, by="t", summary="newer")
+    loaded = newest_loadable(store)
+    assert (loaded.head, loaded.revision, loaded.policy) == (2, 0, EMPTY_POLICY), "fail closed"
+    assert "unknown key 'colour'" in loaded.problem
+    source = PolicySource(store, check_interval=0)
+    assert source.current() == (0, EMPTY_POLICY) and source.head == 2
+
+
+def test_a_problem_in_a_revision_isnt_shown_as_control_characters(tmp_path):
+    from gatehouse_issuer.server.policy import newest_loadable
+
+    store = SqliteStore(tmp_path / "s.db")
+    store.save_policy({"permission_sets": {"bad\x1b[31m": ["ord*"]}}, expected=0, now=1, by="t", summary="bad")
+    assert "\x1b" not in newest_loadable(store).problem
+
+
+def test_an_older_save_this_process_hears_of_is_ignored(tmp_path):
+    store = SqliteStore(tmp_path / "s.db")
+    source = PolicySource(store, check_interval=3600)
+    newer = parse_policy(SEEDED)
+    source.saved(3, newer)
+    source.saved(2, EMPTY_POLICY)
+    assert source.current() == (3, newer) and source.head == 3
+
+
+def test_replicas_check_the_store_every_2_seconds_by_default(tmp_path):
+    assert PolicySource(SqliteStore(tmp_path / "s.db")).check_interval == 2.0

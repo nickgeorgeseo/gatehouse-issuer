@@ -411,13 +411,14 @@ class MetadataDocuments:
                 if cached.document is None:
                     raise DocumentRejected(cached.reason or "the client's metadata document was refused")
                 return cached
-            url_lock = self._url_locks.setdefault(url, threading.Lock())
             if self._in_flight >= self._max_in_flight:
                 raise DocumentRejected("the issuer is busy fetching other clients' documents; try again shortly")
-        # Never wait for another fetch of the same URL: that would hold a thread.
-        if not url_lock.acquire(blocking=False):
-            raise DocumentRejected("the client's metadata document is being fetched; try again shortly")
-        with self._lock:
+            # A lock exists only for a URL being fetched or cached, so refused
+            # requests leave nothing behind.
+            url_lock = self._url_locks.setdefault(url, threading.Lock())
+            # Never wait for another fetch of the same URL: that would hold a thread.
+            if not url_lock.acquire(blocking=False):
+                raise DocumentRejected("the client's metadata document is being fetched; try again shortly")
             self._in_flight += 1
         try:
             with self._lock:
@@ -450,6 +451,8 @@ class MetadataDocuments:
         finally:
             with self._lock:
                 self._in_flight -= 1
+                if url not in self._entries:
+                    self._url_locks.pop(url, None)
             url_lock.release()
 
     def _keys(self, document: MetadataDocument) -> KeySource | None:

@@ -85,6 +85,9 @@ says how.
 
 ## Where things are
 
+Reviewing for security? Start with the eight files [the
+README](README.md#reviewing-the-code) lists.
+
 | Path | |
 |---|---|
 | `src/gatehouse_issuer/` | the Python package: the validator side at the top, the issuer in `server/` |
@@ -93,7 +96,7 @@ says how.
 | `spec/` | the formats a port follows: `permissions.md` and `tokens.md`, with their vectors |
 | `js/` | the JavaScript validator, npm package `gatehouse-issuer` |
 | `scripts/make_token_vectors.py` | writes `spec/token-vectors.json` |
-| `docs/design.md` | the design and its decisions |
+| `docs/` | going to production, administering it, embedding it, the reference; `design.md`, the design and its decisions |
 | `Dockerfile` | the server image |
 
 In `src/gatehouse_issuer/`:
@@ -116,7 +119,8 @@ In `src/gatehouse_issuer/`:
 | `server/values.py` | `ConfigError`, and the checked readers config parsing is built from |
 | `server/issuer.py` | `Issuer`: one per deployment; mints tokens and serves metadata |
 | `server/app.py`, `server/web.py` | the Starlette app and its routes and rate limits; reading forms, shaping answers |
-| `server/grants/` | the `/token` grants: exchange, refresh, `authorization_code`, `client_credentials` |
+| `server/grants/` | the `/token` grants: exchange, refresh, `authorization_code`, `client_credentials`; `pins.py`, the pins exchange and refresh share |
+| `server/joining.py` | who a sign-in is for: the member, or one who joins with `new_members` |
 | `server/authorize/`, `server/clients/` | `/authorize` with PKCE and consent; YAML and metadata-document clients |
 | `server/client_auth.py` | `private_key_jwt` |
 | `server/upstream/` | the identity providers: any OIDC, Firebase, and the dev one |
