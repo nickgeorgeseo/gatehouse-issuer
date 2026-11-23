@@ -175,6 +175,18 @@ def test_trusted_networks_may_be_any_iterable():
 # --- through the app ----------------------------------------------------------------------------------
 
 
+def from_address(app, address: str, **kwargs) -> TestClient:
+    """A test client whose requests come from ``address``. Starlette 0.40,
+    the floor, has no ``TestClient(client=...)``, so the app is wrapped."""
+
+    async def wrapped(scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            scope = {**scope, "client": (address, 50000)}
+        await app(scope, receive, send)
+
+    return TestClient(wrapped, **kwargs)
+
+
 def limited_harness(tmp_path, *, proxies=(), burst=2, **overrides):
     raw = {"rate_limits": {"per_ip": {"per_minute": 1, "burst": burst},
                            "per_client": {"per_minute": 6000, "burst": 1000}}, **overrides}
@@ -207,7 +219,7 @@ def test_trusted_proxies_parse_addresses_and_networks(tmp_path):
 def test_without_trusted_proxies_a_forwarded_header_buys_no_new_bucket(tmp_path):
     h = limited_harness(tmp_path)
     app = create_app(h.issuer)
-    http = TestClient(app, client=("203.0.113.7", 50000))
+    http = from_address(app, "203.0.113.7")
     codes = [post(http, {"X-Forwarded-For": f"198.51.100.{i}"}).status_code for i in range(4)]
     assert codes == [400, 400, 429, 429]
 
@@ -215,7 +227,7 @@ def test_without_trusted_proxies_a_forwarded_header_buys_no_new_bucket(tmp_path)
 def test_behind_a_trusted_proxy_each_client_has_its_own_bucket(tmp_path):
     h = limited_harness(tmp_path, proxies=["10.0.0.0/8"])
     app = create_app(h.issuer)
-    proxy = TestClient(app, client=("10.0.0.1", 50000))
+    proxy = from_address(app, "10.0.0.1")
     assert statuses(proxy, 3, "198.51.100.1") == [400, 400, 429]
     assert statuses(proxy, 3, "198.51.100.2") == [400, 400, 429], "another client behind the same proxy"
     assert statuses(proxy, 1, "198.51.100.1") == [429]
@@ -225,7 +237,7 @@ def test_behind_a_trusted_proxy_each_client_has_its_own_bucket(tmp_path):
 def test_a_client_cant_spoof_its_way_past_a_trusted_proxy(tmp_path):
     """The proxy appends the address it saw; anything left of it the client wrote."""
     h = limited_harness(tmp_path, proxies=["10.0.0.0/8"])
-    proxy = TestClient(create_app(h.issuer), client=("10.0.0.1", 50000))
+    proxy = from_address(create_app(h.issuer), "10.0.0.1")
     codes = [post(proxy, {"X-Forwarded-For": f"192.0.2.{i}, 10.9.9.9, 198.51.100.1, 10.0.0.2"}).status_code
              for i in range(4)]
     assert codes == [400, 400, 429, 429]
@@ -234,10 +246,10 @@ def test_a_client_cant_spoof_its_way_past_a_trusted_proxy(tmp_path):
 def test_a_direct_caller_cant_pose_as_a_trusted_proxy(tmp_path):
     h = limited_harness(tmp_path, proxies=["10.0.0.0/8"])
     app = create_app(h.issuer)
-    direct = TestClient(app, client=("203.0.113.7", 50000))
+    direct = from_address(app, "203.0.113.7")
     codes = [post(direct, {"X-Forwarded-For": f"198.51.100.{i}, 10.0.0.2"}).status_code for i in range(4)]
     assert codes == [400, 400, 429, 429]
-    behind = TestClient(app, client=("10.0.0.1", 50000))
+    behind = from_address(app, "10.0.0.1")
     assert statuses(behind, 1, "203.0.113.7") == [429], "the same caller through the proxy: the same bucket"
 
 
@@ -246,7 +258,7 @@ def test_a_forwarded_header_the_client_sent_as_its_own_line_doesnt_count(tmp_pat
     that adds its own line, as HAProxy's option forwardfor does, is still the
     hop that counts."""
     h = limited_harness(tmp_path, proxies=["10.0.0.0/8"])
-    proxy = TestClient(create_app(h.issuer), client=("10.0.0.1", 50000))
+    proxy = from_address(create_app(h.issuer), "10.0.0.1")
     form = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": "gir_x", "client_id": "web"})
     codes = []
     for i in range(4):
@@ -267,7 +279,7 @@ def test_an_ipv4_proxy_seen_on_a_dual_stack_listener_is_still_trusted():
 def test_the_limit_is_per_endpoint_family_not_per_path(tmp_path):
     """/token, /revoke and /introspect share the IP's bucket."""
     h = limited_harness(tmp_path, burst=3)
-    http = TestClient(create_app(h.issuer), client=("203.0.113.7", 50000))
+    http = from_address(create_app(h.issuer), "203.0.113.7")
     form = {"Content-Type": "application/x-www-form-urlencoded"}
     assert http.post("/revoke", content="token=x&client_id=web", headers=form).status_code == 200
     assert http.post("/introspect", content="token=x", headers=form).status_code == 401
@@ -309,7 +321,7 @@ def test_the_sign_in_pages_are_limited_per_ip_with_an_html_page(tmp_path):
                               trusted_proxies=["10.0.0.0/8"])
     h = Harness(tmp_path, overrides=raw)
     app = create_app(h.issuer)
-    proxy = TestClient(app, base_url="https://localhost:9100", client=("10.0.0.1", 50000))
+    proxy = from_address(app, "10.0.0.1", base_url="https://localhost:9100")
     codes = [proxy.get("/authorize", headers={"X-Forwarded-For": "198.51.100.1"}).status_code for _ in range(3)]
     assert codes == [400, 400, 429]
     refused = proxy.get("/authorize", headers={"X-Forwarded-For": "198.51.100.1"})

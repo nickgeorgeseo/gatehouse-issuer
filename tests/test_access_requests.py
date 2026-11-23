@@ -129,12 +129,13 @@ def test_what_is_kept_of_the_token(h, claims, expected):
 
 
 def test_only_what_b58_lists(h):
-    refused(h, claims={**SAM, "agreement_version": 3, "phone_number": "+1 555 0100", "picture": "https://x"})
+    refused(h, claims={**SAM, "agreement_version": 3, "phone_number": "+1 (555) 0100", "picture": "https://x/me"})
     with h.issuer.sessions._read() as db:
         (row,) = [dict(r) for r in db.execute("SELECT * FROM access_requests").fetchall()]
     assert set(row) == {"id", "upstream_issuer", "upstream_subject", "email", "email_verified", "name", "client_id",
                         "first_seen", "last_seen", "attempts"}
-    assert "555" not in json.dumps(row) and "picture" not in json.dumps(row)
+    # Values a timestamp or a random ID can't contain, so the check can't trip on them.
+    assert "(555)" not in json.dumps(row) and "x/me" not in json.dumps(row)
 
 
 def test_a_token_that_fails_its_checks_records_nothing(h):
