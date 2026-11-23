@@ -4,7 +4,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { Malformed, b64urlDecode, b64urlEncode, codePoints, parseStrict } from "../src/jose.js";
+import {
+  type CryptoKey,
+  Malformed,
+  asciiLower,
+  b64urlDecode,
+  b64urlEncode,
+  codePoints,
+  deepFreeze,
+  es256Ok,
+  isAscii,
+  parseStrict,
+  parseStrictObject,
+  sha256b64url,
+} from "../src/jose.js";
 
 const parse = (text: string) => parseStrict(new TextEncoder().encode(text));
 
@@ -59,4 +72,52 @@ test("bytes that aren't UTF-8 are refused", () => {
 test("lengths are code points", () => {
   assert.equal(codePoints("😀😀"), 2);
   assert.equal("😀😀".length, 4);
+});
+
+test("an unterminated string, and objects nested too deep, are refused", () => {
+  for (const bad of ['"abc', '{"a": "b', '["x', '"\\']) assert.throws(() => parse(bad), Malformed, JSON.stringify(bad));
+  const objects = (n: number) => '{"a":'.repeat(n - 1) + "{}" + "}".repeat(n - 1);
+  assert.doesNotThrow(() => parse(objects(16)));
+  assert.throws(() => parse(objects(17)), (e: unknown) => e instanceof Malformed && e.message === "nested too deeply");
+  assert.throws(() => parse("[".repeat(8) + objects(9) + "]".repeat(8)), Malformed, "arrays and objects count alike");
+});
+
+test("parseStrictObject wants an object", () => {
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  assert.deepEqual(Object.keys(parseStrictObject(bytes('{"a": 1}'))), ["a"]);
+  for (const bad of ["[]", "1", '"x"', "null"]) {
+    assert.throws(() => parseStrictObject(bytes(bad)), (e: unknown) => e instanceof Malformed && e.message === "not a JSON object", bad);
+  }
+});
+
+test("header values compare case-insensitively in ASCII only", () => {
+  assert.equal(asciiLower("AT+JWT"), "at+jwt");
+  assert.equal(asciiLower("at+jwtK"), null, "the Kelvin sign would lower-case to k");
+  assert.equal(isAscii("abc\x7f"), true);
+  assert.equal(isAscii("é"), false);
+});
+
+test("es256Ok is false, never a throw, for a wrong-length signature or a key that isn't ECDSA", async () => {
+  const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"])) as { publicKey: CryptoKey; privateKey: CryptoKey };
+  const input = "a.b";
+  const signature = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, new TextEncoder().encode(input)));
+  assert.equal(await es256Ok(pair.publicKey, input, signature), true);
+  assert.equal(await es256Ok(pair.publicKey, "a.c", signature), false);
+  assert.equal(await es256Ok(pair.publicKey, input, signature.subarray(0, 63)), false);
+  assert.equal(await es256Ok(pair.publicKey, input, new Uint8Array([...signature, 0])), false);
+  const hmac = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  assert.equal(await es256Ok(hmac as CryptoKey, input, signature), false, "WebCrypto throws for the wrong kind of key; that's a bad signature");
+  assert.equal(await es256Ok(pair.privateKey, input, signature), false, "a private key can't verify");
+});
+
+test("deepFreeze freezes everything inside, in place", () => {
+  const value = { a: [{ b: 1 }], c: { d: "x" } };
+  assert.equal(deepFreeze(value), value);
+  assert.ok(Object.isFrozen(value) && Object.isFrozen(value.a) && Object.isFrozen(value.a[0]) && Object.isFrozen(value.c));
+  assert.equal(deepFreeze(null), null);
+  assert.equal(deepFreeze(3), 3);
+});
+
+test("sha256b64url is the unpadded base64url SHA-256", async () => {
+  assert.equal(await sha256b64url(new Uint8Array()), "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU");
 });

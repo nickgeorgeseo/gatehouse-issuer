@@ -277,12 +277,9 @@ class AuthorizeEndpoint:
         except OAuthError as exc:
             return await self.fail(pending, "access_denied", exc.description, audit_reason=exc.audit_reason,
                                    **exc.audit_fields)
-        try:
-            client = await self.issuer.resolve_client(pending.request["client_id"])
-        except OAuthError as exc:
-            return await self.fail(pending, "access_denied", exc.description, sub=member.id)
-        if client is None or not redirect_matches(client.redirect_uris, pending.request["redirect_uri"]):
-            return await self.fail(pending, "access_denied", "this app is no longer registered", sub=member.id)
+        client = await self.still_registered(pending, member.id)
+        if isinstance(client, Response):
+            return client
         req = pending.request
         if client.first_party or await self.issuer.db(
             self.store.consented, member_id=member.id, client_id=client.id, resource=req["resource"],
@@ -297,6 +294,27 @@ class AuthorizeEndpoint:
             resource=req["resource"], scopes=req["scope"].split(), perms=perms.to_claim(),
         )
 
+    async def still_registered(self, pending: PendingAuthorization, member_id: str | None) -> Any:
+        """The client, if it and the request's ``redirect_uri`` are still
+        registered; else the request ends with a page on the issuer. A
+        redirect URI that's no longer registered isn't known good, so nothing
+        is sent to it, not even an error (RFC 6749 §4.1.2.1)."""
+        req = pending.request
+        try:
+            client = await self.issuer.resolve_client(req["client_id"])
+        except OAuthError as exc:
+            client, reason = None, exc.audit_reason
+        else:
+            reason = "unknown client"
+        if client is not None and redirect_matches(client.redirect_uris, req["redirect_uri"]):
+            return client
+        if client is not None:
+            reason = "redirect_uri not registered"
+        await self.issuer.db(self.store.finish_pending, pending.handle, now=self.issuer.now())
+        self.issuer.record("authorize_refused", outcome="refused", reason=f"access_denied: {reason}",
+                           client_id=req["client_id"], aud=req.get("resource"), sub=member_id)
+        return pages.error("This app is no longer registered to sign in here.")
+
     async def consent(self, request: Request) -> Response:
         form, problem = await self.form(request)
         if problem is not None:
@@ -306,6 +324,9 @@ class AuthorizeEndpoint:
             return pending
         assert pending.identity is not None
         member = self.issuer.directory.member_by_upstream(pending.identity["upstream"]["sub"])
+        client = await self.still_registered(pending, member.id if member is not None else None)
+        if isinstance(client, Response):
+            return client
         if member is None:
             return await self.fail(pending, "access_denied", "this user isn't a member")
         req = pending.request

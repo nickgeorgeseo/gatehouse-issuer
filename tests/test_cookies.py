@@ -284,3 +284,54 @@ def test_no_cookie_passes_through(h):
 def test_cookie_bearer_needs_origins():
     with pytest.raises(ValueError, match="origin"):
         CookieBearer(lambda s, r, w: None, origins=[])
+
+
+# --- more of the issuer's endpoints ------------------------------------------------------------
+
+
+def test_cookie_endpoints_are_rate_limited(tmp_path):
+    h = Harness(tmp_path, overrides={"cookies": {"clients": ["web"]},
+                                     "rate_limits": {"per_ip": {"per_minute": 1, "burst": 1}}})
+    browser = TestClient(create_app(h.issuer), base_url="https://testserver")
+    assert sign_in(h, browser).status_code == 200
+    r = sign_in(h, browser)
+    assert r.status_code == 429 and r.json()["error"] == "temporarily_unavailable"
+    assert int(r.headers["retry-after"]) >= 1 and ACCESS_COOKIE not in set_cookies(r)
+
+
+def test_sign_out_without_cookies_still_clears_them(h, browser):
+    r = post(browser, "/cookie/sign-out", {"client_id": "web"})
+    assert r.status_code == 200 and r.content == b""
+    cookies = set_cookies(r)
+    assert "max-age=0" in cookies[ACCESS_COOKIE].lower() and "max-age=0" in cookies[REFRESH_COOKIE].lower()
+    assert h.events("session_revoked") == []
+
+
+def test_sign_out_needs_a_cookie_client(h, browser):
+    r = post(browser, "/cookie/sign-out", {"client_id": "spa"})
+    assert r.status_code == 400 and r.json()["error"] == "unauthorized_client"
+
+
+# --- services, more ------------------------------------------------------------------------------
+
+
+def test_a_cookie_header_that_doesnt_parse_gives_no_token():
+    """Fail closed: a header the cookie parser refuses yields no token, never a guess."""
+    assert token_from_cookie(f"odd@name=1; {ACCESS_COOKIE}=tok.en.x") is None
+
+
+def test_a_websocket_never_gets_the_cookie_as_a_bearer_token():
+    """Only http requests are bearer-ised: a cross-site WebSocket handshake
+    carries the cookie, and gets no Authorization header from it."""
+    from starlette.routing import WebSocketRoute
+
+    async def ws(websocket):
+        await websocket.accept()
+        await websocket.send_json({"authorization": websocket.headers.get("authorization")})
+        await websocket.close()
+
+    app = Starlette(routes=[WebSocketRoute("/ws", ws)])
+    client = TestClient(CookieBearer(app, origins=[APP_ORIGIN]), base_url="https://testserver")
+    with client.websocket_connect("/ws", headers={"cookie": f"{ACCESS_COOKIE}=tok.en.x",
+                                                  "origin": "https://evil.example"}) as socket:
+        assert socket.receive_json() == {"authorization": None}

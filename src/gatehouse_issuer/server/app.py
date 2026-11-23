@@ -54,7 +54,10 @@ def create_app(issuer: Issuer) -> Starlette:
     proxies = issuer.config.trusted_proxies
 
     def ip_of(request: Request) -> str:
-        return client_ip(request.client.host if request.client else None, request.headers.get("x-forwarded-for"), proxies)
+        # Repeated header lines are one list, in order (RFC 9110 §5.3): a proxy
+        # that adds its own line mustn't leave the client's line as the only one read.
+        forwarded = ", ".join(request.headers.getlist("x-forwarded-for")) or None
+        return client_ip(request.client.host if request.client else None, forwarded, proxies)
 
     def limited(request: Request, form: TokenRequest) -> OAuthError | None:
         """A refusal when this IP, or the client the form names, is over its rate limit."""

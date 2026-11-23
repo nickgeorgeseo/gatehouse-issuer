@@ -202,3 +202,113 @@ def test_an_unreachable_postgres_is_a_clear_error():
     source = SchemaSource("app", "postgres", dsn="postgresql://nobody@127.0.0.1:1/none")
     with pytest.raises(SchemaReadError, match="couldn't read the schema from Postgres 127.0.0.1/none"):
         read_tables(source)
+
+
+# --- the edges ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("entry,message", [
+    ({"postgres": ""}, "a Postgres connection string"),
+    ({"postgres": 5432}, "a Postgres connection string"),
+    ({"sqlite": ""}, "must be a path"),
+    ({"sqlite": ["a.db"]}, "must be a path"),
+    ({"postgres": "postgresql://db/app", "schema": 7}, "schema name"),
+    ("app.db", "schema_sources.app"),
+])
+def test_more_schema_sources_that_are_refused(tmp_path, entry, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_schema_sources({"app": entry}, tmp_path)
+
+
+def test_a_sqlite_path_is_relative_to_the_config_unless_absolute(tmp_path):
+    sources = parse_schema_sources({"a": {"sqlite": str(tmp_path / "abs.db")}, "b": {"sqlite": "~/x.db"},
+                                    "c": {"sqlite": "sub/rel.db"}}, tmp_path / "conf")
+    assert sources["a"].path == tmp_path / "abs.db"
+    assert sources["b"].path.is_absolute() and sources["b"].path.name == "x.db" and "~" not in str(sources["b"].path)
+    assert sources["c"].path == tmp_path / "conf" / "sub" / "rel.db"
+    assert parse_schema_sources(None, tmp_path) == {}
+
+
+def test_a_postgres_source_is_described_without_its_secrets():
+    assert SchemaSource("k", "postgres", dsn="postgres://reader@db.internal:6432/app?sslmode=require").describe() == \
+        "Postgres db.internal/app, schema public"
+    assert SchemaSource("k", "postgres", dsn="postgresql:///app").describe() == "Postgres localhost/app, schema public"
+    assert SchemaSource("k", "postgres", dsn="dbname=app").describe() == "Postgres localhost/app, schema public"
+
+
+def test_at_most_500_tables_are_read(tmp_path):
+    path = tmp_path / "big.db"
+    db = sqlite3.connect(path)
+    db.executescript("".join(f"CREATE TABLE t{i} (id INTEGER);" for i in range(501)))
+    db.close()
+    with pytest.raises(SchemaReadError, match="more than 500 tables"):
+        read_tables(SchemaSource("big", "sqlite", path=path))
+
+
+def test_at_most_500_columns_of_a_table_are_kept(tmp_path):
+    path = tmp_path / "wide.db"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE wide (" + ", ".join(f"c{i} TEXT" for i in range(501)) + ")")
+    db.close()
+    (table,) = read_tables(SchemaSource("wide", "sqlite", path=path))
+    assert len(table.columns) == 500 and table.columns[-1] == ("c499", "TEXT")
+
+
+def test_a_file_that_isnt_a_database_is_a_clear_error(tmp_path):
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"not a database, just some text that is long enough to have a header" * 10)
+    with pytest.raises(SchemaReadError, match="couldn't read the schema from .*notes.txt: file is not a database"):
+        read_tables(SchemaSource("x", "sqlite", path=path))
+
+
+def test_a_file_that_cant_be_opened_is_a_clear_error(tmp_path, monkeypatch):
+    path = tmp_path / "shop.db"
+    sqlite3.connect(path).close()
+
+    def refuse(*args, **kwargs):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(sqlite3, "connect", refuse)
+    with pytest.raises(SchemaReadError, match="couldn't open .*shop.db: unable to open database file"):
+        read_tables(SchemaSource("x", "sqlite", path=path))
+
+
+def test_an_error_is_shown_as_one_safe_line():
+    from gatehouse_issuer.server.schema_import import _first_line
+
+    assert _first_line(Exception("first\x1b[31m line\nsecond")) == "first?[31m line"
+    assert _first_line(Exception("")) == "no detail"
+    assert len(_first_line(Exception("x" * 500))) == 200
+
+
+def test_a_postgres_that_cant_be_reached_is_a_clear_error():
+    pytest.importorskip("psycopg")
+    source = SchemaSource("app", "postgres", dsn="postgresql://nobody@127.0.0.1:1/none")
+    with pytest.raises(SchemaReadError, match=r"couldn't read the schema from Postgres 127\.0\.0\.1/none, schema public: "
+                                              r"OperationalError"):
+        read_tables(source)
+
+
+def test_what_an_existing_resource_lacks(shop):
+    catalog = parse_policy({"resources": {"order": {"actions": ["read", "create"],
+                                                    "fields": ["id", "owner_id", "org_id", "status", "cost"]}}}).catalog
+    proposal = next(p for p in propose(read_tables(shop), catalog) if p.table == "orders")
+    assert proposal.new_fields == () and proposal.new_actions == ("update", "delete")
+    fresh = next(p for p in propose(read_tables(shop), catalog) if p.table == "support_tickets")
+    assert fresh.existing is None and fresh.new_actions == fresh.actions
+
+
+def test_a_view_is_described_as_one(shop):
+    view = next(p for p in propose(read_tables(shop), Catalog()) if p.table == "order_totals")
+    resource = merged(view, name="order_total", actions=view.actions, owner_field=None, org_field=view.org_field)
+    assert resource.description == "From the order_totals view" and resource.scopes == ("org", "any")
+
+
+def test_an_import_under_a_new_name_starts_afresh(shop):
+    """Renamed in the preview, it doesn't take what the old name had."""
+    catalog = parse_policy({"resources": {"order": {"description": "Ours", "actions": ["read", "cancel"],
+                                                    "fields": ["note"]}}}).catalog
+    proposal = next(p for p in propose(read_tables(shop), catalog) if p.table == "orders")
+    resource = merged(proposal, name="purchase", actions=("read",), owner_field=None, org_field=None)
+    assert resource.description == "From the orders table" and resource.actions == ("read",)
+    assert "note" not in resource.fields and resource.scopes == ("any",)

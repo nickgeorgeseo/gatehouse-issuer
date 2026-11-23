@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased: a test for every behaviour
+
+A pass before 0.1.0 that gave every behaviour a test (Python branch coverage
+92% to 99%, the JavaScript package to 99.9% of lines), and fixed what the
+new tests found.
+
+- **Fixed, `/authorize`:** a client or `redirect_uri` that stopped being
+  registered while a user was signing in still had the browser sent to it:
+  with an error after the upstream sign-in, and with a code that could be
+  redeemed from the consent page. Now the request ends on a page on the
+  issuer and nothing goes to that URI (RFC 6749 §4.1.2.1, as SECURITY.md
+  says), and the consent POST checks again. At `/token`, a code is refused
+  once its `redirect_uri` is no longer registered for the client.
+- **Fixed, `TokenClient`:** `authorization_details=[]` was dropped, so a
+  front end whose user had picked nothing got a token with every permission
+  instead of the issuer's `invalid_authorization_details`. An empty list is
+  now sent. Pins given as any mapping, not only `dict`, are sent, and an
+  error body that's JSON but not an object is an `IssuerError`, not an
+  `AttributeError`.
+- **Fixed, rate limits behind a proxy:** only the first `X-Forwarded-For`
+  line was read, so behind a proxy that adds its own line (HAProxy's
+  `option forwardfor`) a client chose its own per-IP bucket. The lines are
+  now one list, as RFC 9110 §5.3 says. An IPv4 proxy seen as
+  `::ffff:a.b.c.d` on a dual-stack listener now matches `trusted_proxies`.
+- **Fixed, Client ID Metadata Documents:** a request refused because the
+  issuer was busy fetching others left a lock behind for its URL, so naming
+  new `client_id` URLs while fetches were slow grew memory without bound.
+  The in-flight limit is now checked and taken in one step, too.
+- **The CLI's errors:** an unknown kid says so in a sentence; a path it
+  can't write is one line, not a traceback; `issuer: https://localhost`
+  means port 443 to the port check; `check-resource` says why a fetch
+  failed (https required, say) and suggests `auth_settings()` only when the
+  server answered without metadata.
+
 ## Unreleased: sign-up
 
 Every user had to be a member before their first sign-in, so an app with

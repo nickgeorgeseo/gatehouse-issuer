@@ -64,6 +64,14 @@ def test_a_list_that_doesnt_check_out_is_refused(minter, make):
         parse(minter, make(minter))
 
 
+def test_a_list_names_the_key_it_was_signed_with(minter):
+    payload = {"iss": ISS, "iat": int(time.time()), "since": 0, "sids": [], "clients": {}}
+    with pytest.raises(ValueError, match="no kid"):
+        parse(minter, minter.raw({"alg": "ES256", "typ": REVOCATIONS_TYP}, payload))
+    with pytest.raises(ValueError, match="unknown kid"):
+        parse(minter, minter.raw({"alg": "ES256", "typ": REVOCATIONS_TYP, "kid": "nobody"}, payload))
+
+
 def test_an_access_token_is_never_a_list(minter):
     with pytest.raises(ValueError):
         parse(minter, minter.token())
@@ -144,6 +152,12 @@ def test_the_list_must_stay_fresh(minter, kwargs):
         RevocationList(ISS, keys=minter.keys, **kwargs)
 
 
+@pytest.mark.parametrize("leeway", [-1, 301, 1.5, "30"])
+def test_the_lists_leeway_is_whole_seconds_and_bounded(minter, leeway):
+    with pytest.raises(ValueError, match="leeway"):
+        RevocationList(ISS, keys=minter.keys, leeway=leeway)
+
+
 def test_the_list_is_fetched_over_https_only(minter):
     with pytest.raises(ValueError):
         RevocationList("http://auth.example.com", keys=minter.keys)
@@ -173,6 +187,55 @@ def test_while_one_thread_fetches_the_others_use_the_list_in_hand(minter):
     assert time.monotonic() - started < 1
     gate.set()
     worker.join(5)
+
+
+def test_a_replayed_older_list_never_replaces_a_newer_one(minter):
+    """Whoever can replay an old list could un-revoke a session: the newest
+    list in hand stays until a newer one comes."""
+    clock = Clock()
+    newer = signed_list(minter, iat=int(clock.now), sids=["s-1"]).encode()
+    older = signed_list(minter, iat=int(clock.now) - 3).encode()
+    served = [newer]
+    rl = RevocationList(ISS, keys=minter.keys, fetch=lambda url, t, m: served[0], clock=clock)
+    assert rl.current().sids == {"s-1"}
+    served[0] = older
+    clock.now += 5
+    assert rl.current().sids == {"s-1"}
+    assert rl.current().issued_at == int(clock.now) - 5
+
+
+def test_with_no_usable_list_the_others_wait_for_the_fetch_in_flight(minter):
+    clock = Clock()
+    served = Served(minter, clock)
+    gate, entered = threading.Event(), threading.Event()
+
+    def slow(url, timeout, max_bytes):
+        entered.set()
+        gate.wait(5)
+        return served(url, timeout, max_bytes)
+
+    rl = RevocationList(ISS, keys=minter.keys, fetch=slow, clock=clock)
+    got = []
+    first = threading.Thread(target=lambda: got.append(rl.current()))
+    first.start()
+    assert entered.wait(5)
+    second = threading.Thread(target=lambda: got.append(rl.current()))
+    second.start()
+    time.sleep(0.1)
+    assert got == [], "nothing usable: the second waits rather than trusting nothing"
+    gate.set()
+    first.join(5)
+    second.join(5)
+    assert len(got) == 2 and got[0] is got[1]
+    assert served.calls == 1, "one fetch for both"
+
+
+def test_a_list_that_never_meets_a_validator_fetches_the_issuers_jwks():
+    from gatehouse_issuer.jwks import JWKSCache
+
+    keys = RevocationList(ISS).keys
+    assert isinstance(keys, JWKSCache) and keys.url == ISS + "/.well-known/jwks.json"
+    assert RevocationList(ISS).keys is not keys
 
 
 # --- the validator ---------------------------------------------------------------------------------

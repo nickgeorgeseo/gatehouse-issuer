@@ -2,9 +2,20 @@
 // section 4.6). The token vectors pin what it refuses; these pin when it fetches.
 
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 
-import { InvalidToken, Refused, RevocationList, TokenValidator } from "../src/index.js";
+import {
+  InvalidToken,
+  JwksCache,
+  REVOCATIONS_PATH,
+  REVOCATIONS_TYP,
+  Refused,
+  RevocationList,
+  TokenValidator,
+  parseRevocationList,
+} from "../src/index.js";
 import { FakeClock, ISSUER, MCP, type Signer, accessToken, body, keysFor, sign, signer } from "./support.js";
 
 class Issuer {
@@ -113,4 +124,131 @@ test("a list with no keys of its own checks its signature with the validator's",
   const separate = new RevocationList(ISSUER, { keys: own });
   new TokenValidator({ issuer: ISSUER, audience: MCP, keys, revocations: separate });
   assert.equal(separate.keys, own, "keys given to the list are kept");
+});
+
+const list = (key: Signer, payload: Record<string, unknown>, header: Record<string, unknown> = { typ: "revocations+jwt" }) =>
+  sign(key, header, { iss: ISSUER, sids: [], clients: {}, ...payload });
+
+test("parseRevocationList allows 30 s of clock skew on iat by default", async () => {
+  const key = await signer();
+  const keys = keysFor(key);
+  const now = 1_767_225_600;
+  const ok = await parseRevocationList(await list(key, { iat: now + 30, since: now - 300, sids: ["s-1"], clients: { bot: now - 5 } }), { issuer: ISSUER, keys, now });
+  assert.equal(ok.issuedAt, now + 30);
+  assert.equal(ok.since, now - 300);
+  assert.deepEqual([...ok.sids], ["s-1"]);
+  assert.deepEqual([...ok.clients], [["bot", now - 5]]);
+  await assert.rejects(parseRevocationList(await list(key, { iat: now + 31, since: now }), { issuer: ISSUER, keys, now }), /issued in the future/);
+  await parseRevocationList(await list(key, { iat: now + 31, since: now }), { issuer: ISSUER, keys, now, leeway: 31 });
+});
+
+test("parseRevocationList wants a kid, and refuses a list it can't find the key for", async () => {
+  const key = await signer();
+  const keys = keysFor(key);
+  const now = 1_767_225_600;
+  const payload = { iat: now, since: now - 300 };
+  for (const header of [{ typ: "revocations+jwt", kid: undefined }, { typ: "revocations+jwt", kid: "" }, { typ: "revocations+jwt", kid: 7 }]) {
+    await assert.rejects(parseRevocationList(await list(key, payload, header), { issuer: ISSUER, keys, now }), /no kid/, JSON.stringify(header));
+  }
+  await assert.rejects(parseRevocationList(await list(key, payload, { typ: "revocations+jwt", kid: "other" }), { issuer: ISSUER, keys, now }), /unknown kid/);
+  await assert.rejects(parseRevocationList(await list(await signer(), payload), { issuer: ISSUER, keys, now }), /bad signature/);
+  await assert.rejects(parseRevocationList(42 as unknown as string, { issuer: ISSUER, keys, now }), /not a compact JWS/);
+  await assert.rejects(parseRevocationList("a.b", { issuer: ISSUER, keys, now }), /not a compact JWS/);
+});
+
+test("the list's default fetcher asks the issuer's /revocations for a JWT", async () => {
+  const key = await signer();
+  const seen: string[] = [];
+  let issuer = "";
+  const server = createServer(async (req, res) => {
+    seen.push(`${req.url} ${req.headers["accept"]}`);
+    const iat = Math.floor(Date.now() / 1000);
+    res.setHeader("content-type", "application/jwt").end(`${await list(key, { iss: issuer, iat, since: iat - 330 })}\n`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  issuer = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const rl = new RevocationList(issuer, { keys: keysFor(key) });
+    assert.equal(rl.url, `${issuer}${REVOCATIONS_PATH}`);
+    await rl.current();
+    assert.deepEqual(seen, ["/revocations application/jwt"], "a trailing newline is fine");
+  } finally {
+    server.close();
+  }
+});
+
+test("the list's URL can be set, and must be https or loopback", () => {
+  assert.equal(new RevocationList(ISSUER, { url: "https://cdn.example.com/rl" }).url, "https://cdn.example.com/rl");
+  assert.equal(new RevocationList(`${ISSUER}/`).url, `${ISSUER}/revocations`);
+  assert.throws(() => new RevocationList(ISSUER, { url: "http://cdn.example.com/rl" }), TypeError);
+  assert.equal(REVOCATIONS_TYP, "revocations+jwt");
+});
+
+test("a list with no keys, never lent any, fetches the issuer's JWKS", () => {
+  const rl = new RevocationList(ISSUER);
+  const keys = rl.keys;
+  assert.ok(keys instanceof JwksCache);
+  assert.equal(keys.url, `${ISSUER}/.well-known/jwks.json`);
+  assert.equal(rl.keys, keys, "made once");
+  rl.lendKeys(keysFor());
+  assert.equal(rl.keys, keys, "and kept once made");
+});
+
+test("check refuses a token issued before the list begins or with no iat, and a revoked session", async () => {
+  const { clock, issuer, list: rl } = await setup();
+  const now = clock.now;
+  const token = (iat: unknown, sessionId = "s-1", clientId = "web") => ({ sessionId, clientId, claims: { iat } });
+  issuer.sids = ["s-2"];
+  await rl.check(token(now));
+  await assert.rejects(rl.check(token(now - 331)), (e: unknown) => e instanceof Refused && e.reason === "older than the revocation list");
+  await assert.rejects(rl.check(token(undefined)), (e: unknown) => e instanceof Refused && e.reason === "older than the revocation list");
+  await assert.rejects(rl.check(token(now, "s-2")), (e: unknown) => e instanceof Refused && e.reason === "session revoked");
+});
+
+test("a list older than the one in hand is ignored", async () => {
+  const key = await signer();
+  const clock = new FakeClock();
+  const lists = [clock.now, clock.now - 3];
+  const rl = new RevocationList(ISSUER, {
+    keys: keysFor(key), clock: clock.read,
+    fetch: async () => body(await list(key, { iat: lists.shift()!, since: clock.now - 330 })),
+  });
+  assert.equal((await rl.current()).issuedAt, clock.now);
+  clock.now += 5;
+  assert.equal((await rl.current()).issuedAt, clock.now - 5, "the older list fetched second didn't replace the first");
+});
+
+test("a fetcher that throws synchronously doesn't stop the list for good", async () => {
+  const key = await signer();
+  const clock = new FakeClock();
+  let throwNow = true;
+  const rl = new RevocationList(ISSUER, {
+    keys: keysFor(key), clock: clock.read,
+    fetch: (() => {
+      if (throwNow) throw new Error("down");
+      return list(key, { iat: clock.now, since: clock.now - 330 }).then(body);
+    }) as never,
+  });
+  await assert.rejects(rl.current(), Refused);
+  throwNow = false;
+  clock.now += 1;
+  assert.equal((await rl.current()).issuedAt, clock.now);
+});
+
+test("the list's numeric settings", () => {
+  for (const options of [{ leeway: -1 }, { leeway: 301 }, { leeway: 1.5 }, { timeout: 0 }, { maxBytes: NaN }, { maxStale: NaN }, { pollSeconds: NaN }, { maxStale: 10, pollSeconds: 10 }]) {
+    assert.throws(() => new RevocationList(ISSUER, options), RangeError, JSON.stringify(options));
+  }
+  new RevocationList(ISSUER, { maxStale: 60, pollSeconds: 59, leeway: 0 });
+  new RevocationList(ISSUER, { maxStale: 0.5, pollSeconds: 0.25, leeway: 300 });
+});
+
+test("the list passes its timeout and size cap to the fetcher: by default 5 s and 2 MiB", async () => {
+  const key = await signer();
+  const clock = new FakeClock();
+  const asked: unknown[][] = [];
+  const fetch = async (...args: [string, number, number]) => (asked.push(args), body(await list(key, { iat: clock.now, since: clock.now - 330 })));
+  await new RevocationList(ISSUER, { keys: keysFor(key), clock: clock.read, fetch }).current();
+  await new RevocationList(ISSUER, { keys: keysFor(key), clock: clock.read, fetch, timeout: 1, maxBytes: 77 }).current();
+  assert.deepEqual(asked, [[`${ISSUER}/revocations`, 5, 2 * 1024 * 1024], [`${ISSUER}/revocations`, 1, 77]]);
 });

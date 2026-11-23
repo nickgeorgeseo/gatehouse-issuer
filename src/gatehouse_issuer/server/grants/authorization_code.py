@@ -15,6 +15,7 @@ from __future__ import annotations
 import secrets
 from typing import TYPE_CHECKING, Any
 
+from ..clients.redirects import redirect_matches
 from ..errors import invalid_grant, invalid_request, invalid_target
 from . import TokenRequest
 
@@ -58,6 +59,8 @@ class AuthorizationCodeGrant:
             raise invalid_grant(_REFUSED, audit_reason="code issued to another client").with_audit(**audit)
         if grant["redirect_uri"] != redirect_uri:
             raise invalid_grant("redirect_uri isn't the one this code was issued for").with_audit(**audit)
+        if not redirect_matches(client.redirect_uris, redirect_uri):
+            raise invalid_grant("redirect_uri is no longer registered for this client").with_audit(**audit)
         if not secrets.compare_digest(pkce_challenge(verifier), grant["code_challenge"]):
             raise invalid_grant("the code_verifier doesn't match the code_challenge").with_audit(**audit)
         resources = list(request.resources)

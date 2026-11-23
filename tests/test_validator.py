@@ -33,6 +33,12 @@ def test_a_validator_with_no_audience_refuses_to_start(audience):
         TokenValidator(ISS, audience, keys=StaticKeys({"keys": []}))
 
 
+@pytest.mark.parametrize("issuer", [None, "", 5])
+def test_a_validator_with_no_issuer_refuses_to_start(issuer):
+    with pytest.raises(ConfigurationError, match="issuer URL is required"):
+        TokenValidator(issuer, AUD, keys=StaticKeys({"keys": []}))
+
+
 def test_the_issuer_must_be_https():
     with pytest.raises(ConfigurationError):
         TokenValidator("http://auth.example.com", AUD, keys=StaticKeys({"keys": []}))
@@ -342,3 +348,32 @@ def test_keys_unavailable_is_its_own_reason(minter):
 def test_the_thumbprint_is_the_kid(minter):
     record = minter.ring.signer(int(time.time()))
     assert record.kid == jwk_thumbprint(public_jwk(minter.ring.backend._private[record.kid]))
+
+
+class _OneKey:
+    """A key source of the deployer's own, handing out whatever key it holds."""
+
+    def __init__(self, key):
+        self.key = key
+
+    def get(self, kid):
+        return self.key
+
+    async def aget(self, kid):
+        return self.key
+
+
+def test_a_key_source_handing_out_another_curve_or_type_is_a_bad_signature(minter):
+    """The JWKS parser never lets these through; a key source of the
+    deployer's own might, and ES256 is P-256 only (RFC 7518 §3.4)."""
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+    token = minter.token()
+    for key in (ec.generate_private_key(ec.SECP384R1()).public_key(),
+                rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key(),
+                b"secret"):
+        with pytest.raises(InvalidToken) as info:
+            TokenValidator(ISS, AUD, keys=_OneKey(key)).verify(token)
+        assert info.value.reason == "bad signature"
+    right = minter.ring.backend._private[minter.ring.signer(int(time.time())).kid].public_key()
+    assert TokenValidator(ISS, AUD, keys=_OneKey(right)).verify(token).subject == "alice"

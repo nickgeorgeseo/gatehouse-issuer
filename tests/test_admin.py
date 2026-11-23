@@ -257,3 +257,132 @@ def test_editing_your_own_record_in_place_is_own(hs):
                                                                 "groups": ["org-admins"], "org": "acme",
                                                                 "metadata": {"desk": 2}})
     assert r.status_code == 200
+
+
+# --- who may call it: the edges -------------------------------------------------------------------
+
+
+def test_an_agent_token_cant_use_the_admin_api(h):
+    h.edit_config(lambda raw: raw["agents"]["support-bot"].__setitem__("resources", [MCP, ADMIN]))
+    user = h.sign_in("fb-root").json()["access_token"]
+    r = h.agent_exchange(user, resource=ADMIN)
+    assert r.status_code == 200, r.text
+    r = call(h, "GET", "/admin/members", bearer=r.json()["access_token"])
+    assert r.status_code == 403 and "agent" in r.json()["error_description"]
+
+
+def test_a_removed_service_client_loses_admin_access_at_once(tmp_path):
+    key = generate_es256()
+    h = Harness(tmp_path, overrides=admin_overrides(ops_key=key))
+    from gatehouse_issuer.client import make_client_assertion
+
+    r = h.post("/token", {"grant_type": "client_credentials", "client_assertion_type": ASSERTION,
+                          "client_assertion": make_client_assertion(key, "ops", ISSUER + "/token"), "resource": ADMIN})
+    bearer = r.json()["access_token"]
+    assert call(h, "GET", "/admin/members", bearer=bearer).status_code == 200
+    h.edit_config(lambda raw: raw["clients"].pop("ops"))
+    r = call(h, "GET", "/admin/members", bearer=bearer)
+    assert r.status_code == 401 and r.headers["www-authenticate"] == 'Bearer error="invalid_token"'
+
+
+def test_a_bearer_header_is_needed(h):
+    r = h.http.get("/admin/members", headers={"Authorization": "Basic eDp5"})
+    assert r.status_code == 401 and "Bearer header" in r.json()["error_description"]
+    assert r.headers["cache-control"] == "no-store"
+
+
+# --- what a write must look like --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("body,text", [
+    ({"sub_from_upstream": "fb-frank", "groups": "buyers"}, "groups must be a list"),
+    ({"sub_from_upstream": "fb-frank", "groups": ["buyers", "buyers"]}, "each once"),
+    ({"sub_from_upstream": "fb-frank", "groups": [1]}, "groups must be a list"),
+    ({"sub_from_upstream": "fb-frank", "org": ""}, "org must be"),
+    ({"sub_from_upstream": "fb-frank", "org": 7}, "org must be"),
+    ({"sub_from_upstream": "fb-frank", "org": "x" * 129}, "org must be"),
+    ({"sub_from_upstream": "fb-frank", "metadata": ["x"]}, "metadata must be"),
+    ({"sub_from_upstream": "fb-frank", "metadata": {"bio": "x" * 4096}}, "at most 4 KB"),
+    ({"sub_from_upstream": "x" * 256}, "sub_from_upstream"),
+    ({"sub_from_upstream": 5}, "sub_from_upstream"),
+])
+def test_a_member_record_is_checked(hs, body, text):
+    r = call(hs, "PUT", "/admin/members/frank", body=body)
+    assert r.status_code == 400 and text in r.json()["error_description"], r.text
+    assert hs.issuer.directory.member("frank") is None
+
+
+def _raw_put(h, content: bytes, content_type="application/json"):
+    headers = {"Authorization": f"Bearer {token(h)['access_token']}", "Content-Type": content_type}
+    return h.http.put("/admin/members/frank", content=content, headers=headers)
+
+
+@pytest.mark.parametrize("content,status,text", [
+    (b"{not json", 400, "isn't JSON"),
+    (b'["a list"]', 400, "must be a JSON object"),
+    (b'{"sub_from_upstream": "' + b"x" * (32 * 1024) + b'"}', 413, "too large"),
+])
+def test_a_write_body_is_checked(hs, content, status, text):
+    r = _raw_put(hs, content)
+    assert r.status_code == status and text in r.json()["error_description"]
+
+
+def test_a_json_content_type_with_parameters_is_json(hs):
+    r = _raw_put(hs, json.dumps({"sub_from_upstream": "fb-frank", "groups": ["buyers"]}).encode(),
+                 "Application/JSON; charset=utf-8")
+    assert r.status_code == 201, r.text
+
+
+def test_a_whole_policy_may_be_larger_than_a_member(tmp_path):
+    """PUT /admin/policy reads up to 1 MB; past that it's refused unread."""
+    from .test_admin_policy import POLICY, store_overrides, with_policy
+
+    h = with_policy(Harness(tmp_path, overrides=store_overrides()))
+    document = {**POLICY, "revision": 1}
+    document["resources"] = {**POLICY["resources"], **{f"r{i}": {"description": "x" * 150, "actions": ["read"]}
+                                                       for i in range(300)}}
+    assert 32 * 1024 < len(json.dumps(document)) < 1024 * 1024
+    r = call(h, "PUT", "/admin/policy", body=document)
+    assert r.status_code == 200, r.text
+    headers = {"Authorization": f"Bearer {token(h)['access_token']}", "Content-Type": "application/json"}
+    r = h.http.put("/admin/policy", content=b'{"x": "' + b"y" * (1024 * 1024) + b'"}', headers=headers)
+    assert r.status_code == 413
+
+
+@pytest.mark.parametrize("path", ["/admin/sessions", "/admin/consents", "/admin/sessions?member="])
+def test_listing_sessions_or_consents_names_the_member(h, path):
+    r = call(h, "GET", path)
+    assert r.status_code == 400 and "?member=ID" in r.json()["error_description"]
+
+
+def test_deleting_a_member_who_isnt_there(hs):
+    assert call(hs, "DELETE", "/admin/members/nobody").status_code == 404
+    assert call(hs, "DELETE", "/admin/members/nobody", "fb-olga").status_code == 403, "no probing outside your org"
+
+
+def test_deleting_with_members_in_the_yaml_is_refused(h):
+    r = call(h, "DELETE", "/admin/members/alice")
+    assert r.status_code == 409 and "config as code" in r.json()["error_description"]
+    assert h.issuer.directory.member("alice") is not None
+
+
+def test_an_admin_can_move_a_member_between_assignable_groups(tmp_path):
+    raw = admin_overrides(store=True)
+    raw["groups"]["sellers"] = {"sets": ["buyer-basic"], "assignable": True}
+    h = seeded(Harness(tmp_path, overrides=raw))
+    r = call(h, "PUT", "/admin/members/alice", "fb-olga",
+             body={"sub_from_upstream": "fb-alice", "groups": ["sellers"], "org": "acme"})
+    assert r.status_code == 200 and r.json()["groups"] == ["sellers"]
+
+
+def test_with_policy_in_the_store_a_refusal_says_where_to_mark_a_group_assignable(tmp_path):
+    from .test_admin_policy import store_overrides, with_policy
+
+    h = with_policy(Harness(tmp_path, overrides=store_overrides()))
+    r = call(h, "PUT", "/admin/members/frank", body={"sub_from_upstream": "fb-frank", "groups": ["admins"]})
+    assert r.status_code == 403 and "a policy admin can mark it assignable" in r.json()["error_description"]
+
+
+def test_reading_policy_revisions_with_the_policy_in_the_yaml(h):
+    r = call(h, "GET", "/admin/policy/revisions")
+    assert r.status_code == 409 and "policy: store" in r.json()["error_description"]

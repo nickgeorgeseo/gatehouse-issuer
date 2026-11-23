@@ -124,3 +124,141 @@ def test_discovery_must_name_the_same_issuer(rsa_key):
     upstream = OidcUpstream("https://login.example.com", PROJECT, fetch=fetch)
     with pytest.raises(UpstreamRejected, match="different issuer"):
         verify(upstream, firebase_token(rsa_key, iss="https://login.example.com"))
+
+
+# --- discovery's refusals ----------------------------------------------------------------------
+
+LOGIN = "https://login.example.com"
+
+
+def discovering(rsa_key, document=None, error=None, calls=None):
+    """An OidcUpstream at LOGIN whose discovery answers ``document`` (or raises ``error``)."""
+
+    def fetch(url, timeout, max_bytes):
+        if calls is not None:
+            calls.append(url)
+        if url.endswith("/.well-known/openid-configuration"):
+            if error is not None:
+                raise error
+            return json.dumps(document).encode() if not isinstance(document, bytes) else document
+        return json.dumps(rsa_jwks(rsa_key)).encode()
+
+    return OidcUpstream(LOGIN, PROJECT, fetch=fetch)
+
+
+@pytest.mark.parametrize("error,document,reason", [
+    (OSError("unreachable"), None, "upstream discovery failed (OSError)"),
+    (None, b"<html>not json</html>", "upstream discovery failed (JSONDecodeError)"),
+    (None, ["not", "an", "object"], "upstream discovery names a different issuer"),
+    (None, {"issuer": LOGIN}, "upstream discovery has no jwks_uri"),
+    (None, {"issuer": LOGIN, "jwks_uri": 7}, "upstream discovery has no jwks_uri"),
+])
+def test_discovery_that_doesnt_check_out_refuses_the_token(rsa_key, error, document, reason):
+    upstream = discovering(rsa_key, document, error)
+    with pytest.raises(UpstreamRejected) as exc:
+        verify(upstream, firebase_token(rsa_key, iss=LOGIN))
+    assert exc.value.reason == reason
+
+
+def test_a_configured_jwks_url_skips_discovery(rsa_key):
+    calls = []
+
+    def fetch(url, timeout, max_bytes):
+        calls.append(url)
+        return json.dumps(rsa_jwks(rsa_key)).encode()
+
+    upstream = OidcUpstream(LOGIN, PROJECT, jwks_url=LOGIN + "/keys", fetch=fetch)
+    assert verify(upstream, firebase_token(rsa_key, iss=LOGIN)).subject == "uid-123"
+    assert calls == [LOGIN + "/keys"], "no /.well-known/openid-configuration"
+
+
+def test_discovery_runs_once(rsa_key):
+    """Two sign-ins that both find no keys yet discover once: the second, under
+    the lock, takes the keys the first found."""
+    calls = []
+    upstream = discovering(rsa_key, {"issuer": LOGIN, "jwks_uri": LOGIN + "/keys"}, calls=calls)
+    first = upstream._discover()
+    assert upstream._discover() is first
+    assert calls == [LOGIN + "/.well-known/openid-configuration"]
+
+
+def test_keys_that_cant_be_fetched_refuse_the_token(rsa_key):
+    def fetch(url, timeout, max_bytes):
+        raise OSError("down")
+
+    upstream = OidcUpstream(LOGIN, PROJECT, jwks_url=LOGIN + "/keys", fetch=fetch)
+    with pytest.raises(UpstreamRejected) as exc:
+        verify(upstream, firebase_token(rsa_key, iss=LOGIN))
+    assert exc.value.reason == "upstream keys unavailable"
+
+
+# --- the ID token's own refusals ---------------------------------------------------------------
+
+
+@pytest.fixture
+def firebase_keys(rsa_key):
+    return StaticKeys(rsa_jwks(rsa_key), allowed_algs=("RS256",))
+
+
+@pytest.mark.parametrize("token", [
+    "",
+    "no-dots",
+    "two.dots.too.many",
+    "a." + "b" * (16 * 1024) + ".c",
+    b64url(b"[1, 2]") + ".e30.sig",  # a header that's JSON but not an object
+    "%%%.e30.sig",
+])
+def test_a_malformed_id_token_is_refused(firebase_keys, token):
+    upstream = OidcUpstream(FIREBASE_ISS, PROJECT, keys=firebase_keys)
+    with pytest.raises(UpstreamRejected) as exc:
+        verify(upstream, token)
+    assert exc.value.reason == "malformed ID token"
+
+
+def test_an_id_token_that_isnt_a_string_is_refused(firebase_keys):
+    with pytest.raises(UpstreamRejected, match="malformed ID token"):
+        verify(OidcUpstream(FIREBASE_ISS, PROJECT, keys=firebase_keys), 12345)
+
+
+def test_an_id_token_signed_by_another_key_with_the_same_kid_is_refused(firebase_keys):
+    impostor = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with pytest.raises(UpstreamRejected) as exc:
+        verify(OidcUpstream(FIREBASE_ISS, PROJECT, keys=firebase_keys), firebase_token(impostor))
+    assert exc.value.reason == "ID token signature invalid"
+
+
+def test_an_id_token_from_an_unknown_key_is_refused(rsa_key, firebase_keys):
+    token = jwt.encode({"sub": "x"}, rsa_key, algorithm="RS256", headers={"kid": "someone-else"})
+    with pytest.raises(UpstreamRejected) as exc:
+        verify(OidcUpstream(FIREBASE_ISS, PROJECT, keys=firebase_keys), token)
+    assert exc.value.reason == "ID token signed by an unknown key"
+
+
+@pytest.mark.parametrize("claims,reason", [
+    ({"nbf": int(time.time()) + 600}, "ID token not yet valid"),
+    ({"exp": ...}, "ID token has no exp"),
+    ({"iat": ...}, "ID token has no iat"),
+    ({"sub": ...}, "ID token has no sub"),
+    ({"azp": "another-client"}, "ID token azp isn't this client"),
+    ({"iat": int(time.time()) + 600}, "ID token issued in the future"),
+    ({"sub": "x" * 256}, "ID token sub is not a usable subject"),
+])
+def test_oidc_id_token_refusals(rsa_key, firebase_keys, claims, reason):
+    upstream = OidcUpstream(FIREBASE_ISS, PROJECT, keys=firebase_keys)
+    with pytest.raises(UpstreamRejected) as exc:
+        verify(upstream, firebase_token(rsa_key, **claims))
+    assert exc.value.reason == reason
+
+
+def test_an_id_token_whose_payload_isnt_json_is_refused(rsa_key, firebase_keys):
+    token = jwt.api_jws.encode(b"not json", rsa_key, algorithm="RS256", headers={"kid": "k1"})
+    with pytest.raises(UpstreamRejected) as exc:
+        verify(OidcUpstream(FIREBASE_ISS, PROJECT, keys=firebase_keys), token)
+    assert exc.value.reason == "malformed ID token"
+
+
+def test_an_access_token_isnt_an_id_token(rsa_key, firebase_keys):
+    token = jwt.encode({"sub": "x"}, rsa_key, algorithm="RS256", headers={"kid": "k1", "typ": "at+jwt"})
+    with pytest.raises(UpstreamRejected) as exc:
+        verify(OidcUpstream(FIREBASE_ISS, PROJECT, keys=firebase_keys), token)
+    assert exc.value.reason == "an access token is not an ID token"

@@ -68,6 +68,10 @@ class TokenResponse:
         return f"TokenResponse(expires_in={self.expires_in}, scope={self.scope!r}, refresh_token={'…' if self.refresh_token else None})"
 
 
+def _details_json(entries: Sequence[Mapping[str, Any]]) -> str:
+    return json.dumps([dict(entry) for entry in entries])
+
+
 def load_private_key(path: str | Path) -> Any:
     return serialization.load_pem_private_key(Path(path).expanduser().read_bytes(), password=None)
 
@@ -109,6 +113,8 @@ class TokenClient:
                 detail = json.loads(exc.read() or b"{}")
             except ValueError:
                 detail = {}
+            if not isinstance(detail, dict):
+                detail = {}
             raise IssuerError(exc.code, detail.get("error", "error"), detail.get("error_description", "")) from None
         return json.loads(raw) if raw else {}
 
@@ -139,8 +145,10 @@ class TokenClient:
         form = [("grant_type", "refresh_token"), ("refresh_token", refresh_token), ("client_id", self.client_id)]
         if resource:
             form.append(("resource", resource))
-        if authorization_details:
-            form.append(("authorization_details", json.dumps(list(authorization_details))))
+        if authorization_details is not None:
+            # An empty list is sent too, for the issuer to refuse: dropping it
+            # would turn "pin to nothing" into a token pinned to nothing at all.
+            form.append(("authorization_details", _details_json(authorization_details)))
         return self._response(self._post("/token", form))
 
     def exchange_for_agent(
@@ -154,8 +162,10 @@ class TokenClient:
         """An agent's exchange: the user's token for one scoped to ``resource``."""
         form = [("grant_type", TOKEN_EXCHANGE), ("subject_token", subject_token), ("subject_token_type", ACCESS_TOKEN),
                 ("actor_token", self._assertion()), ("actor_token_type", JWT), ("resource", resource)]
-        if authorization_details:
-            form.append(("authorization_details", json.dumps(list(authorization_details))))
+        if authorization_details is not None:
+            # An empty list is sent too, for the issuer to refuse: dropping it
+            # would turn "pin to nothing" into a token pinned to nothing at all.
+            form.append(("authorization_details", _details_json(authorization_details)))
         if scope:
             form.append(("scope", scope))
         return self._response(self._post("/token", form))

@@ -6,7 +6,7 @@
     gatehouse-issuer check --config issuer.yaml
     gatehouse-issuer check-resource MCP_SERVER_URL --config issuer.yaml
     gatehouse-issuer keys init|list|rotate [--now]|revoke --kid=KID|prune --config issuer.yaml
-    gatehouse-issuer sessions list [--member ID] --config issuer.yaml
+    gatehouse-issuer sessions list [MEMBER] --config issuer.yaml
     gatehouse-issuer sessions revoke SID --config issuer.yaml
     gatehouse-issuer sessions revoke-member ID --config issuer.yaml
     gatehouse-issuer members import FILE|list --config issuer.yaml   (membership: store)
@@ -49,8 +49,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     issuer = build_issuer(_config(args))
     parts = urllib.parse.urlsplit(issuer.config.issuer)
-    if parts.hostname in ("localhost", "127.0.0.1", "::1") and (parts.port or 80) != args.port:
-        sys.stderr.write(f"gatehouse-issuer: warning: issuer: says port {parts.port or 80}, but this serves on "
+    said = parts.port or (443 if parts.scheme == "https" else 80)
+    if parts.hostname in ("localhost", "127.0.0.1", "::1") and said != args.port:
+        sys.stderr.write(f"gatehouse-issuer: warning: issuer: says port {said}, but this serves on "
                          f"{args.port}; tokens and metadata will name the wrong URL\n")
     sys.stderr.write(f"gatehouse-issuer: starting {issuer.config.issuer} on {args.host}:{args.port}\n")
     # No access log: it would record URLs, and a token must never reach a log.
@@ -423,8 +424,14 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return args.fn(args)
-    except (ConfigError, KeyFileError, RuntimeError, KeyError, ValueError) as exc:
+    except KeyError as exc:
+        # str() of a KeyError is its repr: say the message, not a quoted one.
+        return _fail(str(exc.args[0]) if exc.args else "not found")
+    except (ConfigError, KeyFileError, RuntimeError, ValueError) as exc:
         return _fail(str(exc))
+    except OSError as exc:
+        where = f": {exc.filename}" if exc.filename else ""
+        return _fail(f"{exc.strerror or exc}{where}")
 
 
 if __name__ == "__main__":

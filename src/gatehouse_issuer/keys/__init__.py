@@ -186,7 +186,7 @@ class KeyRing:
 
     def revoke(self, kid: str, now: int) -> None:
         if kid not in {k.kid for k in self.backend.records()}:
-            raise KeyError(kid)
+            raise KeyError(f"no key with kid {kid!r}: `keys list` shows them")
         self.backend.revoke(kid, now=now)
 
     def prune(self, now: int) -> list[str]:

@@ -11,3 +11,8 @@ build/
 *.db-shm
 keys.json
 .gatehouse-issuer/
+# Tooling droppings
+.coverage
+.coverage.*
+.ruff_cache/
+.DS_Store

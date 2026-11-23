@@ -496,3 +496,236 @@ def test_at_most_a_few_fetches_at_once():
     gate.set()
     for t in threads:
         t.join()
+
+
+def test_requests_refused_while_busy_leave_nothing_behind():
+    """Refused for being busy, a URL keeps no state: no lock, no entry. An
+    attacker naming new client_id URLs while fetches are slow can't grow memory."""
+    gate, started = threading.Event(), threading.Semaphore(0)
+
+    def slow(url):
+        started.release()
+        gate.wait(5)
+        return Fetched(json.dumps(document(client_id=url)).encode(), 300)
+
+    docs = MetadataDocuments(fetch=slow, max_in_flight=1, max_entries=16)
+    first = threading.Thread(target=lambda: docs.client("https://client.example.com/held.json", POLICY))
+    first.start()
+    started.acquire(timeout=5)
+    for i in range(500):
+        with pytest.raises(DocumentRejected, match="busy"):
+            docs.client(f"https://client.example.com/c{i}.json", POLICY)
+    assert len(docs._url_locks) == 1
+    gate.set()
+    first.join()
+    assert set(docs._url_locks) == set(docs._entries) == {"https://client.example.com/held.json"}
+
+
+def test_a_fetch_that_fails_unexpectedly_leaves_no_lock_behind():
+    def broken(url):
+        raise RuntimeError("bug in a custom fetcher")
+
+    docs = MetadataDocuments(fetch=broken)
+    with pytest.raises(RuntimeError):
+        docs.client("https://client.example.com/c.json", POLICY)
+    assert docs._url_locks == {} and len(docs._entries) == 0
+
+
+# --- the guard: the rest ---------------------------------------------------------------------------
+
+
+def test_the_real_resolver_refuses_a_name_for_loopback():
+    """localhost resolves without the network, to an address the issuer won't fetch from."""
+    with pytest.raises(DocumentRejected, match="localhost resolves to an address the issuer won't fetch from"):
+        GuardedFetcher()("https://localhost/c.json")
+
+
+@pytest.mark.parametrize("resolve", [lambda host, port: [], lambda host, port: (_ for _ in ()).throw(UnicodeError())])
+def test_a_name_with_no_usable_address_doesnt_resolve(resolve):
+    with pytest.raises(DocumentRejected, match="client.example.com doesn't resolve"):
+        GuardedFetcher(resolve=resolve)(URL)
+
+
+def test_the_guard_checks_the_url_it_fetches():
+    with pytest.raises(DocumentRejected, match="fragment"):
+        GuardedFetcher(resolve=lambda h, p: ["93.184.215.14"])("https://client.example.com/c.json#x")
+
+
+def test_the_resolver_is_asked_for_the_urls_port():
+    asked = []
+
+    def resolve(host, port):
+        asked.append((host, port))
+        return ["10.0.0.1"]
+
+    for url in (URL, "https://client.example.com:8443/c.json"):
+        with pytest.raises(DocumentRejected):
+            GuardedFetcher(resolve=resolve)(url)
+    assert asked == [("client.example.com", 443), ("client.example.com", 8443)]
+
+
+def test_a_server_that_refuses_the_connection():
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    fetch = GuardedFetcher(resolve=lambda h, p: ["127.0.0.1"], address_allowed=lambda a: True)
+    with pytest.raises(DocumentRejected, match="couldn't fetch the client's metadata document from cimd.test"):
+        fetch(f"https://cimd.test:{port}/c.json")
+
+
+def test_a_connection_killed_before_tls_never_starts_it():
+    """The watchdog fired while the TCP connection was being made."""
+    import socket
+
+    from gatehouse_issuer.server.clients.cimd import _PinnedHTTPSConnection
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    try:
+        conn = _PinnedHTTPSConnection("cimd.test", listener.getsockname()[1], "127.0.0.1",
+                                      context=ssl.create_default_context(), timeout=1)
+        conn.kill()
+        with pytest.raises(OSError, match="deadline passed"):
+            conn.connect()
+        assert conn.sock is None
+        conn.kill()
+    finally:
+        listener.close()
+
+
+def test_a_body_still_arriving_at_the_deadline_is_never_parsed(tls_server, monkeypatch):
+    from gatehouse_issuer.server.clients import cimd
+
+    routes, fetch, base, _ = tls_server
+    routes["/c.json"] = (200, {"Content-Type": "application/json"}, body())
+    real = time.monotonic
+    calls = []
+
+    def late():
+        calls.append(1)
+        return real() + (0 if len(calls) == 1 else 60)
+
+    monkeypatch.setattr(cimd.time, "monotonic", late)
+    with pytest.raises(DocumentRejected, match="timed out"):
+        fetch(base + "/c.json")
+
+
+def test_exactly_5_kb_is_accepted(tls_server):
+    routes, fetch, base, _ = tls_server
+    payload = b'"' + b"x" * (5 * 1024 - 2) + b'"'
+    routes["/c.json"] = (200, {"Content-Type": "application/json"}, payload)
+    assert fetch(base + "/c.json").body == payload
+    routes["/c.json"] = (200, {"Content-Type": "application/json"}, payload + b" ")
+    with pytest.raises(DocumentRejected, match="over 5120 bytes"):
+        fetch(base + "/c.json")
+
+
+@pytest.mark.parametrize("status", [404, 500, 304])
+def test_only_200_is_a_document(tls_server, status):
+    routes, fetch, base, _ = tls_server
+    routes["/c.json"] = (status, {"Content-Type": "application/json"}, b"{}" if status != 304 else b"")
+    with pytest.raises(DocumentRejected, match=f"HTTP {status}"):
+        fetch(base + "/c.json")
+
+
+def test_the_query_string_is_sent(tls_server):
+    routes, fetch, base, _ = tls_server
+    routes["/c.json?v=2"] = (200, {"Content-Type": "application/json"}, b'{"v": 2}')
+    assert fetch(base + "/c.json?v=2").body == b'{"v": 2}'
+
+
+@pytest.mark.parametrize("cache_control,seconds", [
+    ("public", 300), ("private, s-maxage=1000", 1000), ("max-age=abc", 300), ("no-cache, max-age=7200", 300),
+    ("MAX-AGE=900", 900), ("stale-max-age=9000", 300),
+])
+def test_more_cache_control(tls_server, cache_control, seconds):
+    routes, fetch, base, _ = tls_server
+    routes["/c.json"] = (200, {"Content-Type": "application/json", "Cache-Control": cache_control}, b"{}")
+    assert fetch(base + "/c.json").cache_seconds == seconds
+
+
+def test_a_jwks_uri_is_fetched_with_the_same_guards(tls_server):
+    routes, fetch, base, _ = tls_server
+    key = generate_es256()
+    url = base + "/c.json"
+    routes["/c.json"] = (200, {"Content-Type": "application/json"},
+                         json.dumps(document(client_id=url, token_endpoint_auth_method="private_key_jwt",
+                                             jwks_uri=base + "/jwks.json")).encode())
+    routes["/jwks.json"] = (200, {"Content-Type": "application/json"}, json.dumps({"keys": [jwk_for(key)]}).encode())
+    client = MetadataDocuments(fetch=fetch).client(url, POLICY)
+    assert client.keys.get(jwk_for(key)["kid"]) is not None
+
+
+def test_a_jwks_uri_the_guard_refuses_gives_no_keys(tls_server):
+    from gatehouse_issuer.jwks import KeyUnavailable
+
+    routes, fetch, base, _ = tls_server
+    url = base + "/c.json"
+    routes["/c.json"] = (200, {"Content-Type": "application/json"},
+                         json.dumps(document(client_id=url, token_endpoint_auth_method="private_key_jwt",
+                                             jwks_uri=base + "/jwks.json")).encode())
+    routes["/jwks.json"] = (302, {"Location": "https://169.254.169.254/"}, b"")
+    client = MetadataDocuments(fetch=fetch).client(url, POLICY)
+    with pytest.raises(KeyUnavailable):
+        client.keys.get("any")
+
+
+def test_a_jwks_uri_that_fails_gives_no_keys():
+    from gatehouse_issuer.jwks import KeyUnavailable
+
+    jwks_url = "https://client.example.com/jwks.json"
+
+    def fetch(url):
+        if url == jwks_url:
+            raise DocumentRejected("the client's site is down")
+        return Fetched(body(token_endpoint_auth_method="private_key_jwt", jwks_uri=jwks_url), 300)
+
+    client = MetadataDocuments(fetch=fetch).client(URL, POLICY)
+    with pytest.raises(KeyUnavailable):
+        client.keys.get("any")
+
+
+@pytest.mark.parametrize("overrides,why", [
+    ({"jwks_uri": 5}, "jwks_uri must be a URL"),
+    ({"jwks_uri": "https://client.example.com/a/../jwks.json"}, r"\. or \.\. segments"),
+    ({"jwks_uri": "https://client.example.com/jwks.json", "jwks": {"keys": []}}, "exactly one of jwks"),
+    ({"jwks": {"keys": "nope"}}, "no usable public key"),
+])
+def test_more_bad_private_key_jwt_documents(overrides, why):
+    with pytest.raises(DocumentRejected, match=why):
+        parse_document(URL, body(token_endpoint_auth_method="private_key_jwt", **overrides))
+
+
+def test_a_document_may_leave_grant_and_response_types_out():
+    doc = parse_document(URL, body(grant_types=..., response_types=...))
+    assert doc.auth_method == "none"
+
+
+@pytest.mark.parametrize("overrides,why", [
+    ({"grant_types": "authorization_code"}, "grant_types"),
+    ({"redirect_uris": "https://client.example.com/cb"}, "redirect_uris"),
+    ({"client_name": 7}, "client_name"),
+    ({"client_secret_expires_at": 0}, "client secret"),
+])
+def test_more_bad_documents(overrides, why):
+    with pytest.raises(DocumentRejected, match=why):
+        parse_document(URL, body(**overrides))
+
+
+@pytest.mark.parametrize("url", ["https://client.example.com/", "http://client.example.com/c.json",
+                                 "https://client.example.com/c.json#frag"])
+def test_a_bad_client_id_is_never_fetched(url):
+    fetch = FakeFetch()
+    with pytest.raises(DocumentRejected):
+        MetadataDocuments(fetch=fetch).client(url, POLICY)
+    assert fetch.calls == 0
+
+
+def test_a_wildcard_allow_list_entry_covers_subdomains():
+    fetch = FakeFetch()
+    policy = MetadataPolicy(audiences=frozenset({MCP}), scopes=frozenset({"x"}), allow_hosts=("*.example.com",))
+    assert MetadataDocuments(fetch=fetch).client(URL, policy).host == "client.example.com"

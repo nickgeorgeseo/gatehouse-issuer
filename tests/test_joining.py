@@ -313,3 +313,52 @@ def test_joining_later_clears_the_request(tmp_path):
     assert kept(h) == ["fb-zoe"]
     assert h.sign_in("fb-zoe", resource=API, claims=ZOE).status_code == 200
     assert kept(h) == [], "as saving a member through the API clears it"
+
+
+# --- a join that collides ----------------------------------------------------------------------------
+
+
+def test_a_member_id_thats_taken_is_drawn_again(hj, monkeypatch):
+    from gatehouse_issuer.server import joining as joining_module
+
+    ids = iter(["alice", "m-aaaaaaaaaaaa"])
+    monkeypatch.setattr(joining_module, "new_member_id", lambda: next(ids))
+    r = hj.sign_in("fb-zoe", resource=API, claims=ZOE)
+    assert r.status_code == 200, r.text
+    assert hj.validator(API).verify(r.json()["access_token"]).subject == "m-aaaaaaaaaaaa"
+    zoe = stored(hj, "fb-zoe")
+    assert zoe.id == "m-aaaaaaaaaaaa" and dict(zoe.metadata) == {"email": "zoe@example.com"}
+    assert stored(hj, "fb-alice").id == "alice", "the member who had the ID keeps it"
+    assert hj.events("member_joined")[0]["sub"] == "m-aaaaaaaaaaaa"
+
+
+def test_an_id_taken_three_times_running_is_a_server_error(hj, monkeypatch):
+    from gatehouse_issuer.server import joining as joining_module
+
+    monkeypatch.setattr(joining_module, "new_member_id", lambda: "alice")
+    r = hj.sign_in("fb-zoe", resource=API)
+    assert r.status_code == 500
+    assert r.json() == {"error": "server_error", "error_description": "couldn't make a member ID"}
+    assert stored(hj, "fb-zoe") is None and hj.events("member_joined") == []
+
+
+def test_two_first_sign_ins_at_once_make_one_member(tmp_path):
+    """The other sign-in joins while this one's hooks run: this one gets
+    that member, and only that sign-in writes member_joined (B69)."""
+    from gatehouse_issuer.server.membership import Member
+
+    joined_meanwhile = []
+
+    def other_sign_in_joins_first(claims, member, stage):
+        if not joined_meanwhile:
+            other = Member("m-bbbbbbbbbbbb", "fb-zoe", ("buyers",), None)
+            joined_meanwhile.append(h.issuer.members.join_member(other, now=int(time.time())))
+        return Admit()
+
+    h = seeded(Harness(tmp_path, overrides=joining(), hooks=[other_sign_in_joins_first]))
+    r = h.sign_in("fb-zoe", resource=API, claims=ZOE)
+    assert r.status_code == 200, r.text
+    assert h.validator(API).verify(r.json()["access_token"]).subject == "m-bbbbbbbbbbbb"
+    assert stored(h, "fb-zoe").id == "m-bbbbbbbbbbbb"
+    assert h.events("member_joined") == [], "the sign-in that made the member writes the line"
+    assert h.events("token_issued")[-1]["sub"] == "m-bbbbbbbbbbbb"

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import time
 import urllib.parse
 
 import anyio
 import pytest
 
+from examples.support import Background, free_port
 from gatehouse_issuer import Introspector, InvalidToken, TokenValidator
 from gatehouse_issuer.client import make_client_assertion
 from gatehouse_issuer.keys import generate_es256
-from gatehouse_issuer.server import ConfigError, parse_config
+from gatehouse_issuer.server import ConfigError, create_app, parse_config
 
 from .authorize_support import authorize_overrides
 from .server_support import AGENT_AUD, API, ASSERTION, ISSUER, MCP, TOKEN, Harness, base_config, jwk_for
@@ -243,6 +245,63 @@ def test_the_mcp_verifier_in_strict_mode(h, rs_key):
     assert anyio.run(verifier.verify_token, body["access_token"]).subject == "alice"
     h.post("/revoke", {"token": body["refresh_token"], "client_id": "web"})
     assert anyio.run(verifier.verify_token, body["access_token"]) is None
+
+
+def test_the_cache_keeps_only_so_many_answers():
+    asked = []
+
+    def post(url, form):
+        asked.append(form["token"])
+        return 200, json.dumps({"active": True, "jti": form["token"]}).encode()
+
+    introspector = Introspector(ISSUER, client_id=RS, private_key=generate_es256(), post=post, max_entries=2)
+    for jti in ("j-0", "j-1", "j-2"):
+        introspector.check(jti, jti)
+    introspector.check("j-2", "j-2")
+    assert len(asked) == 3, "the newest answers are kept"
+    introspector.check("j-0", "j-0")
+    assert len(asked) == 4, "the oldest was dropped, so it's asked again"
+
+
+# --- strict mode over real HTTP -----------------------------------------------------------------
+
+
+@pytest.fixture
+def served(tmp_path):
+    """The issuer on a free port, with a resource server allowed to introspect."""
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+    h = Harness(tmp_path, overrides={"issuer": url})
+    key = with_resource_server(h)
+    with Background(create_app(h.issuer), port):
+        yield h, url, key
+
+
+def test_a_strict_validator_asks_the_issuer_over_http(served):
+    h, url, key = served
+    validator = TokenValidator(url, API, keys=h.published_keys(),
+                               introspect=Introspector(url, client_id=RS, private_key=key, cache_seconds=0))
+    body = h.sign_in(resource=API).json()
+    assert validator.verify(body["access_token"]).subject == "alice"
+    h.post("/revoke", {"token": body["refresh_token"], "client_id": "web"})
+    with pytest.raises(InvalidToken, match="no longer active"):
+        validator.verify(body["access_token"])
+
+
+def test_an_issuer_that_refuses_the_caller_confirms_nothing(served):
+    h, url, _ = served
+    stranger = Introspector(url, client_id=RS, private_key=generate_es256(), cache_seconds=0)
+    validator = TokenValidator(url, API, keys=h.published_keys(), introspect=stranger)
+    with pytest.raises(InvalidToken, match=r"didn't confirm the token \(HTTP 401\)"):
+        validator.verify(h.sign_in(resource=API).json()["access_token"])
+
+
+def test_an_issuer_that_cant_be_reached_confirms_nothing(served):
+    h, url, key = served
+    nowhere = Introspector(url, client_id=RS, private_key=key, endpoint=f"http://127.0.0.1:{free_port()}/introspect")
+    validator = TokenValidator(url, API, keys=h.published_keys(), introspect=nowhere)
+    with pytest.raises(InvalidToken, match="couldn't be reached"):
+        validator.verify(h.sign_in(resource=API).json()["access_token"])
 
 
 # --- a metadata-document client's token lives while the policy accepts the client ---------------

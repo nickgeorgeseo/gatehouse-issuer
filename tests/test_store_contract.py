@@ -509,3 +509,75 @@ def test_a_postgres_store_config_parses(tmp_path):
     raw["store"] = {"postgres": "postgresql://issuer@db.internal/issuer", "schema": "issuer"}
     config = parse_config(raw, base_dir=tmp_path)
     assert config.postgres_dsn == "postgresql://issuer@db.internal/issuer" and config.store_schema == "issuer"
+
+
+# --- the edges -----------------------------------------------------------------------------------
+
+
+def test_a_refresh_token_is_issued_only_for_a_live_session(store):
+    s = session(store)
+    store.revoke_session(s.sid, "test", now=NOW)
+    with pytest.raises(ValueError, match="no live session"):
+        store.issue_refresh(s.sid, "web", now=NOW, idle_seconds=600)
+    with pytest.raises(ValueError, match="no live session"):
+        store.issue_refresh("s_nope", "web", now=NOW, idle_seconds=600)
+    late = session(store)
+    with pytest.raises(ValueError, match="no live session"):
+        store.issue_refresh(late.sid, "web", now=NOW + 3600, idle_seconds=600)
+
+
+def test_a_refresh_token_never_outlives_its_session(store):
+    s = session(store)
+    token = store.issue_refresh(s.sid, "web", now=NOW, idle_seconds=7200)
+    assert store.rotate_refresh(token, "web", now=NOW + 3601, idle_seconds=7200, grace_seconds=5).status != "rotated"
+
+
+@pytest.mark.parametrize("handle", ["", "nope", "gip_" + "x" * 10, "gip_" + "x" * 200, None])
+def test_a_pending_request_is_looked_up_only_by_a_well_formed_handle(store, handle):
+    assert store.pending(handle) is None
+
+
+@pytest.mark.parametrize("state", ["", "x" * 129, None, 7])
+def test_a_pending_request_is_looked_up_only_by_a_plausible_state(store, state):
+    store.create_pending(binding="b", request={}, upstream={}, state="st", now=NOW, expires_at=NOW + 600)
+    assert store.pending_by_state(state) is None
+    assert store.pending_by_state("other") is None
+
+
+def test_member_records_round_trip_and_list_in_order(store):
+    members = store.member_store
+    for m in (Member("zed", "fb-zed", (), "acme", {"email": "z@acme.test", "n": [1, 2]}),
+              Member("amy", "fb-amy", ("a", "b"), None)):
+        members.put_member(m, now=NOW)
+    assert [m.id for m in members.members()] == ["amy", "zed"]
+    zed = members.member("zed")
+    assert dict(zed.metadata) == {"email": "z@acme.test", "n": [1, 2]} and zed.groups == () and zed.org == "acme"
+    assert members.members(org="beta") == []
+    assert not members.delete_member("nobody")
+
+
+def test_a_member_can_move_to_a_new_upstream_subject(store):
+    members = store.member_store
+    members.put_member(Member("amy", "fb-amy", (), None), now=NOW)
+    assert members.put_member(Member("amy", "auth0|amy", (), None), now=NOW) is False
+    assert members.member_by_upstream("fb-amy") is None and members.member_by_upstream("auth0|amy").id == "amy"
+    assert members.put_member(Member("bob", "fb-amy", (), None), now=NOW), "the old subject is free again"
+
+
+def test_an_in_memory_store_works(tmp_path):
+    s = SqliteStore(":memory:")
+    try:
+        made = session(s)
+        assert s.session(made.sid).member_id == "alice"
+        assert not list(tmp_path.iterdir())
+    finally:
+        s.close()
+
+
+def test_a_new_store_file_is_owner_only(tmp_path):
+    import os
+    import stat
+
+    path = tmp_path / "deep" / "store.db"
+    SqliteStore(path).close()
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600

@@ -43,6 +43,9 @@ def test_acceptable_redirect_uris(uri):
     ("", "non-empty"),
     ("https://" + "a" * 2050, "2048"),
     ("javascript:alert(1)", "https, or http to"),
+    ("https://app.example.com:99999/cb", "isn't a URL"),
+    ("http://127.0.0.1:port/cb", "isn't a URL"),
+    ("http://[::1/cb", "isn't a URL"),
 ])
 def test_unacceptable_redirect_uris(uri, why):
     with pytest.raises(ValueError, match=why):

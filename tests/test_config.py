@@ -214,3 +214,196 @@ def test_a_plain_http_issuer_needs_dev_mode(raw, tmp_path):
     with pytest.raises(ConfigError, match="https"):
         parse(raw, tmp_path)
     assert parse(raw, tmp_path, dev=True).issuer == "http://issuer:8000"
+
+
+# --- more mistakes, each named where it is ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        (lambda r: r.__setitem__("tokens", {"agent_seconds": 20}), "tokens.agent_seconds must be between 30 and"),
+        (lambda r: r.__setitem__("tokens", {"agent_seconds": 600}), "tokens.agent_seconds must be between 30 and"),
+        (lambda r: r.__setitem__("tokens", {"refresh_idle_seconds": 30}), "tokens.refresh_idle_seconds"),
+        (lambda r: r.__setitem__("tokens", {"refresh_idle_seconds": 7200, "session_max_seconds": 3600}),
+         "at most session_max_seconds"),
+        (lambda r: r.__setitem__("tokens", {"leeway_seconds": 301}), "tokens.leeway_seconds"),
+        (lambda r: r.__setitem__("tokens", {"leeway_seconds": -1}), "tokens.leeway_seconds"),
+        (lambda r: r.__setitem__("tokens", {"max_bytes": 512}), "tokens.max_bytes"),
+        (lambda r: r.__setitem__("tokens", {"max_bytes": 32768}), "tokens.max_bytes"),
+        (lambda r: r.__setitem__("tokens", {"access_seconds": "300"}), "tokens.access_seconds must be a whole number"),
+        (lambda r: r.__setitem__("tokens", {"access_seconds": 300.0}), "tokens.access_seconds must be a whole number"),
+        (lambda r: r.__setitem__("tokens", {"access_seconds": True}), "tokens.access_seconds must be a whole number"),
+        (lambda r: r.__setitem__("tokens", ["access_seconds"]), "tokens must be a mapping"),
+        (lambda r: r.__setitem__("upstream", {"dev": "yes"}), "upstream.dev must be true"),
+        (lambda r: r.__setitem__("upstream", {"firebase": ""}), "upstream.firebase must be the Firebase project ID"),
+        (lambda r: r.__setitem__("upstream", {"firebase": 42}), "upstream.firebase must be the Firebase project ID"),
+        (lambda r: r.__setitem__("upstream", {"oidc": "http://idp.example.com", "client_id": "x"}),
+         "upstream.oidc must be the identity provider's https issuer URL"),
+        (lambda r: r.__setitem__("upstream", {"oidc": "https://idp.example.com", "client_id": "x",
+                                              "login": {"client_id": 5, "client_secret_file": "s"}}),
+         "upstream.login.client_id must be the issuer's client ID"),
+        (lambda r: r.__setitem__("upstream", {"oidc": "https://idp.example.com", "client_id": "x",
+                                              "login": {"private_key_file": ""}}),
+         "upstream.login.private_key_file must be a path"),
+        (lambda r: r.__setitem__("upstream", None), "upstream: give exactly one of oidc, firebase or dev"),
+        (lambda r: r.__setitem__("admission", ["os:sep"]), "admission: 'os:sep' isn't callable"),
+        (lambda r: r.__setitem__("admission", ["os:no_such_thing"]), r"can't load 'os:no_such_thing' \(AttributeError\)"),
+        (lambda r: r.__setitem__("admission", "tests.hooks_for_tests:agreement_v3"), "admission must be a list"),
+        (lambda r: r.__setitem__("keys", {"file": 5}), "paths must be strings"),
+        (lambda r: r.__setitem__("keys", {"file": ""}), "paths must be strings"),
+        (lambda r: r.__setitem__("keys", {"jwks_cache_seconds": 30}), "keys.jwks_cache_seconds must be between 60"),
+        (lambda r: r.__setitem__("keys", {"jwks_cache_seconds": 7200}), "keys.jwks_cache_seconds must be between 60"),
+        (lambda r: r.__setitem__("keys", {"jwks_url": "x"}), "keys: unknown key 'jwks_url'"),
+        (lambda r: r.__setitem__("store", {"postgres": ""}), "store.postgres must be a Postgres connection string"),
+        (lambda r: r.__setitem__("store", {"postgres": "postgresql://u:hunter2@db/x"}), "keep the password out"),
+        (lambda r: r.__setitem__("store", {"postgres": "postgresql://u@db/x", "sqlite": "x.db"}), "not both"),
+        (lambda r: r.__setitem__("store", {"schema": "issuer"}), "store.schema is for the Postgres store"),
+        (lambda r: r.__setitem__("store", {"postgres": "postgresql://u@db/x", "schema": "Bad-Name"}),
+         "store.schema must be a lower-case SQL identifier"),
+        (lambda r: r.__setitem__("audit", {"jsonl": ""}), "audit.jsonl must be a path, or - for stdout"),
+        (lambda r: r.__setitem__("audit", {"jsonl": 1}), "audit.jsonl must be a path, or - for stdout"),
+        (lambda r: r.__setitem__("audit", {"syslog": True}), "audit: unknown key 'syslog'"),
+        (lambda r: r.__setitem__("revocations", {"enabled": "yes"}), "revocations.enabled must be true or false"),
+        (lambda r: r.__setitem__("admin_ui", "yes"), "admin_ui must be true or false"),
+        (lambda r: r.__setitem__("issuer", "https://auth.example.com?x=1"), "no query, fragment or trailing slash"),
+        (lambda r: r.__setitem__("issuer", 42), "issuer: the issuer's public URL is required"),
+    ],
+)
+def test_more_mistakes_stop_the_load(raw, tmp_path, change, match):
+    broken(raw, tmp_path, change, match)
+
+
+def test_the_config_must_be_a_mapping(tmp_path):
+    path = tmp_path / "issuer.yaml"
+    path.write_text("- issuer: https://auth.example.com\n")
+    with pytest.raises(ConfigError, match="the config must be a mapping"):
+        load_config(path)
+
+
+def test_a_config_that_cant_be_read_says_so(tmp_path):
+    with pytest.raises(ConfigError, match=r"can't read .*nope\.yaml \(FileNotFoundError\)"):
+        load_config(tmp_path / "nope.yaml")
+    with pytest.raises(ConfigError, match=r"can't read .* \(IsADirectoryError\)"):
+        load_config(tmp_path)
+
+
+def test_a_login_secret_must_be_a_file(raw, tmp_path):
+    folder = tmp_path / "secret.d"
+    folder.mkdir(mode=0o700)
+    raw["upstream"]["login"] = {"client_secret_file": "secret.d"}
+    with pytest.raises(ConfigError, match=r"upstream.login.client_secret_file: .*secret.d isn't a file"):
+        parse(raw, tmp_path)
+
+
+# --- paths ----------------------------------------------------------------------------------------------------
+
+
+def test_paths_are_relative_to_the_config_file(raw, tmp_path, monkeypatch):
+    monkeypatch.delenv("GATEHOUSE_ISSUER_DATA_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "conf"
+    folder.mkdir()
+    raw.update(keys={"file": "k/keys.json"}, store={"sqlite": "s/issuer.db"}, audit={"jsonl": "audit.jsonl"})
+    (folder / "issuer.yaml").write_text(yaml.safe_dump(raw))
+    config = load_config("conf/issuer.yaml")
+    assert config.source == folder / "issuer.yaml"
+    assert config.keys_file == folder / "k" / "keys.json"
+    assert config.sqlite_path == folder / "s" / "issuer.db"
+    assert config.audit_jsonl == str(folder / "audit.jsonl")
+    assert config.data_dir == folder / ".gatehouse-issuer"
+
+
+def test_paths_may_be_absolute_or_under_home(raw, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    raw.update(data_dir="~/issuer-data", keys={"file": str(tmp_path / "abs" / "keys.json")})
+    config = parse(raw, tmp_path / "elsewhere")
+    assert config.data_dir == tmp_path / "home" / "issuer-data"
+    assert config.keys_file == tmp_path / "abs" / "keys.json"
+    assert config.sqlite_path == tmp_path / "home" / "issuer-data" / "issuer.db", "store defaults follow data_dir"
+
+
+def test_the_data_dir_from_the_environment(raw, tmp_path, monkeypatch):
+    """The container sets GATEHOUSE_ISSUER_DATA_DIR, so a read-only config still has somewhere to write."""
+    monkeypatch.setenv("GATEHOUSE_ISSUER_DATA_DIR", str(tmp_path / "volume"))
+    config = parse(raw, tmp_path / "etc")
+    assert config.keys_file == tmp_path / "volume" / "keys.json"
+    assert config.sqlite_path == tmp_path / "volume" / "issuer.db"
+    assert parse(raw, tmp_path / "etc", dev=True).data_dir == tmp_path / "volume" / "dev"
+    raw["data_dir"] = "mine"
+    assert parse(raw, tmp_path / "etc").data_dir == tmp_path / "etc" / "mine", "data_dir in the config wins"
+
+
+def test_the_audit_trail_goes_to_stdout_unless_named(raw, tmp_path):
+    assert parse(raw, tmp_path).audit_jsonl == "-"
+    raw["audit"] = {"jsonl": "-"}
+    assert parse(raw, tmp_path).audit_jsonl == "-"
+
+
+# --- the live directory, used directly ----------------------------------------------------------------------
+
+
+def source_for(tmp_path, raw, **kwargs):
+    from gatehouse_issuer.server.config import ConfigSource
+
+    path = tmp_path / "issuer.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    return path, ConfigSource(load_config(path), check_interval=0, **kwargs)
+
+
+def test_a_broken_edit_without_a_listener_keeps_the_last_good_directory(raw, tmp_path, capsys):
+    path, source = source_for(tmp_path, raw)
+    before = source.directory()
+    time.sleep(0.01)
+    path.write_text("issuer: [this is not\n")
+    assert source.directory() is before
+    assert "config reload failed, keeping the last good directory" in capsys.readouterr().err
+
+
+def test_a_deleted_config_keeps_the_last_good_directory(raw, tmp_path):
+    path, source = source_for(tmp_path, raw)
+    before = source.directory()
+    path.unlink()
+    assert source.directory() is before
+
+
+def test_moving_members_to_the_store_needs_a_restart(raw, tmp_path, capsys):
+    heard = []
+    path, source = source_for(tmp_path, raw, on_error=heard.append)
+    before = source.directory()
+    time.sleep(0.01)
+    path.write_text(yaml.safe_dump({**raw, "membership": "store", "members": []}))
+    assert source.directory() is before
+    assert heard == ["membership: changed; restart the issuer to apply it"]
+    assert "config reload refused" in capsys.readouterr().err
+
+
+def test_moving_members_without_a_listener_is_refused_too(raw, tmp_path, capsys):
+    path, source = source_for(tmp_path, raw)
+    before = source.directory()
+    time.sleep(0.01)
+    path.write_text(yaml.safe_dump({**raw, "membership": "store", "members": []}))
+    assert source.directory() is before and "restart the issuer" in capsys.readouterr().err
+
+
+def test_a_config_from_code_has_no_file_to_reload(raw, tmp_path):
+    from gatehouse_issuer.server.config import ConfigSource
+
+    config = parse(raw, tmp_path)
+    assert config.source is None
+    source = ConfigSource(config, check_interval=0)
+    assert source.directory() is config.directory
+
+
+def test_reloads_are_checked_at_most_every_interval(raw, tmp_path):
+    from gatehouse_issuer.server.config import ConfigSource
+
+    path = tmp_path / "issuer.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    source = ConfigSource(load_config(path), check_interval=3600)
+    before = source.directory()
+    time.sleep(0.01)
+    edited = copy.deepcopy(raw)
+    edited["members"].append({"id": "nina", "sub_from_upstream": "fb-new", "groups": ["buyers"]})
+    path.write_text(yaml.safe_dump(edited))
+    assert source.directory() is before, "not checked again inside the interval"
