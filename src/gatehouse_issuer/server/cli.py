@@ -411,11 +411,12 @@ def _dev_token(args: argparse.Namespace, config, id_token: str) -> int:
     import urllib.error
 
     from ..client import IssuerError, TokenClient
-    from .membership import PublicClient
+    from .membership import ADMIN_UI_CLIENT, PublicClient
 
     clients = config.directory.clients
+    # The admin portal's own client isn't one to choose: only the portal signs in as it.
     client_id = args.client or _only("public client", "--client", (
-        c.id for c in clients.values() if isinstance(c, PublicClient)))
+        c.id for c in clients.values() if isinstance(c, PublicClient) and c.id != ADMIN_UI_CLIENT))
     resource = args.resource
     if resource is None:
         client = clients.get(client_id)

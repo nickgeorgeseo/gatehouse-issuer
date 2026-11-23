@@ -27,6 +27,9 @@
   and **`gatehouse-issuer dev token alice@dev --dev`** (B80) signs alice in
   at the running issuer and prints the access token, so the quickstart is
   four short steps with no curl.
+- **`dev token` with the admin portal on** no longer asks for `--client`: the
+  portal's own client (`gatehouse-issuer-admin`) isn't counted among the
+  public clients to sign in as.
 - **Quickstart step 5 runs as written:** `server.py`, a small MCP server
   behind mcp-gatehouse with its own two orders, and `call.py`, which calls
   it as alice. She reads her order without `cost` and is refused dana's,
