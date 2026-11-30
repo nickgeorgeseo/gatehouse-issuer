@@ -2,102 +2,121 @@
 
 [![CI](https://github.com/nickgeorgeseo/gatehouse-issuer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nickgeorgeseo/gatehouse-issuer/actions/workflows/ci.yml)
 
-**A token issuer for [mcp-gatehouse](https://github.com/nickgeorgeseo/mcp-gatehouse),
-and for any service that validates JWTs.** It mints short-lived, narrowly
-scoped access tokens. Your services and MCP servers only validate them,
-offline, from a public JWKS: none of them holds a key that could mint one.
+**gatehouse-issuer hands out tokens.** A token is a pass. It says who
+someone is and what they're allowed to do, and it stops working after a
+few minutes.
 
-<!-- PyPI doesn't resolve relative paths: make these two absolute URLs before 0.1.0 goes to PyPI. -->
+Your apps and MCP servers check each pass themselves, without asking the
+issuer. They can check a pass, but none of them can make one. Only the
+issuer holds the key that makes them.
+
+It's built for [mcp-gatehouse](https://github.com/nickgeorgeseo/mcp-gatehouse),
+which runs inside your MCP server and decides each call: is this order the
+caller's, and may it be cancelled? mcp-gatehouse reads who the caller is
+from their pass. gatehouse-issuer is where that pass comes from. It also
+works with anything else that checks JWTs (the standard kind of signed
+token).
+
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/social/architecture.png">
-  <img src="docs/social/simple.gif" alt="How gatehouse-issuer works: alice signs in to your app, whose token is good only at your agent backend. The agent backend trades it at the issuer for a token of its own: good only at one MCP server, limited to what alice and the agent both may do, and gone in 5 minutes. The MCP server checks it offline. The bullets below walk through it.">
+  <img src="docs/social/simple.gif" alt="How gatehouse-issuer works: alice signs in to your app, whose token is good only at your agent backend. The agent backend trades it at the issuer for a token of its own: good only at one MCP server, limited to what alice and the agent both may do, and gone in 5 minutes. The MCP server checks it offline. The steps below walk through it.">
 </picture>
 
-```
-pip install "gatehouse-issuer[server]"      # the issuer
-pip install gatehouse-issuer                # a validator, for any Python service
-pip install "gatehouse-issuer[gatehouse]"   # the mcp-gatehouse adapter
-pip install "gatehouse-issuer[server,postgres,gcp-kms]"   # the issuer on Postgres, keys in Cloud KMS
-```
+## Why you'd want it
 
-Nothing is on PyPI yet, so until 0.1.0 install from a clone, with the
-extras you need. It needs Python 3.10 or later.
+An AI agent working for a user needs to call tools. The easy way is to
+hand the agent the user's own pass. But then one bad instruction hidden in
+an email or a web page (a "prompt injection") can make the agent do
+anything the user can do.
+
+gatehouse-issuer gives the agent a pass of its own instead. That pass:
+
+- works at one MCP server, and nowhere else;
+- allows only what the user and the agent are **both** allowed to do;
+- stops working after 5 minutes.
+
+For risky actions, like cancelling an order, you can also require the
+user's own say-so. The agent can't give it for them.
+
+## How it works
+
+1. **The user signs in to your app** with the sign-in you already use:
+   Firebase, Auth0, Google, Keycloak, or any other OpenID Connect provider.
+   Your app trades that sign-in at the issuer for a pass. The pass works
+   only at your agent backend, and lasts 5 minutes. Your app also gets a
+   refresh token, for getting the next pass, and keeps it to itself.
+2. **Your app hands the agent backend that pass**, along with the task.
+3. **The agent backend trades it** at the issuer for a pass of its own. It
+   proves who it is by signing the request with its own private key.
+4. **The agent calls the MCP server** with its own pass. The MCP server
+   checks it with the issuer's public keys, without calling the issuer.
+
+The user's pass is no use at the MCP server. It's turned away there,
+because it was made for the agent backend.
+
+There are two more ways to get a pass:
+
+- **An MCP client signs the user in by itself.** Claude Code, Cursor and
+  other MCP clients can do this. The user signs in, then sees a page asking
+  whether to let the client in. The client's pass holds only what the user
+  agreed to.
+- **One of your services calls another.** It proves who it is with its own
+  key, and gets a pass for itself, not for a user.
+
+New words are explained in [Words used here](#words-used-here).
+
+## Install
 
 ```bash
-git clone https://github.com/nickgeorgeseo/gatehouse-issuer
-pip install "./gatehouse-issuer[server]"
+pip install "gatehouse-issuer[server]"      # the issuer
+pip install gatehouse-issuer                # only the checker, for any Python service
+pip install "gatehouse-issuer[gatehouse]"   # the checker, plus the mcp-gatehouse adapter
+pip install "gatehouse-issuer[server,postgres,gcp-kms]"   # the issuer, with Postgres and Cloud KMS
 ```
 
-Services written in JavaScript or TypeScript validate with the npm package
-in [`js/`](js): the same checks, in the same order, with the same reasons,
-and no runtime dependencies (it's published with 0.1.0).
+It needs Python 3.10 or later.
 
-mcp-gatehouse decides on the record, inside your MCP server: is this order
-the caller's, may it be cancelled. It reads who the caller is from the
-token, and it expects that token to be as narrow as the task ("Allowed
-isn't the same as wanted"). It doesn't mint tokens. This is where they
-come from:
-
-- **A user signs in** with your identity provider (Firebase, Auth0,
-  Google, Keycloak, any OpenID Connect provider) and the issuer exchanges
-  the ID token for a 5-minute access token plus a rotating refresh token.
-  Admission hooks run at sign-in and at every refresh ("signed the current
-  agreement").
-- **An agent acts for the user** by exchanging the user's token for one of
-  its own (RFC 8693): audience the MCP server, `act` naming the agent,
-  permissions cut down to the agent's ceiling, and optionally pinned to one
-  record with `authorization_details` (RFC 9396). For what matters, the
-  user sets that pin, not the agent, so a prompt-injected model can't
-  choose the record. The agent never forwards the user's token.
-- **An MCP client signs a user in directly**: Claude Code, Cursor, or the
-  MCP SDK's own OAuth client, at `/authorize` with PKCE. It finds the
-  issuer through the MCP server's protected resource metadata, the user
-  signs in upstream and sees a consent page, and the token it gets holds
-  only what its scopes allow, with `act` naming the client.
-- **Services call services** with `client_credentials` and a key of their own.
-
-Only standards on the wire: a JWT (RFC 9068), a JWKS, OAuth metadata (RFC
-8414), the authorization code flow with PKCE (OAuth 2.1, RFC 7636),
-authorization-response `iss` (RFC 9207), Client ID Metadata Documents,
-token exchange (RFC 8693), resource indicators (RFC 8707),
-`private_key_jwt` (RFC 7523), revocation (RFC 7009) and introspection (RFC
-7662). Any JWT library can validate the tokens. Two optional features
-need more than a JWT library: permission sets by reference, and the
-revocation list. Both are signed or hash-pinned JSON, specified in
-[`spec/tokens.md`](spec/tokens.md).
+For JavaScript or TypeScript, the checker is on npm:
+`npm install gatehouse-issuer`. It makes the same checks in the same
+order, gives the same reasons, and has no dependencies. See [`js/`](js).
 
 ## Five-minute quickstart
 
-Dev mode, with a fake identity provider, so nothing to sign up for.
+You'll run the issuer on your computer, sign in a test user called alice,
+check her pass, and put the issuer in front of an MCP server. Dev mode
+uses a pretend sign-in provider, so there's nothing to sign up for.
 
-**1. A config.**
+**1. Make a config file.**
 
 ```bash
 gatehouse-issuer init
 ```
 
-It writes `issuer.yaml`: an issuer at `http://localhost:8000`, the fake
-IdP, one client (`web`), one MCP server (`http://localhost:9000/mcp`) and
-one member, alice. It never overwrites a file.
+This writes `issuer.yaml`. It sets up an issuer at `http://localhost:8000`,
+the pretend sign-in provider, one app (`web`), one MCP server
+(`http://localhost:9000/mcp`) and one user, alice. It never writes over a
+file that's already there.
 
-**2. Run the issuer.**
+**2. Start the issuer.**
 
 ```bash
 gatehouse-issuer serve --dev
 ```
 
-It generates a signing key, opens a SQLite store under `.gatehouse-issuer/dev/`
-(dev mode's own, so nothing from it is used without `--dev`), and writes one
-audit line per token to stdout. It runs in the foreground, so
-run the next steps in a second terminal, in the same directory.
+It makes a signing key and keeps its data in `.gatehouse-issuer/dev/`.
+Nothing in there is used outside dev mode. It prints one line for every
+pass it hands out. It keeps running, so open a second terminal in the same
+folder for the next steps.
 
-If port 8000 is taken, pick another and use it wherever 8000 appears:
-`gatehouse-issuer init --port 8765` puts it in the config's `issuer:`,
-`serve` takes the same `--port`, and the URLs below change too. They must
-match, because validators fetch the keys from the `issuer:` URL. (`init`
-won't write over the first `issuer.yaml`, so delete it first.) Without
-`--config`, every command reads `$GATEHOUSE_ISSUER_CONFIG`, else
-`issuer.yaml`.
+Is port 8000 taken? Pick another port and use it everywhere you see 8000.
+`gatehouse-issuer init --port 8765` writes it into the config, and `serve`
+takes the same `--port`. The two must match, because the checkers fetch
+the issuer's keys from the address in the config. `init` won't write over
+your first `issuer.yaml`, so delete that first.
+
+Every command reads the config you name with `--config`. Without it, a
+command reads the file named in `$GATEHOUSE_ISSUER_CONFIG`, and without
+that, `issuer.yaml`.
 
 **3. Sign alice in.**
 
@@ -105,13 +124,13 @@ won't write over the first `issuer.yaml`, so delete it first.) Without
 export ACCESS_TOKEN=$(gatehouse-issuer dev token alice@dev --dev)
 ```
 
-The fake IdP signs an ID token for alice, and the running issuer exchanges
-it at `/token` for an access token, as it would for your front end. The
-command prints the access token and nothing else. If nothing answers on
-the issuer's port, or something else has it, it says so instead.
+The pretend provider signs alice in, and the issuer trades that for a
+pass, the same way it would for your app. The command prints the pass and
+nothing else. If the issuer isn't running, or something else is using its
+port, it tells you.
 
 <details>
-<summary>What these did</summary>
+<summary>What these commands did</summary>
 
 `init` wrote this `issuer.yaml`:
 
@@ -135,8 +154,13 @@ members:
     groups: [buyers]
 ```
 
-`dev token` got an ID token from the fake IdP, the one `dev id-token`
-prints, and exchanged it at `/token` (RFC 8693), as this curl does:
+alice is in the group `buyers`. That group gets the permission set
+`buyer`: read her own orders, but not what they cost, and cancel her own
+orders.
+
+`dev token` asked the pretend provider for an ID token, its proof that
+alice signed in. (`dev id-token` prints one.) Then it traded that ID token
+at the issuer's `/token`. This curl does the same:
 
 ```bash
 ID_TOKEN=$(gatehouse-issuer dev id-token alice@dev --dev)
@@ -147,22 +171,24 @@ curl -s localhost:8000/token \
   --data-urlencode "subject_token=$ID_TOKEN"
 ```
 
-The issuer answers with a token pair, and `dev token` keeps the access
-token:
+The issuer answers with two tokens, and `dev token` keeps the access
+token, the pass:
 
 ```json
 {"access_token": "eyJ0eXAiOiJhdCtqd3Qi…", "token_type": "Bearer", "expires_in": 300,
  "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "refresh_token": "gir_…"}
 ```
 
-The session and the refresh token are real, and the issuer writes the
-audit line. With more than one public client or audience in the config,
-`--client` and `--resource` say which.
+
+The sign-in is real. The issuer keeps the session and the refresh token,
+and prints its line. If your config has more than one app or MCP server,
+`--client` and `--resource` pick which one.
 
 </details>
 
-**4. Validate it**, anywhere, with the issuer's URL and nothing secret. Save
-this as `validate.py` and run `python validate.py` in the same terminal:
+**4. Check the pass.** Any service can do this with just the issuer's
+address. It needs no secrets. Save this as `validate.py` and run
+`python validate.py` in the same terminal:
 
 ```python
 import os
@@ -174,14 +200,17 @@ token = validator.verify(os.environ["ACCESS_TOKEN"])
 print(token.subject, token.client_id, token.perms.allows("order.own.cancel"))   # alice web True
 ```
 
-`dev=True` because a dev issuer marks every token `"dev": true`, and
-validators refuse those unless they're in dev mode too. The token lasts 5
-minutes; after that `verify` raises `InvalidToken("expired")`, and step 3
-gets a new one.
 
-**5. Put it in front of an MCP server** with mcp-gatehouse, after
-`pip install "gatehouse-issuer[gatehouse]"`. Save this as `server.py`. The
-orders are a stand-in for your app's own records:
+`dev=True` is there because a dev issuer marks every pass `"dev": true`,
+and checkers turn those away unless they're in dev mode too.
+
+The pass lasts 5 minutes. After that, `verify` raises
+`InvalidToken("expired")`. Run step 3 again to get a new one.
+
+**5. Put it in front of an MCP server.** First run
+`pip install "gatehouse-issuer[gatehouse]"`.
+Then save this as `server.py`. The orders stand in for your app's own
+records:
 
 ```python
 from dataclasses import dataclass
@@ -231,9 +260,19 @@ def cancel_order(order_id: str, order: Annotated[Order, Load(load_order)]) -> st
 mcp.run(transport="streamable-http", port=9000)
 ```
 
-Run it in a third terminal, with `python server.py`. Then, in the
-terminal with `ACCESS_TOKEN`, save this as `call.py`. It calls the server
-as alice, with her token from step 3:
+Here's what each part does:
+
+- `IssuerTokenVerifier` checks the pass on every call.
+- `permits("order", "read", owner="owner")` lets a call through only if
+  the pass allows reading this order. For `order.own.read`, the order's
+  `owner` must be the caller.
+- `redact(...)` takes out the fields the caller may not see, like `cost`.
+- `cancel_order` is marked `DESTRUCTIVE`, so a person at the server's
+  terminal must say yes before it runs.
+
+Run it in a third terminal, with `python server.py`. Then, in the terminal
+with `ACCESS_TOKEN`, save this as `call.py`. It calls the server as alice,
+with her pass from step 3:
 
 ```python
 import asyncio
@@ -271,31 +310,31 @@ lookup_order 4420: Error executing tool lookup_order: 'lookup_order' is not perm
 cancel_order 4420: Error executing tool cancel_order: 'cancel_order' is not permitted for this caller.
 ```
 
-Alice reads her own order without `cost`, and dana's 4420 is refused both
-ways. The caller hears only that it isn't permitted; the server's
-`audit.jsonl` names the user and the client from the token, and says why:
+alice can read her own order, but not its `cost`. Order 4420 is dana's, so
+alice can't read it or cancel it. The caller is told only that it isn't
+permitted. The server's `audit.jsonl` says who asked, through which app,
+and why the answer was no:
 
 ```json
 {"tool": "cancel_order", "outcome": "denied", "reason": "policy: has order.own.cancel; order 4420 belongs to someone else",
  "caller": {"client_id": "web", "subject": "alice", "issuer": "http://localhost:8000", "scopes": []}, …}
 ```
 
-Change `CALLS` to `[("cancel_order", "4417")]` and run `call.py` again:
-alice may cancel her own order, so the server's terminal asks you to
-approve it first. Say yes and `call.py` prints `cancel_order 4417: 4417
-cancelled`; with no one at that terminal, mcp-gatehouse refuses it. The token lasts 5 minutes; if a call says the token is
-expired, step 3 gets a new one.
-[`examples/order_desk_http`](examples/order_desk_http) is the same server
-with an agent calling it on alice's behalf.
+Now change `CALLS` to `[("cancel_order", "4417")]` and run `call.py`
+again. alice may cancel her own order, so the server's terminal asks you
+first. Say yes, and `call.py` prints `cancel_order 4417: 4417 cancelled`.
+If nobody answers, mcp-gatehouse refuses it. If a call says the pass has
+expired, run step 3 again.
 
-## The whole thing, end to end
+## See an agent do it
 
-[`examples/order_desk_http`](examples/order_desk_http) runs mcp-gatehouse's
-demo order desk over streamable HTTP on issuer tokens, with an agent backend
-working for alice. The examples run from a clone, in its root, after
-`pip install -e ".[server,gatehouse]"`:
+In the quickstart, alice calls the server herself.
+[`examples/order_desk_http`](examples/order_desk_http) adds an agent
+backend that works for her, in front of mcp-gatehouse's demo order desk.
+Run it from a clone of this repo, in its top folder:
 
 ```bash
+pip install -e ".[server,gatehouse]"
 python -m examples.order_desk_http.run --approve yes
 ```
 
@@ -320,38 +359,25 @@ The issuer's audit log:
   token_exchanged sub='alice' client='support-bot' act='agent:support-bot' for client 'web' pinned by user=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}]
 ```
 
-The gatehouse line says "alice via support-bot"; the issuer's line for the
-same token (joined by `jti` and `sid`) adds that support-bot was acting for
-alice's session in the `web` front end. The first `cancel_order` is the
-agent pinning its own token to 4417, as a prompt-injected model would: it
-gets no cancel at all. The last three use the token alice's front end
-pinned to 4418.
 
-## Words used here
+Reading it from the top:
 
-Two words mean one thing in a permission and another in OAuth: resource
-and scope. The rest are this project's own.
-
-| Word | Here |
-|---|---|
-| **member** | a person the issuer mints tokens for: an `id` (every token's `sub`), the subject at the upstream it maps from, groups, and an optional `org`. Signing in upstream isn't enough: a user must be a member, or join as one with `new_members`. |
-| **upstream** | your identity provider: Firebase, Auth0, any OpenID Connect provider. It says who signed in; the issuer decides what they get. |
-| **audience**, or **resource** in a request | the service or MCP server a token is for, by URL: its `aud`, asked for with `resource` (RFC 8707). Every other audience refuses it. |
-| **resource** in a permission | the kind of record: `order` in `order.own.read`. Nothing to do with the URL above. |
-| **scope** in a permission | whose records: `own`, `org` or `any`. `order.own.read` reads the caller's own orders. |
-| **OAuth scope** | a word a client asks for at `/authorize`, such as `orders:read`. Each maps to a ceiling. Nothing to do with `own`, `org` and `any`. |
-| **permission set**, **group** | a named list of permissions, and a named list of sets. A member's permissions are their groups' sets together, denials still winning. |
-| **ceiling** | the most a token may hold, set on an agent, a client or an OAuth scope. An agent's token holds the user's permissions ∩ the agent's ceiling. |
-| **pin** | `authorization_details` (RFC 9396) narrowing a token to named records and actions: cancel order 4418, and nothing else. |
-| **`act`** | the claim naming who acts for the user: an agent, or a client that isn't first-party. `permits(..., agents=False)` refuses those tokens. |
-| **first-party** | your own front end (`first_party: true`): at `/authorize` it gets the member's full permissions, no consent page and no `act`. |
-| **session** | one sign-in: the refresh tokens it rotates through, and every agent token exchanged from its access tokens. Revoking it stops its refreshes and exchanges at once; tokens already out expire within 5 minutes. |
-| **admission hook** | a function of yours that can refuse a user at sign-in and at every refresh. |
+- alice's own pass is turned away at the order desk with a 401, because it
+  was made for the agent.
+- The order desk's log says "for alice via support-bot". The issuer's line
+  for the same pass also says support-bot acted for alice's session in the
+  `web` app. The two logs share the pass's `jti` and `sid`, so you can
+  match them up.
+- The first `cancel_order` uses a pass the agent pinned to order 4417
+  itself, as a tricked model might. It gets no cancel at all.
+- The last three calls use the pass alice's app pinned to order 4418.
+  Cancelling 4417 is refused, reading is refused (the pin allows only
+  cancelling), and cancelling 4418 goes through.
 
 ## Agents
 
-An agent backend receives the user's token, issued for the agent's own
-audience, and exchanges it for one per task:
+An agent backend gets the user's pass, made for the agent's own address.
+It trades that pass for a new one for each task:
 
 ```python
 from gatehouse_issuer.client import TokenClient, load_private_key
@@ -361,37 +387,51 @@ issuer = TokenClient("https://auth.example.com", client_id="support-bot",
 token = issuer.exchange_for_agent(user_token, resource="https://mcp.example.com")
 ```
 
-The agent's token:
+The agent's pass:
 
-- is for the MCP server only (`aud`), and names the agent in `client_id`
-  and `act: {"sub": "agent:support-bot"}`;
-- holds the user's permissions ∩ the agent's `ceiling`, and ∩ whatever
-  `authorization_details` pin it (below);
-- shares the user's session, so revoking the user revokes the agent's
-  next exchange, and expires with the user's token or after 5 minutes,
-  whichever is sooner. There's no refresh token.
+- works only at the MCP server it asked for (`aud`);
+- names the agent, in `client_id` and in `act: {"sub": "agent:support-bot"}`;
+- allows what the user may do, cut down to the agent's `ceiling`, and cut
+  down again by any pin (below);
+- belongs to the user's sign-in session, so once you revoke the user, the
+  agent's next trade is refused;
+- stops working when the user's pass does, or after 5 minutes, whichever
+  comes first. It comes with no refresh token.
 
-**Pins, and who sets them.** `authorization_details` (RFC 9396) pins a
-token to records: `[{"type": "order", "identifier": "4418", "actions":
-["cancel"]}]` cuts it to `order.*.cancel`, and `permits()` refuses any
-order but 4418. An agent can pin its own token, which limits a token that
-leaks. But in an agent a model drives, a pin the agent chooses is whatever
-the model decided, a prompt-injected one included. For the actions that
-matter, the user sets the pin:
+Before the issuer trades, it checks that:
+
+- the request is signed with the agent's key;
+- the user's pass is real, and was made for this agent;
+- the user's pass doesn't already name an agent, so agents can't chain;
+- the user's session is still open, and the user is still a member;
+- the MCP server asked for is on the agent's `resources` list.
+
+**Pins, and who sets them.** A pin narrows a pass to named records and
+actions, like "cancel order 4418, and nothing else". It's written as
+`authorization_details`:
+`[{"type": "order", "identifier": "4418", "actions": ["cancel"]}]`. That
+pin cuts the pass down to `order.*.cancel`, and `permits()` refuses every
+order except 4418.
+
+An agent can pin its own pass. That limits the harm if the pass leaks. But
+when a model drives the agent, a pin the agent picks is whatever the model
+decided, and a tricked model picks the wrong record. So for the actions
+that matter, the user sets the pin, through your app:
 
 ```python
-# The front end, when the user picks "cancel order 4418":
+# In your app, when the user picks "cancel order 4418":
 front_end = TokenClient("https://auth.example.com", client_id="web")
 picked = front_end.refresh(refresh_token, resource="https://agent.example.com",
                            authorization_details=[{"type": "order", "identifier": "4418", "actions": ["cancel"]}])
-# It keeps picked.refresh_token, and hands picked.access_token to the agent with the task.
+# Keep picked.refresh_token. Hand picked.access_token to the agent, with the task.
 ```
 
-Only the front end holds the refresh token, so the agent can't make a
-user's pin itself. Only that access token is pinned; the session isn't.
-The agent's token from it keeps the pin, and an agent may narrow it but
-never widen it. In the agent's config, `needs_user_pin` names what it may
-do only under a user's pin:
+Only your app holds the refresh token, so the agent can't make the user's
+pin itself. The pin is on that one pass, not on the whole session. The
+agent's pass keeps the pin. The agent may narrow it, but never widen it.
+
+In the agent's config, `needs_user_pin` lists what the agent may do only
+when the user pinned the pass:
 
 ```yaml
 agents:
@@ -400,33 +440,35 @@ agents:
     needs_user_pin: ["order.*.cancel"]   # cut, unless the user pinned the token
 ```
 
-Without the user's pin those patterns are cut from the agent's token,
-whatever it pins itself, so it still reads and writes notes but cancels
-nothing. The issuer's audit line says who pinned each token and what was
-cut. Cookie mode doesn't pin tokens yet.
+Without the user's pin, those actions are cut from the agent's pass,
+whatever the agent pins itself. So it can still read orders and add
+notes, but it can't cancel anything. The issuer's log says who pinned each
+pass and what was cut. Cookie mode doesn't pin passes yet.
 
-The agent proves who it is with `private_key_jwt`: a short JWT it signs with
-its own key, sent as the `actor_token`. The issuer holds only the public
-key. `gatehouse-issuer client-key support-bot --out support-bot.pem` makes
-a pair and prints the JWK for the config.
+**The agent's key.** The agent proves who it is with a short JWT it signs
+with its own private key (`private_key_jwt`). The issuer holds only the
+public key.
+`gatehouse-issuer client-key support-bot --out support-bot.pem` makes the
+pair, and prints the public key to paste into the config.
 
-In a policy, `permits(..., agents=False)` refuses agent tokens outright, for
-the actions a user must take themselves.
+**Actions only the user may take.** In a policy,
+`permits(..., agents=False)` refuses every agent's pass outright.
 
 ## MCP clients sign in directly
 
-The MCP spec has a client find the authorization server through the MCP
-server's protected resource metadata (RFC 9728), then sign the user in
-with the authorization code flow and PKCE. `IssuerTokenVerifier.auth_settings()`
-already makes the MCP SDK serve that metadata, pointing at the issuer;
-give it the scopes the server needs:
+Claude Code, Cursor and other MCP clients can sign a user in by
+themselves. The MCP spec has the client find the issuer through the MCP
+server's metadata, then sign the user in with OAuth (the authorization
+code flow, with PKCE). `IssuerTokenVerifier.auth_settings()` already makes
+the MCP SDK publish that metadata, pointing at the issuer. Give it the
+scopes your server needs:
 
 ```python
 mcp = MCPServer("orders", token_verifier=verifier, auth=verifier.auth_settings(scopes=["orders:read"]))
 ```
 
-On the issuer, say how users sign in upstream, what each OAuth scope may
-grant, and which clients may sign in:
+In the issuer's config, say how users sign in, what each OAuth scope may
+allow, and which clients may sign in:
 
 ```yaml
 upstream:
@@ -449,21 +491,22 @@ client_metadata:                          # clients that bring a Client ID Metad
   audiences: [https://mcp.example.com/mcp]       # off until you list one
 ```
 
-With Firebase, `/authorize` hands off to a sign-in page you host
-(`login: {handoff: https://app.example.com/issuer-login.html}`);
+Using Firebase? Then `/authorize` sends users to a sign-in page you host
+(`login: {handoff: https://app.example.com/issuer-login.html}`).
 [`examples/firebase_login`](examples/firebase_login) is that page.
 
-What the client's token holds:
+What the client's pass holds:
 
-- **A client that isn't first-party** (an MCP client, or a partner's app)
-  gets the user's permissions cut down to the ceilings of the scopes the
-  user consented to, and to the client's own `ceiling` if it has one, plus
+- **A client that isn't yours**, like an MCP client or a partner's app,
+  gets the user's permissions cut down to the scopes the user agreed to,
+  and to the client's own `ceiling` if it has one. Its pass also names it:
   `act: {"sub": "client:<client_id>"}`. So `permits(..., agents=False)`
-  refuses it what only the user may do, as it refuses an agent. The user
-  sees a consent page naming the client, where it returns to, and what its
-  tokens could do; the answer is remembered for 30 days.
-- **Your own front end** (`first_party: true`) gets what the sign-in
-  exchange gives: the user's full permissions, no consent page, no `act`.
+  refuses it, just as it refuses an agent. The user sees a page that names
+  the client, where it will send them back to, and what its passes could
+  do. The answer is remembered for 30 days.
+- **Your own app** (`first_party: true`) gets the user's full permissions,
+  with no consent page and no `act`, the same as signing in through your
+  app.
 
 [`examples/mcp_client_login`](examples/mcp_client_login) runs it end to
 end with the MCP SDK's own OAuth client:
@@ -486,32 +529,67 @@ The order desk's audit log (mcp-gatehouse):
   cancel_order  denied  for 'alice' via 'desk-cli'  policy: no grant for order.own.cancel
 ```
 
-`gatehouse-issuer check-resource https://mcp.example.com/mcp` checks that
-the server's metadata and the issuer agree: the resource, the issuer, the
-audience, PKCE, and a ceiling for every scope.
+
+To check that your MCP server and the issuer agree, run
+`gatehouse-issuer check-resource https://mcp.example.com/mcp`. Among
+other things, it checks the resource, the issuer, the audience, PKCE, and
+that every scope has a ceiling.
+
+## Services calling services
+
+A service that isn't working for a user, like a nightly job, gets a pass
+for itself. Give it a key with `gatehouse-issuer client-key billing --out billing.pem`,
+and list it in the config as a `type: service` client:
+
+```yaml
+clients:
+  billing:
+    type: service
+    audiences: [https://api.example.com]
+    groups: [billing]          # what its passes allow
+    jwk: {...}                 # the public key client-key printed
+```
+
+Then it asks for a pass with its key:
+
+```python
+from gatehouse_issuer.client import TokenClient, load_private_key
+
+billing = TokenClient("https://auth.example.com", client_id="billing",
+                      private_key=load_private_key("billing.pem"))
+token = billing.client_credentials(resource="https://api.example.com")
+```
+
+The pass names the service itself as its `sub`, and comes with no refresh
+token. [Reference](docs/reference.md) lists every setting a service client
+takes.
 
 ## Permissions
 
-`[-]resource.scope.action[.field]`, for example `order.own.read`,
-`-order.own.read.cost`, `invoice.org.*`.
+A permission is written `[-]resource.scope.action[.field]`. For example:
+`order.own.read` reads your own orders, `-order.own.read.cost` hides what
+they cost, and `invoice.org.*` does anything with your org's invoices.
 
-- Scopes nest: `any` ⊇ `org` ⊇ `own`. A record is `own` if the token's
-  `sub` owns it, `org` if it's in the token's `org`, else `any`. The token
-  can't know who owns a record; `permits()` asks the record your loader
-  returned.
-- A trailing `*` reaches below (`order.*` is everything on orders); a `*` in
-  the middle matches one segment. No field means every field.
-- A denial (`-…`) always wins, whatever its specificity, at its scope and
-  every narrower one.
-- A call needs a grant covering every field; field denials take fields out
-  of what `fields_allowed` and `redact` return.
-- One pattern that doesn't parse rejects the whole token.
+- **Scopes say whose records.** `own` is yours, `org` is your org's, and
+  `any` is anyone's. Each one covers the ones inside it:
+  `any` covers `org`, and `org` covers `own`. A pass can't know who owns a
+  record, so `permits()` looks at the record your loader returned.
+- **`*` matches more.** At the end, it matches everything below
+  (`order.*` is everything on orders). In the middle, it matches one part.
+  With no field, a permission covers every field.
+- **A denial always wins.** A permission starting with `-` beats any
+  grant, at its scope and every narrower one.
+- **A call needs a grant for every field it touches.** Denied fields are
+  left out of what `fields_allowed` and `redact` return.
+- **One broken permission spoils the pass.** If one pattern doesn't parse,
+  the whole pass is refused.
 
-**A resource catalog** says what permissions may name. Once it lists one
-resource, a pattern naming a resource, action or field it doesn't have is
-refused when the config loads, so `-ordr.own.read.cost` can't quietly deny
-nothing. `*` still matches anything, and the issuer's own resources
-(`member`, `session`, `consent`, `policy`, `key`) are always there:
+**A resource catalog** lists what permissions may name. Once it lists one
+resource, any pattern that names a resource, action or field it doesn't
+have is refused when the config loads. So a typo like
+`-ordr.own.read.cost` can't quietly deny nothing. `*` still matches
+anything. The issuer's own resources (`member`, `session`, `consent`,
+`policy`, `key`) are always there:
 
 ```yaml
 resources:
@@ -523,56 +601,100 @@ resources:
     fields: [id, status, total, cost, owner_id, org_id]
 ```
 
-You don't have to write it by hand: `gatehouse-issuer policy schema app`
-reads the tables of a database named under `schema_sources:` and prints
-them as resources, and the admin portal does the same with a preview.
+You don't have to write it by hand. `gatehouse-issuer policy schema app`
+reads the tables of a database listed under `schema_sources:` and prints
+them as resources. The admin portal does the same, with a preview.
 
-The spec is [`spec/permissions.md`](spec/permissions.md), and
-[`spec/vectors.json`](spec/vectors.json) is the test suite a port to any
-other language has to pass (133 cases).
+The full rules are in [`spec/permissions.md`](spec/permissions.md).
+[`spec/vectors.json`](spec/vectors.json) holds the test cases a version
+in another language must pass (133 of them).
+
+## Words used here
+
+Two words mean one thing in a permission and another in OAuth: resource
+and scope. The rest are this project's own.
+
+| Word | What it means here |
+|---|---|
+| **token**, or **pass** | a signed JWT that says who someone is and what they may do. It works for a few minutes. |
+| **member** | a person the issuer makes passes for. Each has an `id` (the `sub` in every pass), the account at the sign-in provider it comes from, groups, and maybe an `org`. Signing in isn't enough: a user must be a member, or join as one with `new_members`. |
+| **upstream** | your sign-in provider: Firebase, Auth0, or any OpenID Connect provider. It says who signed in. The issuer decides what they get. |
+| **audience**, or **resource** in a request | the service or MCP server a pass is for, by its URL. It's the pass's `aud`, asked for with `resource`. Every other service turns the pass away. |
+| **resource** in a permission | the kind of record: `order` in `order.own.read`. It has nothing to do with the URL above. |
+| **scope** in a permission | whose records: `own`, `org` or `any`. `order.own.read` reads the caller's own orders. |
+| **OAuth scope** | a word a client asks for when it signs a user in, like `orders:read`. Each one maps to a ceiling. It has nothing to do with `own`, `org` and `any`. |
+| **permission set**, **group** | a named list of permissions, and a named list of sets. A member gets all their groups' sets together, and denials still win. |
+| **ceiling** | the most a pass may allow, set on an agent, a client or an OAuth scope. An agent's pass holds what the user may do, cut down to the agent's ceiling. |
+| **pin** | `authorization_details` that narrow a pass to named records and actions: cancel order 4418, and nothing else. |
+| **`act`** | the part of a pass that names who is acting for the user: an agent, or a client that isn't yours. `permits(..., agents=False)` refuses those passes. |
+| **first-party** | your own app (`first_party: true`). It gets the member's full permissions, with no consent page and no `act`. |
+| **session** | one sign-in. It covers the refresh tokens it moves through, and every agent pass traded from its passes. Revoking it stops its refreshes and trades at once. Passes already handed out stop working within 5 minutes. |
+| **admission hook** | a function of yours that can turn a user away when they sign in and every time their pass is refreshed. |
+
+## Standards it uses
+
+Everything on the wire is a published standard, so any JWT library can
+check the passes:
+
+- the pass is a JWT access token (RFC 9068), checked with keys from a JWKS;
+- the issuer describes itself with OAuth metadata (RFC 8414);
+- MCP clients sign in with the authorization code flow and PKCE (OAuth
+  2.1, RFC 7636), with `iss` in the response (RFC 9207), and identify
+  themselves with Client ID Metadata Documents;
+- agents trade passes with token exchange (RFC 8693), and every request
+  names its server with a resource indicator (RFC 8707);
+- agents and services prove who they are with `private_key_jwt`
+  (RFC 7523);
+- passes can be revoked (RFC 7009) and looked up (RFC 7662).
+
+Two optional features need more than a JWT library: permission sets by
+reference, and the revocation list. Both are signed or hash-pinned JSON,
+described in [`spec/tokens.md`](spec/tokens.md).
 
 ## Where to go next
 
 | | |
 |---|---|
-| [Going to production](docs/production.md) | your identity provider, admission hooks, keys, Docker, Postgres, Cloud KMS, members and sign-up, strict mode, cookie mode |
-| [Administering it](docs/admin.md) | policy in the store, the admin API, the admin portal, access requests |
-| [Embed it in your own app](docs/embedding.md) | the issuer inside your own process, with hooks and an audit sink in code |
-| [Reference](docs/reference.md) | every config key and every endpoint |
-| [SECURITY.md](SECURITY.md) | what's checked, what's trusted, and the key and revocation runbooks |
-| [`spec/`](spec) | the token format and the permission language, for a port to another language |
-| [`docs/design.md`](docs/design.md) | the design, and every decision taken on it |
+| [Going to production](docs/production.md) | your sign-in provider, admission hooks, keys, Docker, Postgres, Cloud KMS, members and sign-up, strict mode, cookie mode |
+| [Running it day to day](docs/admin.md) | policy in the store, the admin API, the admin portal, access requests |
+| [Putting it inside your own app](docs/embedding.md) | the issuer running in your own process, with hooks and logging in code |
+| [Reference](docs/reference.md) | every config setting and every endpoint |
+| [SECURITY.md](SECURITY.md) | what's checked, what's trusted, and what to do if a key leaks |
+| [`spec/`](spec) | the pass format and the permission language, for a version in another language |
+| [`docs/design.md`](docs/design.md) | the design, and every decision made on it |
 
 ## Reviewing the code
 
-The parts a token's safety rests on are about 2,900 of the package's
-14,200 lines. Read [SECURITY.md](SECURITY.md) first, for what's checked and
-what's trusted, then these:
+The parts that keep a pass safe are about 3,000 of the package's 15,100
+lines. Read [SECURITY.md](SECURITY.md) first, for what's checked and what's
+trusted. Then read these:
 
 | File | What it decides |
 |---|---|
-| [`validator.py`](src/gatehouse_issuer/validator.py) | every check a service makes on a token, in the order [`spec/tokens.md`](spec/tokens.md) lists them |
-| [`permissions.py`](src/gatehouse_issuer/permissions.py) | the permission language: matching, denials, intersection |
-| [`gatehouse.py`](src/gatehouse_issuer/gatehouse.py) | `permits()` and `redact()`: `own` and `org` decided from the record your loader returned |
-| [`server/issuer.py`](src/gatehouse_issuer/server/issuer.py) | minting: what goes into a token, the size budget, the token response |
-| [`server/grants/exchange.py`](src/gatehouse_issuer/server/grants/exchange.py), [`pins.py`](src/gatehouse_issuer/server/grants/pins.py) | sign-in and an agent's exchange: the audience, the ceiling, `act`, pins and `needs_user_pin` |
-| [`server/grants/refresh.py`](src/gatehouse_issuer/server/grants/refresh.py), `rotate_refresh` in [`server/store.py`](src/gatehouse_issuer/server/store.py) | rotation, reuse detection, the grace window |
-| [`server/client_auth.py`](src/gatehouse_issuer/server/client_auth.py) | `private_key_jwt`, how agents and services prove who they are |
-| [`server/authorize/__init__.py`](src/gatehouse_issuer/server/authorize/__init__.py), [`server/joining.py`](src/gatehouse_issuer/server/joining.py) | `/authorize` (PKCE, the browser binding, consent), and who a sign-in is for |
+| [`validator.py`](src/gatehouse_issuer/validator.py) | every check a service makes on a pass, in the order [`spec/tokens.md`](spec/tokens.md) lists them |
+| [`permissions.py`](src/gatehouse_issuer/permissions.py) | the permission language: matching, denials, cutting one set down by another |
+| [`gatehouse.py`](src/gatehouse_issuer/gatehouse.py) | `permits()` and `redact()`: `own` and `org`, decided from the record your loader returned |
+| [`server/issuer.py`](src/gatehouse_issuer/server/issuer.py) | making a pass: what goes in it, how big it may get, and the answer `/token` sends |
+| [`server/grants/exchange.py`](src/gatehouse_issuer/server/grants/exchange.py), [`pins.py`](src/gatehouse_issuer/server/grants/pins.py) | signing in, and an agent's trade: the audience, the ceiling, `act`, pins and `needs_user_pin` |
+| [`server/grants/refresh.py`](src/gatehouse_issuer/server/grants/refresh.py), `rotate_refresh` in [`server/store.py`](src/gatehouse_issuer/server/store.py) | swapping refresh tokens, catching one used twice, and the short grace window |
+| [`server/client_auth.py`](src/gatehouse_issuer/server/client_auth.py) | `private_key_jwt`: how agents and services prove who they are |
+| [`server/authorize/__init__.py`](src/gatehouse_issuer/server/authorize/__init__.py), [`server/joining.py`](src/gatehouse_issuer/server/joining.py) | `/authorize` (PKCE, tying the sign-in to one browser, consent), and which member a sign-in is for |
 
 [CONTRIBUTING.md](CONTRIBUTING.md#where-things-are) maps the rest.
 
-## Not yet
+## What it doesn't do
 
-Nothing is released yet. 0.1.0 publishes the Python and npm packages
-together. Dynamic client registration isn't planned (the MCP spec
-deprecated it). AWS KMS and Vault Transit fit the `KeyBackend` protocol
-when they're wanted.
+- **Dynamic client registration.** It isn't planned, because the MCP spec
+  dropped it. MCP clients bring a Client ID Metadata Document, or you list
+  them in the config.
+- **AWS KMS or Vault Transit for keys.** Keys live in a file or in Google
+  Cloud KMS. Others would plug into the same `KeyBackend` interface, when
+  someone needs them.
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) sets up a dev environment, runs the
-tests and the lint, and says where things are.
+[CONTRIBUTING.md](CONTRIBUTING.md) shows how to set up, run the tests and
+the lint, and where things are.
 
 ## Who built this
 

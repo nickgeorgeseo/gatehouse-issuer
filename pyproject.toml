@@ -60,6 +60,10 @@ path = "README.md"
 pattern = 'src="(?![a-z]+:)([^"]+)"'
 replacement = 'src="https://raw.githubusercontent.com/nickgeorgeseo/gatehouse-issuer/main/\1"'
 
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # <source srcset="docs/social/architecture.png">
+pattern = 'srcset="(?![a-z]+:)([^"]+)"'
+replacement = 'srcset="https://raw.githubusercontent.com/nickgeorgeseo/gatehouse-issuer/main/\1"'
+
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # ![alt](docs/picture.png)
 pattern = '!\[([^\]]*)\]\((?![a-z]+:)([^)\s]+)\)'
 replacement = '![\1](https://raw.githubusercontent.com/nickgeorgeseo/gatehouse-issuer/main/\2)'
