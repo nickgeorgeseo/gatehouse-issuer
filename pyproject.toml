@@ -72,6 +72,12 @@ replacement = '![\1](https://raw.githubusercontent.com/nickgeorgeseo/gatehouse-i
 pattern = '\]\((?![a-z]+:|#)([^)\s]+)\)'
 replacement = '](https://github.com/nickgeorgeseo/gatehouse-issuer/blob/main/\1)'
 
+# Only what's in git: hatch doesn't read .git/info/exclude, so local files
+# (recordings, worktrees) would otherwise end up in the sdist.
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/spec", "/tests", "/examples", "/docs/*.md", "/README.md", "/CHANGELOG.md",
+           "/CONTRIBUTING.md", "/SECURITY.md", "/LICENSE"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/gatehouse_issuer"]
 

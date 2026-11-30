@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased: decisions before 0.1.0
+## 0.1.0 (2026-11-30)
+
+The first release, on PyPI and npm. It's everything below, newest first.
+
+### Decisions before 0.1.0
 
 - **A member ID can't be a service client's ID** (B74). A service client's
   token carries its client ID as `sub`, so the two would be one subject to
@@ -43,7 +47,7 @@
   field. A config that relied on `"5"` being read as 5 now fails at
   startup and says which field to fix.
 
-## Unreleased: the README, here and on PyPI
+### The README, here and on PyPI
 
 - **The README is an onboarding path:** the pitch, the quickstart, agents,
   MCP clients and permissions, then a glossary and the eight files to read
@@ -63,7 +67,7 @@
   (new), permissions, the glossary, the standards it uses, and what it
   doesn't do. The quickstart's code and output are unchanged.
 
-## Unreleased: a test for every behaviour
+### A test for every behaviour
 
 A pass before 0.1.0 that gave every behaviour a test (Python branch coverage
 92% to 99%, the JavaScript package to 99.9% of lines), and fixed what the
@@ -97,7 +101,7 @@ new tests found.
   failed (https required, say) and suggests `auth_settings()` only when the
   server answered without metadata.
 
-## Unreleased: sign-up
+### Sign-up
 
 Every user had to be a member before their first sign-in, so an app with
 self-signup called the admin API on every sign-up. Decisions B69 to B72.
@@ -124,7 +128,7 @@ Nothing changes for a config without `new_members:`.
   can't join is kept as an access request, one a hook rejects isn't, and
   joining clears any request kept for that person.
 
-## Unreleased: pins the user sets
+### Pins the user sets
 
 An agent's `authorization_details` used to come from the agent alone, so in
 an agent a model drives, a pin was whatever the model decided. Decisions
@@ -153,7 +157,7 @@ B65 to B68. Nothing changes for a config that doesn't use them.
   agent's own pin on 4417 cancels nothing, and her pinned cancel goes
   through.
 
-## Unreleased: access requests
+### Access requests
 
 Approving people who signed in but aren't members, to decisions B58 to
 B64. Nothing changes for a config that doesn't turn it on.
@@ -185,7 +189,7 @@ B64. Nothing changes for a config that doesn't turn it on.
   A store of your own needs the `AccessRequestStore` protocol to turn the
   feature on.
 
-## Unreleased: the admin portal
+### The admin portal
 
 A policy editor, schema import and a better console, to decisions B54 to
 B57. Nothing changes for a config that doesn't use them.
@@ -226,7 +230,7 @@ B57. Nothing changes for a config that doesn't use them.
 - The store's schema is 4 (a `policy_revisions` table). SQLite and Postgres
   stores at schema 1 to 3 move to it when they open.
 
-## Unreleased: maintenance before 0.1.0
+### Maintenance before 0.1.0
 
 A pass for modularity and simplicity, to decisions B50 to B53. Behaviour is
 unchanged except where it says so.
@@ -268,7 +272,7 @@ unchanged except where it says so.
   tests filed under the module they cover, and the HTTP plumbing the
   validators share in one module (`_http.py`, `http.ts`).
 
-## Unreleased: phase 3
+### Phase 3
 
 Phase 3 of [`docs/design.md`](docs/design.md), built to decisions B26 to B49.
 
@@ -325,7 +329,7 @@ Phase 3 of [`docs/design.md`](docs/design.md), built to decisions B26 to B49.
   off (NaN, infinity) are refused.
 - The store moves to schema 3 in place (SQLite from 1 or 2, Postgres from 2).
 
-## Unreleased: phase 2
+### Phase 2
 
 Phase 2 of [`docs/design.md`](docs/design.md), built to decisions B13 to B25.
 
@@ -376,7 +380,7 @@ Phase 2 of [`docs/design.md`](docs/design.md), built to decisions B13 to B25.
   in the same second through.
 - The store's SQLite file moves to schema 2 in place.
 
-## 0.1.0 (unreleased)
+### Phase 1
 
 Phase 1 of the design in [`docs/design.md`](docs/design.md).
 
