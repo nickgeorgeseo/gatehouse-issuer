@@ -15,18 +15,9 @@ files and an end-to-end validation on Deno 2, Bun 1 and workerd (the Workers
 runtime, through Miniflare): `npm run smoke` does Node and workerd locally.
 It's ESM only; Node 22.12+ can `require()` it.
 
-> Not on npm yet: it's published with gatehouse-issuer 0.1.0.
-
-Until then, build it in a clone and depend on the folder:
-
 ```bash
-git clone https://github.com/nickgeorgeseo/gatehouse-issuer
-cd gatehouse-issuer/js && npm ci --ignore-scripts && npm run build   # writes dist/
-cd /path/to/your-app && npm install /path/to/gatehouse-issuer/js
+npm install gatehouse-issuer
 ```
-
-npm links the folder rather than copying it, so your app picks up the next
-`npm run build` there.
 
 ## Validate a token
 

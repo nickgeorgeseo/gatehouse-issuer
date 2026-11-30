@@ -55,7 +55,13 @@
 - **The README on PyPI** (B73): its links and its explainer are GitHub URLs
   in the package description, so they work there; README.md keeps them
   relative. Building now needs `hatch-fancy-pypi-readme`, which pip fetches
-  as it does `hatchling`.
+  as it does `hatchling`. The still image shown when motion is reduced
+  (`srcset`) is made absolute too.
+- **The README in plain words**, in the order a reader's questions come:
+  what it is, why you'd want it, how it works, install, the quickstart, an
+  agent end to end, then agents, MCP clients, services calling services
+  (new), permissions, the glossary, the standards it uses, and what it
+  doesn't do. The quickstart's code and output are unchanged.
 
 ## Unreleased: a test for every behaviour
 
