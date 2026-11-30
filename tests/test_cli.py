@@ -775,6 +775,21 @@ def test_dev_token_picks_the_client_and_audience_only_when_theres_one(capsys, tm
         assert (token.subject, token.client_id) == ("alice", "app")
 
 
+def with_admin_ui(raw: dict) -> None:
+    raw["admin_ui"] = True
+    raw["audiences"].append(raw["issuer"] + "/admin")
+
+
+def test_dev_token_doesnt_count_the_admin_portals_own_client(capsys, tmp_path, no_env):
+    """admin_ui adds a public client of its own; web is still the config's only one to sign in as."""
+    from gatehouse_issuer import TokenValidator
+
+    with DevServed(capsys, tmp_path, edit=with_admin_ui) as served:
+        code, out, err = served.token(capsys, "alice@dev")
+        assert code == 0 and err == ""
+        assert TokenValidator(served.url, "http://localhost:9000/mcp", dev=True).verify(out.strip()).client_id == "web"
+
+
 # --- without the server extra ------------------------------------------------------------------
 
 

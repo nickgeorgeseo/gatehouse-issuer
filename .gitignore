@@ -16,3 +16,6 @@ keys.json
 .coverage.*
 .ruff_cache/
 .DS_Store
+# The social clips render.mjs writes: posted, not kept here
+docs/social/*.mp4
+docs/social/explainer.gif

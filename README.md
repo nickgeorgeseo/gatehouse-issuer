@@ -10,7 +10,7 @@ offline, from a public JWKS: none of them holds a key that could mint one.
 <!-- PyPI doesn't resolve relative paths: make these two absolute URLs before 0.1.0 goes to PyPI. -->
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/social/architecture.png">
-  <img src="docs/social/explainer.gif" alt="How gatehouse-issuer works: alice's agent trades her token for one of its own: good only at one MCP server, cut to what the agent may do, and gone in 5 minutes. The bullets below walk through it.">
+  <img src="docs/social/simple.gif" alt="How gatehouse-issuer works: alice signs in to your app, whose token is good only at your agent backend. The agent backend trades it at the issuer for a token of its own: good only at one MCP server, limited to what alice and the agent both may do, and gone in 5 minutes. The MCP server checks it offline. The bullets below walk through it.">
 </picture>
 
 ```
