@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>gatehouse-issuer in 17 seconds</title>
+<!-- Frames for simple.gif and simple.mp4: the short version of explainer.html,
+     for posting. render.mjs (with --page simple) loads this page, injects the
+     brand fonts as 'SG' (Space Grotesk) and 'JB' (JetBrains Mono), and calls
+     render(t) once per frame. Three beats: the problem, the exchange, the
+     agent's token. Every claim on screen is in the README or spec/tokens.md;
+     5 minutes is tokens.agent_seconds' default. -->
+<style>
+  html, body { margin: 0; background: #f7f7f7; }
+  #stage { width: 1600px; height: 900px; overflow: hidden; }
+  svg { display: block; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script>
+const W = 1600, H = 900, M = 96;
+const C = {
+  ink: "#111111", paper: "#f7f7f7", raised: "#fdfdfd",
+  gold7: "#9e7700", goldMid: "#c29200", goldHi: "#e6ac00", gold3: "#e3b341",
+  muted: "#585858", rule: "#dedede", soft: "#bebebe",
+};
+
+const clamp = x => Math.max(0, Math.min(1, x));
+const ease = x => 1 - Math.pow(1 - clamp(x), 3);
+const inOut = x => { x = clamp(x); return x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+const lerp = (p, q, k) => [p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k];
+const appear = (t, at, dur = .45) => { const k = ease((t - at) / dur); return { a: k, dy: (1 - k) * 30 }; };
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+const ctx = document.createElement("canvas").getContext("2d");
+function width(s, fam, wt, size) { ctx.font = `${wt} ${size}px ${fam}`; return ctx.measureText(s).width; }
+
+function text(x, y, s, o = {}) {
+  const { fam = "SG", wt = 700, fill = C.ink, a = 1, anchor = "start", base = "alphabetic", fit = 0 } = o;
+  let size = o.size ?? 40;
+  if (a <= 0) return "";
+  if (fit) { const w = width(s, fam, wt, size); if (w > fit) size *= fit / w; }
+  return `<text x="${x}" y="${y}" font-family="${fam}" font-weight="${wt}" font-size="${size.toFixed(2)}" fill="${fill}" opacity="${a}" text-anchor="${anchor}" dominant-baseline="${base}">${esc(s)}</text>`;
+}
+
+function rect(x0, y0, x1, y1, r, { fill = "none", stroke = "none", sw = 0, a = 1 } = {}) {
+  if (a <= 0) return "";
+  return `<rect x="${x0}" y="${y0}" width="${x1 - x0}" height="${y1 - y0}" rx="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" opacity="${a}"/>`;
+}
+
+// ---- the NG mark, with the light-surface gold ramp
+const MARK = [
+  "M511.994 341.518L315.252 472.59V393.867L511.994 262.797V341.518Z",
+  "M511.993 1.55566V79.1553L315.257 210.224V131.849H314.739L511.572 0.714844L511.993 1.55566Z",
+  "M511.989 209.907L384.377 294.924V216.202L511.989 131.188V209.907Z",
+  "M315.251 472.753L256.948 511.595H256.17V170.79L315.251 131.43V472.753Z",
+  "M102.331 68.1738L256.171 375.642V511.991L0 0L102.331 68.1738Z",
+  "M59.1289 118.109V380.168L0.046875 340.808V0.0273438L59.1289 118.109Z",
+  "M511.989 262.773L452.908 302.134V249.284L511.983 209.928V131.259L511.989 131.254V262.773Z",
+];
+const mark = (x, y, size, a = 1) => a <= 0 ? "" :
+  `<g opacity="${a}" transform="translate(${x},${y}) scale(${size / 512})">${MARK.map(d => `<path d="${d}" fill="url(#ngGold)"/>`).join("")}</g>`;
+
+function keyIcon(x, y, s, color) {
+  return `<g fill="none" stroke="${color}" stroke-width="${s * .2}" stroke-linecap="round">` +
+    `<circle cx="${x}" cy="${y}" r="${s * .38}"/>` +
+    `<path d="M${x + s * .38} ${y}H${x + s * 1.45}M${x + s * 1.15} ${y}v${s * .38}M${x + s * 1.42} ${y}v${s * .28}"/></g>`;
+}
+
+function check(cx, cy, r, a) {
+  if (a <= 0) return "";
+  let s = `<circle cx="${cx}" cy="${cy}" r="${r * ease(a * 2)}" fill="${C.gold7}"/>`;
+  const k = clamp(a * 2 - 1);
+  if (k > 0) {
+    const p1 = [cx - r * .45, cy + r * .02], p2 = [cx - r * .12, cy + r * .36], p3 = [cx + r * .5, cy - r * .34];
+    const pts = k < .4 ? [p1, lerp(p1, p2, k / .4)] : [p1, p2, lerp(p2, p3, (k - .4) / .6)];
+    s += `<polyline points="${pts.map(p => p.join(",")).join(" ")}" fill="none" stroke="${C.paper}" stroke-width="${r * .26}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  }
+  return s;
+}
+
+function footer(progress) {
+  const y = H - 64;
+  let s = `<line x1="${M}" y1="${y - 34}" x2="${W - M}" y2="${y - 34}" stroke="${C.rule}" stroke-width="2"/>`;
+  s += mark(M, y - 22, 48);
+  s += text(M + 68, y + 2, "gatehouse-issuer", { fam: "JB", size: 32, base: "central" });
+  s += text(W - M, y + 2, "nickgeorgeai.com", { fam: "JB", wt: 400, size: 32, fill: C.muted, anchor: "end", base: "central" });
+  if (progress != null) s += `<rect x="0" y="${H - 8}" width="${W * progress}" height="8" fill="${C.gold7}"/>`;
+  return s;
+}
+
+// ---- beat 1: the problem
+function sHook(t) {
+  let s = text(M, 170, "MCP + AI AGENTS", { fam: "JB", size: 36 });
+  ["Don’t let your agent call", "tools with your user’s token."].forEach((l, i) => { s += text(M, 310 + i * 124, l, { size: 112, fit: W - 2 * M }); });
+  const k = appear(t, .9, .45);
+  s += text(M, 556 + k.dy, "One prompt injection can do anything they can.", { wt: 500, size: 50, a: k.a, fit: W - 2 * M });
+  const { a, dy } = appear(t, 1.9, .35);
+  if (a > 0) {
+    const q = "Give it its own.", w = width(q, "SG", 700, 88);
+    s += rect(M - 6, 646 + dy, M + w + 64, 774 + dy, 28, { fill: C.ink, a });
+    s += text(M + 30, 710 + dy, q, { size: 88, fill: C.paper, a, base: "central" });
+  }
+  return s;
+}
+
+// ---- beat 2: the exchange
+const NODES = {
+  app:   { x: 96,   y: 410, w: 300, h: 110, title: "alice", sub: "signed in to your app", at: .3 },
+  iss:   { x: 630,  y: 214, w: 340, h: 116, dark: true, at: .45 },
+  agent: { x: 650,  y: 410, w: 300, h: 110, title: "Agent backend", sub: "acting for alice", at: .6 },
+  mcp:   { x: 1204, y: 410, w: 300, h: 110, title: "MCP server", sub: "checks it offline", at: .75 },
+};
+const ROW = 465;
+const EDGES = [
+  { p: [[396, ROW], [650, ROW]], label: "her token", note: "good only at the agent" },
+  { p: [[800, 410], [800, 330]], both: true, label: "exchange", side: true },
+  { p: [[950, ROW], [1204, ROW]], label: "its own token", note: "good only at this server" },
+];
+const EDGES_AT = 1.0;
+// where each token is, and when: [from, to, start, end]
+// Each leg runs between boxes: a token fades in as it leaves one and out as it enters the next.
+const HERS = [[[396 + 125, ROW], [650 - 125, ROW], 1.5, 2.3], [[800, 400], [800, 340], 2.55, 2.95]];
+const ITS = [[[800, 340], [800, 400], 3.45, 3.85], [[950 + 80, ROW], [1204 - 80, ROW], 4.15, 4.95]];
+const ACCEPTED = 5.1, CARD = 5.6;
+
+// The agent's token: four plain claims (aud, act, perms, exp).
+const CLAIMS = [
+  ["ONLY AT", ["one MCP server"]],
+  ["ACTS FOR", ["alice"]],
+  ["CAN DO", ["what alice and the", "agent both may"]],
+  ["GONE IN", ["5 minutes"]],
+];
+
+function arrowHead(tip, from, color) {
+  const dx = tip[0] - from[0], dy = tip[1] - from[1], L = Math.hypot(dx, dy), ux = dx / L, uy = dy / L;
+  const b = [tip[0] - ux * 16, tip[1] - uy * 16];
+  return `<polygon points="${tip.join(",")} ${b[0] - uy * 8},${b[1] + ux * 8} ${b[0] + uy * 8},${b[1] - ux * 8}" fill="${color}"/>`;
+}
+
+function edge(e, t) {
+  const k = ease((t - EDGES_AT) / .4);
+  if (k <= 0) return "";
+  const [p0, p1] = e.p;
+  const L = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]), inset = 14 / L;
+  const a0 = e.both ? lerp(p0, p1, inset) : p0;
+  const a1 = lerp(p0, p1, Math.min(k, 1 - inset));
+  let s = `<line x1="${a0[0]}" y1="${a0[1]}" x2="${a1[0]}" y2="${a1[1]}" stroke="${C.ink}" stroke-width="3" stroke-linecap="round"/>`;
+  if (k >= 1) {
+    s += arrowHead(p1, p0, C.ink);
+    if (e.both) s += arrowHead(p0, p1, C.ink);
+  }
+  const la = ease((t - EDGES_AT - .2) / .3);
+  if (e.side) s += text(p0[0] + 90, (p0[1] + p1[1]) / 2, e.label, { fam: "JB", size: 26, a: la, base: "central" });
+  else s += text((p0[0] + p1[0]) / 2, ROW + 40, e.label, { fam: "JB", size: 26, a: la, anchor: "middle", base: "central" });
+  if (e.note) s += text((p0[0] + p1[0]) / 2, ROW + 72, e.note, { wt: 500, size: 22, fill: C.muted, a: la, anchor: "middle", base: "central", fit: 240 });
+  return s;
+}
+
+function node(n, t, glow) {
+  const { a, dy } = appear(t, n.at, .4);
+  if (a <= 0) return "";
+  const x = n.x, y = n.y + dy, cx = x + n.w / 2;
+  let s = `<g opacity="${a}">`;
+  if (n.dark) {
+    if (glow > 0) s += rect(x - 8 * glow, y - 8 * glow, x + n.w + 8 * glow, y + n.h + 8 * glow, 28, { fill: C.gold3, a: .55 * glow });
+    s += rect(x, y, x + n.w, y + n.h, 22, { fill: C.ink });
+    s += text(cx, y + 46, "gatehouse-issuer", { fam: "JB", size: 28, fill: C.gold3, anchor: "middle" });
+    const cap = "holds the only key", cw = width(cap, "SG", 500, 26), x0 = cx - (cw + 56) / 2;
+    s += keyIcon(x0 + 10, y + 84, 24, C.gold3);
+    s += text(x0 + 56, y + 84, cap, { wt: 500, size: 26, fill: C.paper, base: "central" });
+  } else {
+    s += rect(x, y, x + n.w, y + n.h, 20, { fill: C.raised, stroke: C.rule, sw: 2 });
+    s += text(cx, y + 52, n.title, { size: 34, anchor: "middle", fit: n.w - 28 });
+    s += text(cx, y + 86, n.sub, { wt: 500, size: 23, fill: C.muted, anchor: "middle", fit: n.w - 24 });
+  }
+  return s + "</g>";
+}
+
+function chip(path, t, label, fill, ink, w) {
+  for (const [p0, p1, t0, t1] of path) {
+    if (t < t0 - .001 || t > t1 + .15) continue;
+    const k = inOut((t - t0) / (t1 - t0));
+    const [x, y] = lerp(p0, p1, k);
+    const a = t > t1 ? 1 - (t - t1) / .15 : Math.min(1, (t - t0) / .12);
+    return `<g opacity="${clamp(a)}">` + rect(x - w / 2, y - 24, x + w / 2, y + 24, 24, { fill, stroke: C.ink, sw: 3 }) +
+      text(x, y + 1, label, { fam: "JB", size: 24, fill: ink, anchor: "middle", base: "central" }) + "</g>";
+  }
+  return "";
+}
+
+function sExchange(t) {
+  const h = appear(t, 0, .45);
+  let s = text(M, 96, "HOW IT WORKS", { fam: "JB", size: 30, fill: C.gold7, a: h.a });
+  s += text(M, 162 + h.dy, "The agent trades her token for its own.", { size: 58, a: h.a, fit: W - 2 * M });
+  for (const e of EDGES) s += edge(e, t);
+  const glow = t > 3.05 && t < 3.6 ? Math.sin(Math.PI * (t - 3.05) / .55) : 0;
+  for (const n of Object.values(NODES)) s += node(n, t, glow);
+  s += chip(HERS, t, "alice’s token", C.gold3, C.ink, 230);
+  s += chip(ITS, t, "agent’s", C.ink, C.gold3, 140);
+  // accepted at the MCP server, with public keys only
+  const ak = clamp((t - ACCEPTED) / .45);
+  if (ak > 0) s += check(1504 - 6, 410 + 6, 26, ak);
+  // the agent's token, spelled out
+  const ck = appear(t, CARD, .45);
+  if (ck.a > 0) {
+    s += rect(M, 590 + ck.dy, W - M, 760 + ck.dy, 28, { fill: C.ink, a: ck.a });
+    const colW = (W - 2 * M - 64) / CLAIMS.length;
+    CLAIMS.forEach(([key, lines], i) => {
+      const { a, dy } = appear(t, CARD + .3 + i * .35, .4);
+      const x = M + 40 + i * colW, y = 644 + ck.dy + dy;
+      if (i) s += `<line x1="${x - 20}" y1="${614 + ck.dy}" x2="${x - 20}" y2="${736 + ck.dy}" stroke="#333" stroke-width="2" opacity="${a}"/>`;
+      s += text(x, y, key, { fam: "JB", size: 24, fill: C.gold3, a });
+      lines.forEach((l, j) => { s += text(x, y + 50 + j * 40, l, { size: lines.length > 1 ? 32 : 40, fill: C.paper, a, fit: colW - 40 }); });
+    });
+  }
+  return s;
+}
+
+// ---- beat 3: the end card
+function sEnd(t) {
+  const { a, dy } = appear(t, 0, .5);
+  let s = mark(M + 40, 210 + dy, 200, a);
+  const x = M + 340;
+  s += text(x, 278 + dy, "gatehouse-issuer", { size: 96, a, fit: W - M - x });
+  const k = appear(t, .4);
+  s += text(x, 370 + k.dy, "Every agent gets its own token:", { wt: 500, size: 50, a: k.a, fit: W - M - x });
+  s += text(x, 430 + k.dy, "one server, its task, 5 minutes.", { wt: 500, size: 50, a: k.a, fit: W - M - x });
+  const k2 = appear(t, .9), pill = "Firebase · Auth0 · any OIDC sign-in", w = width(pill, "JB", 700, 32);
+  s += rect(x, 482 + k2.dy, x + w + 72, 566 + k2.dy, 22, { fill: C.ink, a: k2.a });
+  s += text(x + 36, 525 + k2.dy, pill, { fam: "JB", size: 32, fill: C.paper, a: k2.a, base: "central" });
+  const k3 = appear(t, 1.4);
+  s += text(W / 2, 730, "Open source. Self-hosted.", { size: 52, fill: C.gold7, a: k3.a, anchor: "middle", base: "central" });
+  s += text(W / 2, 800, "nickgeorgeai.com", { fam: "JB", wt: 400, size: 36, fill: C.muted, a: k3.a, anchor: "middle", base: "central" });
+  return s;
+}
+
+const SCENES = [
+  { fn: sHook, dur: 3.8, bg: C.goldHi, footer: false },
+  { fn: sExchange, dur: 9.4, bg: C.paper, footer: true },
+  { fn: sEnd, dur: 3.8, bg: C.paper, footer: false },
+];
+const TOTAL = SCENES.reduce((n, s) => n + s.dur, 0);
+
+const DEFS = `<defs><linearGradient id="ngGold" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="512" y2="512">` +
+  `<stop offset="0" stop-color="${C.goldHi}"/><stop offset=".5" stop-color="${C.goldMid}"/><stop offset="1" stop-color="${C.gold7}"/></linearGradient></defs>`;
+
+function paint(bg, body) {
+  document.getElementById("stage").innerHTML =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${DEFS}<rect width="${W}" height="${H}" fill="${bg}"/>${body}</svg>`;
+}
+
+function render(t) {
+  let t0 = 0;
+  for (const sc of SCENES) {
+    if (t < t0 + sc.dur || sc === SCENES[SCENES.length - 1]) {
+      paint(sc.bg, sc.fn(t - t0) + (sc.footer ? footer(t / TOTAL) : ""));
+      return;
+    }
+    t0 += sc.dur;
+  }
+}
+
+window.TOTAL = TOTAL;
+window.render = render;
+render(0);
+</script>
+</body>
+</html>
