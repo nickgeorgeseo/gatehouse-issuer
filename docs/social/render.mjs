@@ -2,13 +2,14 @@
 // and architecture.png (3200x1800, the diagram on its own); with --page simple,
 // simple.html (the 17-second version) to simple.mp4 and simple.gif.
 //
-//     node docs/social/render.mjs [FONT_DIR] [OUT_DIR] [--page simple]
+//     node docs/social/render.mjs FONT_DIR [OUT_DIR] [--page simple]
 //     node docs/social/render.mjs FONT_DIR OUT_DIR --stills 2,9,14    # PNGs at those seconds only
 //
-// FONT_DIR holds space-grotesk-latin.woff2 and jetbrains-mono-latin.woff2 (the
-// nickgeorgeai.com brand faces); OUT_DIR defaults to this folder. Needs
-// Google Chrome, ffmpeg, and puppeteer-core from $PUPPETEER_FROM (a
-// package.json whose node_modules has it).
+// FONT_DIR holds space-grotesk-latin.woff2 and jetbrains-mono-latin.woff2
+// (Space Grotesk and JetBrains Mono, both on Google Fonts under the OFL);
+// OUT_DIR defaults to this folder. Needs Google Chrome ($CHROME_PATH),
+// ffmpeg, and puppeteer-core, found from the current folder or from
+// $PUPPETEER_FROM (a package.json whose node_modules has it).
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -20,11 +21,12 @@ const args = process.argv.slice(2);
 const stillsAt = args.includes("--stills") ? args[args.indexOf("--stills") + 1].split(",").map(Number) : null;
 const PAGE = args.includes("--page") ? args[args.indexOf("--page") + 1] : "explainer";
 const pos = args.filter((a, i) => !a.startsWith("--") && !["--stills", "--page"].includes(args[i - 1]));
-const FONT_DIR = pos[0] ?? path.join(process.env.HOME, "Documents/GitHub/online-resume/src/app/fonts");
+if (!pos[0]) { console.error("usage: node docs/social/render.mjs FONT_DIR [OUT_DIR] [--page simple]"); process.exit(2); }
+const FONT_DIR = pos[0];
 const OUT = path.resolve(pos[1] ?? here);
 const FPS = 30;
 
-const require = createRequire(process.env.PUPPETEER_FROM ?? path.join(process.env.HOME, "Documents/GitHub/online-resume-gatehouse-video/package.json"));
+const require = createRequire(process.env.PUPPETEER_FROM ?? path.join(process.cwd(), "package.json"));
 const puppeteer = require("puppeteer-core");
 const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 

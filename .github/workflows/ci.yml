@@ -9,8 +9,8 @@ on:
 permissions:
   contents: read
 
-# The repo is private, so minutes count: a new push to a pull request
-# cancels the run it replaces. Runs on main always finish.
+# A new push to a pull request cancels the run it replaces. Runs on main
+# always finish.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
