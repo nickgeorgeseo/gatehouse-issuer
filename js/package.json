@@ -4,6 +4,7 @@
   "description": "Validate gatehouse-issuer access tokens in JavaScript: ES256 JWTs checked offline against the issuer's JWKS, the permission language, and strict mode by revocation list.",
   "license": "MIT",
   "author": "Nick George <nick@nickgeorgeai.com>",
+  "homepage": "https://nickgeorgeai.com/open-source/gatehouse-issuer",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/nickgeorgeseo/gatehouse-issuer.git",
