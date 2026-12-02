@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The project's home page** is https://nickgeorgeai.com/open-source/gatehouse-issuer. It's the
+  `Homepage` in `pyproject.toml` and the `homepage` in `js/package.json`, so
+  PyPI and npm link it from the next release.
+
 ## 0.1.0 (2026-11-30)
 
 The first release, on PyPI and npm. It's everything below, newest first.

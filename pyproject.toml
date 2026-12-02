@@ -44,6 +44,7 @@ dev = [
 gatehouse-issuer = "gatehouse_issuer._cli:main"
 
 [project.urls]
+Homepage = "https://nickgeorgeai.com/open-source/gatehouse-issuer"
 Repository = "https://github.com/nickgeorgeseo/gatehouse-issuer"
 Issues = "https://github.com/nickgeorgeseo/gatehouse-issuer/issues"
 
